@@ -1,0 +1,15 @@
+[package]
+name = "rgr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rgr"
+path = "src/main.rs"
+
+[dependencies]
+rgr-core.workspace = true
+rgr-mruby.workspace = true
+rgr-std.workspace = true

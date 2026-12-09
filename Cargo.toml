@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rgr-core",
+    "crates/rgr-mruby-sys",
+    "crates/rgr-mruby",
+    "crates/rgr-std",
+    "crates/rgr",
+]
+default-members = ["crates/rgr"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+rgr-core = { path = "crates/rgr-core" }
+rgr-mruby-sys = { path = "crates/rgr-mruby-sys" }
+rgr-mruby = { path = "crates/rgr-mruby" }
+rgr-std = { path = "crates/rgr-std" }

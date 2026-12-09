@@ -1,0 +1,197 @@
+//! Minimal, self-owned C FFI bindings to official `libmruby.a`.
+//!
+//! No `bindgen` or third-party wrapper dependencies — only direct `extern "C"`
+//! declarations to mruby's `MRB_API` plus a small ABI-checked C shim (`c/shim.c`)
+//! for `static inline` helpers and macros.
+
+#![allow(non_camel_case_types)]
+
+use core::ffi::{c_char, c_int, c_void};
+
+/// Opaque mruby interpreter state (`mrb_state`).
+#[repr(C)]
+pub struct mrb_state {
+    _private: [u8; 0],
+}
+
+/// Opaque Ruby class/module struct (`struct RClass`).
+#[repr(C)]
+pub struct RClass {
+    _private: [u8; 0],
+}
+
+/// Opaque mruby compile context (`mrb_ccontext`).
+#[repr(C)]
+pub struct mrb_ccontext {
+    _private: [u8; 0],
+}
+
+/// Word-boxed `mrb_value` (size statically verified in `c/shim.c`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct mrb_value {
+    pub w: usize,
+}
+
+pub type mrb_int = i64;
+pub type mrb_float = f64;
+pub type mrb_sym = u32;
+pub type mrb_aspec = u32;
+pub type mrb_func_t = unsafe extern "C" fn(mrb: *mut mrb_state, self_val: mrb_value) -> mrb_value;
+
+/// Method arity specification helpers (matching `MRB_ARGS_*` macros in `mruby.h`).
+pub mod args {
+    use super::mrb_aspec;
+
+    pub const fn none() -> mrb_aspec {
+        0
+    }
+
+    pub const fn req(n: u32) -> mrb_aspec {
+        (n & 0x1f) << 18
+    }
+
+    pub const fn opt(n: u32) -> mrb_aspec {
+        (n & 0x1f) << 13
+    }
+
+    pub const fn arg(required: u32, optional: u32) -> mrb_aspec {
+        req(required) | opt(optional)
+    }
+
+    pub const fn rest() -> mrb_aspec {
+        1 << 12
+    }
+
+    pub const fn any() -> mrb_aspec {
+        rest()
+    }
+
+    pub const fn block() -> mrb_aspec {
+        1
+    }
+}
+
+unsafe extern "C" {
+    /* ---------- Official mruby MRB_API ---------- */
+
+    pub fn mrb_open() -> *mut mrb_state;
+    pub fn mrb_close(mrb: *mut mrb_state);
+
+    pub fn mrb_define_module(mrb: *mut mrb_state, name: *const c_char) -> *mut RClass;
+    pub fn mrb_define_module_under(
+        mrb: *mut mrb_state,
+        outer: *mut RClass,
+        name: *const c_char,
+    ) -> *mut RClass;
+    pub fn mrb_define_class(
+        mrb: *mut mrb_state,
+        name: *const c_char,
+        super_class: *mut RClass,
+    ) -> *mut RClass;
+    pub fn mrb_define_class_under(
+        mrb: *mut mrb_state,
+        outer: *mut RClass,
+        name: *const c_char,
+        super_class: *mut RClass,
+    ) -> *mut RClass;
+
+    pub fn mrb_define_const(
+        mrb: *mut mrb_state,
+        cla: *mut RClass,
+        name: *const c_char,
+        val: mrb_value,
+    );
+    pub fn mrb_define_method(
+        mrb: *mut mrb_state,
+        cla: *mut RClass,
+        name: *const c_char,
+        func: mrb_func_t,
+        aspec: mrb_aspec,
+    );
+    pub fn mrb_define_class_method(
+        mrb: *mut mrb_state,
+        cla: *mut RClass,
+        name: *const c_char,
+        func: mrb_func_t,
+        aspec: mrb_aspec,
+    );
+    pub fn mrb_define_module_function(
+        mrb: *mut mrb_state,
+        cla: *mut RClass,
+        name: *const c_char,
+        func: mrb_func_t,
+        aspec: mrb_aspec,
+    );
+
+    pub fn mrb_get_argc(mrb: *mut mrb_state) -> mrb_int;
+    pub fn mrb_get_argv(mrb: *mut mrb_state) -> *const mrb_value;
+    pub fn mrb_get_arg1(mrb: *mut mrb_state) -> mrb_value;
+
+    pub fn mrb_intern_cstr(mrb: *mut mrb_state, s: *const c_char) -> mrb_sym;
+    pub fn mrb_funcall_argv(
+        mrb: *mut mrb_state,
+        val: mrb_value,
+        name: mrb_sym,
+        argc: mrb_int,
+        argv: *const mrb_value,
+    ) -> mrb_value;
+
+    pub fn mrb_str_new(mrb: *mut mrb_state, p: *const c_char, len: mrb_int) -> mrb_value;
+    pub fn mrb_str_new_cstr(mrb: *mut mrb_state, s: *const c_char) -> mrb_value;
+    pub fn mrb_obj_as_string(mrb: *mut mrb_state, obj: mrb_value) -> mrb_value;
+    pub fn mrb_inspect(mrb: *mut mrb_state, obj: mrb_value) -> mrb_value;
+
+    pub fn mrb_ccontext_new(mrb: *mut mrb_state) -> *mut mrb_ccontext;
+    pub fn mrb_ccontext_free(mrb: *mut mrb_state, cxt: *mut mrb_ccontext);
+    pub fn mrb_ccontext_filename(
+        mrb: *mut mrb_state,
+        cxt: *mut mrb_ccontext,
+        s: *const c_char,
+    ) -> *const c_char;
+
+    pub fn mrb_load_nstring_cxt(
+        mrb: *mut mrb_state,
+        s: *const c_char,
+        len: usize,
+        cxt: *mut mrb_ccontext,
+    ) -> mrb_value;
+
+    /* ---------- Thin C shim helpers (c/shim.c) ---------- */
+
+    pub fn rgr_mrb_nil_value() -> mrb_value;
+    pub fn rgr_mrb_true_value() -> mrb_value;
+    pub fn rgr_mrb_false_value() -> mrb_value;
+    pub fn rgr_mrb_bool_value(b: u8) -> mrb_value;
+    pub fn rgr_mrb_int_value(mrb: *mut mrb_state, v: mrb_int) -> mrb_value;
+    pub fn rgr_mrb_float_value(mrb: *mut mrb_state, v: mrb_float) -> mrb_value;
+    pub fn rgr_mrb_obj_value(p: *mut c_void) -> mrb_value;
+
+    pub fn rgr_mrb_nil_p(v: mrb_value) -> u8;
+    pub fn rgr_mrb_test(v: mrb_value) -> u8;
+    pub fn rgr_mrb_integer_p(v: mrb_value) -> u8;
+    pub fn rgr_mrb_float_p(v: mrb_value) -> u8;
+    pub fn rgr_mrb_string_p(v: mrb_value) -> u8;
+    pub fn rgr_mrb_array_p(v: mrb_value) -> u8;
+
+    pub fn rgr_mrb_integer(v: mrb_value) -> mrb_int;
+    pub fn rgr_mrb_float(v: mrb_value) -> mrb_float;
+    pub fn rgr_mrb_str_ptr(v: mrb_value) -> *const c_char;
+    pub fn rgr_mrb_str_len(v: mrb_value) -> mrb_int;
+    pub fn rgr_mrb_ary_len(v: mrb_value) -> mrb_int;
+    pub fn rgr_mrb_ary_ref(mrb: *mut mrb_state, ary: mrb_value, idx: mrb_int) -> mrb_value;
+
+    pub fn rgr_mrb_object_class(mrb: *mut mrb_state) -> *mut RClass;
+    pub fn rgr_mrb_gc_arena_save(mrb: *mut mrb_state) -> c_int;
+    pub fn rgr_mrb_gc_arena_restore(mrb: *mut mrb_state, idx: c_int);
+
+    pub fn rgr_mrb_has_exc(mrb: *mut mrb_state) -> u8;
+    pub fn rgr_mrb_take_exc(mrb: *mut mrb_state) -> mrb_value;
+    pub fn rgr_mrb_clear_exc(mrb: *mut mrb_state);
+
+    pub fn rgr_mrb_raise_runtime_error(mrb: *mut mrb_state, msg: *const c_char) -> !;
+    pub fn rgr_mrb_raise_type_error(mrb: *mut mrb_state, msg: *const c_char) -> !;
+    pub fn rgr_mrb_raise_argument_error(mrb: *mut mrb_state, msg: *const c_char) -> !;
+
+    pub fn rgr_mrb_ccontext_set_capture_errors(cxt: *mut mrb_ccontext, enable: u8);
+}

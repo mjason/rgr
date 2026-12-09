@@ -1,0 +1,4 @@
+[env]
+# Points `rgr-mruby-sys` to the locally built official C mruby library.
+# Build it first via `make mruby`.
+MRUBY_LIB_DIR = { value = "vendor/mruby/build/host/lib", relative = true }

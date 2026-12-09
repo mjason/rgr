@@ -1,0 +1,10 @@
+[package]
+name = "rgr-mruby-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+links = "mruby"
+
+[build-dependencies]
+cc = "1"
