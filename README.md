@@ -19,7 +19,9 @@ Rust owns the process and embeds mruby, mounting native capability crates (e.g. 
     ├── rgr-core/              # Pure Rust kernel types, config, errors
     ├── rgr-mruby-sys/         # Minimal self-owned C FFI + thin C shim (`c/shim.c`) linking `libmruby.a`
     ├── rgr-mruby/             # Safe embedded mruby VM wrapper (`Vm`, `Context`, `Value`, `HostModule`)
+    ├── rgr-rt/                # Shared Tokio runtime + `Rgr::Loop` event loop & Fiber scheduler + `CancelToken`
     ├── rgr-std/               # Starter host module template (`Rgr` Ruby module)
+    ├── rgr-http/              # `wreq`-backed full `http.rb` client (sync streaming + async `Rgr::Loop`)
     └── rgr/                   # Host CLI binary (`rgr`) mounting modules and running scripts
 ```
 

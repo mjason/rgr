@@ -1,0 +1,11 @@
+[package]
+name = "rgr-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rgr-core.workspace = true
+rgr-mruby.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

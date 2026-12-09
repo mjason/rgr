@@ -4,7 +4,9 @@ members = [
     "crates/rgr-core",
     "crates/rgr-mruby-sys",
     "crates/rgr-mruby",
+    "crates/rgr-rt",
     "crates/rgr-std",
+    "crates/rgr-http",
     "crates/rgr",
 ]
 default-members = ["crates/rgr"]
@@ -19,4 +21,6 @@ publish = false
 rgr-core = { path = "crates/rgr-core" }
 rgr-mruby-sys = { path = "crates/rgr-mruby-sys" }
 rgr-mruby = { path = "crates/rgr-mruby" }
+rgr-rt = { path = "crates/rgr-rt" }
 rgr-std = { path = "crates/rgr-std" }
+rgr-http = { path = "crates/rgr-http" }

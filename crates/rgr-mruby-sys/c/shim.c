@@ -2,8 +2,11 @@
 #include <stdint.h>
 #include <mruby.h>
 #include <mruby/array.h>
+#include <mruby/class.h>
 #include <mruby/compile.h>
+#include <mruby/data.h>
 #include <mruby/error.h>
+#include <mruby/hash.h>
 #include <mruby/string.h>
 #include <mruby/value.h>
 
@@ -37,6 +40,10 @@ mrb_value rgr_mrb_float_value(mrb_state *mrb, mrb_float v) {
     return mrb_float_value(mrb, v);
 }
 
+mrb_value rgr_mrb_symbol_value(mrb_sym sym) {
+    return mrb_symbol_value(sym);
+}
+
 mrb_value rgr_mrb_obj_value(void *p) {
     return mrb_obj_value(p);
 }
@@ -45,6 +52,14 @@ mrb_value rgr_mrb_obj_value(void *p) {
 
 uint8_t rgr_mrb_nil_p(mrb_value v) {
     return mrb_nil_p(v) ? 1 : 0;
+}
+
+uint8_t rgr_mrb_true_p(mrb_value v) {
+    return mrb_true_p(v) ? 1 : 0;
+}
+
+uint8_t rgr_mrb_false_p(mrb_value v) {
+    return mrb_false_p(v) ? 1 : 0;
 }
 
 uint8_t rgr_mrb_test(mrb_value v) {
@@ -59,6 +74,10 @@ uint8_t rgr_mrb_float_p(mrb_value v) {
     return mrb_float_p(v) ? 1 : 0;
 }
 
+uint8_t rgr_mrb_symbol_p(mrb_value v) {
+    return mrb_symbol_p(v) ? 1 : 0;
+}
+
 uint8_t rgr_mrb_string_p(mrb_value v) {
     return mrb_string_p(v) ? 1 : 0;
 }
@@ -67,12 +86,20 @@ uint8_t rgr_mrb_array_p(mrb_value v) {
     return mrb_array_p(v) ? 1 : 0;
 }
 
+uint8_t rgr_mrb_hash_p(mrb_value v) {
+    return mrb_hash_p(v) ? 1 : 0;
+}
+
 mrb_int rgr_mrb_integer(mrb_value v) {
     return mrb_integer(v);
 }
 
 mrb_float rgr_mrb_float(mrb_value v) {
     return mrb_float(v);
+}
+
+mrb_sym rgr_mrb_symbol(mrb_value v) {
+    return mrb_symbol(v);
 }
 
 const char *rgr_mrb_str_ptr(mrb_value v) {
@@ -92,10 +119,34 @@ mrb_value rgr_mrb_ary_ref(mrb_state *mrb, mrb_value ary, mrb_int idx) {
     return mrb_ary_ref(mrb, ary, idx);
 }
 
+/* ---------- RData (typed host userdata) ---------- */
+
+void rgr_mrb_set_instance_tt_cdata(struct RClass *klass) {
+    MRB_SET_INSTANCE_TT(klass, MRB_TT_CDATA);
+}
+
+mrb_value rgr_mrb_data_wrap(
+    mrb_state *mrb,
+    struct RClass *klass,
+    void *ptr,
+    const mrb_data_type *type
+) {
+    struct RData *data = mrb_data_object_alloc(mrb, klass, ptr, type);
+    return mrb_obj_value(data);
+}
+
+void rgr_mrb_data_set_ptr(mrb_value obj, void *ptr) {
+    DATA_PTR(obj) = ptr;
+}
+
 /* ---------- VM / GC / Class / Exception helpers ---------- */
 
 struct RClass *rgr_mrb_object_class(mrb_state *mrb) {
     return mrb->object_class;
+}
+
+struct RClass *rgr_mrb_standard_error_class(mrb_state *mrb) {
+    return mrb->eStandardError_class;
 }
 
 int rgr_mrb_gc_arena_save(mrb_state *mrb) {

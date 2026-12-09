@@ -33,6 +33,16 @@ pub struct mrb_value {
     pub w: usize,
 }
 
+/// Descriptor for typed native userdata wrapped in mruby `RData`.
+#[repr(C)]
+pub struct mrb_data_type {
+    pub struct_name: *const c_char,
+    pub dfree: Option<unsafe extern "C" fn(mrb: *mut mrb_state, ptr: *mut c_void)>,
+}
+
+// `mrb_data_type` holds a static C string pointer and a static function pointer.
+unsafe impl Sync for mrb_data_type {}
+
 pub type mrb_int = i64;
 pub type mrb_float = f64;
 pub type mrb_sym = u32;
@@ -96,12 +106,27 @@ unsafe extern "C" {
         super_class: *mut RClass,
     ) -> *mut RClass;
 
+    pub fn mrb_class_get(mrb: *mut mrb_state, name: *const c_char) -> *mut RClass;
+    pub fn mrb_class_get_under(
+        mrb: *mut mrb_state,
+        outer: *mut RClass,
+        name: *const c_char,
+    ) -> *mut RClass;
+    pub fn mrb_module_get(mrb: *mut mrb_state, name: *const c_char) -> *mut RClass;
+    pub fn mrb_module_get_under(
+        mrb: *mut mrb_state,
+        outer: *mut RClass,
+        name: *const c_char,
+    ) -> *mut RClass;
+
     pub fn mrb_define_const(
         mrb: *mut mrb_state,
         cla: *mut RClass,
         name: *const c_char,
         val: mrb_value,
     );
+    pub fn mrb_const_get(mrb: *mut mrb_state, mod_val: mrb_value, id: mrb_sym) -> mrb_value;
+    pub fn mrb_const_defined_at(mrb: *mut mrb_state, mod_val: mrb_value, id: mrb_sym) -> u8;
     pub fn mrb_define_method(
         mrb: *mut mrb_state,
         cla: *mut RClass,
@@ -129,6 +154,11 @@ unsafe extern "C" {
     pub fn mrb_get_arg1(mrb: *mut mrb_state) -> mrb_value;
 
     pub fn mrb_intern_cstr(mrb: *mut mrb_state, s: *const c_char) -> mrb_sym;
+    pub fn mrb_sym_name_len(
+        mrb: *mut mrb_state,
+        sym: mrb_sym,
+        lenp: *mut mrb_int,
+    ) -> *const c_char;
     pub fn mrb_funcall_argv(
         mrb: *mut mrb_state,
         val: mrb_value,
@@ -141,6 +171,30 @@ unsafe extern "C" {
     pub fn mrb_str_new_cstr(mrb: *mut mrb_state, s: *const c_char) -> mrb_value;
     pub fn mrb_obj_as_string(mrb: *mut mrb_state, obj: mrb_value) -> mrb_value;
     pub fn mrb_inspect(mrb: *mut mrb_state, obj: mrb_value) -> mrb_value;
+
+    pub fn mrb_ary_new(mrb: *mut mrb_state) -> mrb_value;
+    pub fn mrb_ary_new_capa(mrb: *mut mrb_state, capa: mrb_int) -> mrb_value;
+    pub fn mrb_ary_push(mrb: *mut mrb_state, array: mrb_value, value: mrb_value);
+
+    pub fn mrb_hash_new(mrb: *mut mrb_state) -> mrb_value;
+    pub fn mrb_hash_new_capa(mrb: *mut mrb_state, capa: mrb_int) -> mrb_value;
+    pub fn mrb_hash_set(mrb: *mut mrb_state, hash: mrb_value, key: mrb_value, val: mrb_value);
+    pub fn mrb_hash_get(mrb: *mut mrb_state, hash: mrb_value, key: mrb_value) -> mrb_value;
+    pub fn mrb_hash_keys(mrb: *mut mrb_state, hash: mrb_value) -> mrb_value;
+    pub fn mrb_hash_size(mrb: *mut mrb_state, hash: mrb_value) -> mrb_int;
+
+    pub fn mrb_data_get_ptr(
+        mrb: *mut mrb_state,
+        obj: mrb_value,
+        dtype: *const mrb_data_type,
+    ) -> *mut c_void;
+    pub fn mrb_data_check_get_ptr(
+        mrb: *mut mrb_state,
+        obj: mrb_value,
+        dtype: *const mrb_data_type,
+    ) -> *mut c_void;
+
+    pub fn mrb_raise(mrb: *mut mrb_state, c: *mut RClass, msg: *const c_char) -> !;
 
     pub fn mrb_ccontext_new(mrb: *mut mrb_state) -> *mut mrb_ccontext;
     pub fn mrb_ccontext_free(mrb: *mut mrb_state, cxt: *mut mrb_ccontext);
@@ -165,23 +219,39 @@ unsafe extern "C" {
     pub fn rgr_mrb_bool_value(b: u8) -> mrb_value;
     pub fn rgr_mrb_int_value(mrb: *mut mrb_state, v: mrb_int) -> mrb_value;
     pub fn rgr_mrb_float_value(mrb: *mut mrb_state, v: mrb_float) -> mrb_value;
+    pub fn rgr_mrb_symbol_value(sym: mrb_sym) -> mrb_value;
     pub fn rgr_mrb_obj_value(p: *mut c_void) -> mrb_value;
 
     pub fn rgr_mrb_nil_p(v: mrb_value) -> u8;
+    pub fn rgr_mrb_true_p(v: mrb_value) -> u8;
+    pub fn rgr_mrb_false_p(v: mrb_value) -> u8;
     pub fn rgr_mrb_test(v: mrb_value) -> u8;
     pub fn rgr_mrb_integer_p(v: mrb_value) -> u8;
     pub fn rgr_mrb_float_p(v: mrb_value) -> u8;
+    pub fn rgr_mrb_symbol_p(v: mrb_value) -> u8;
     pub fn rgr_mrb_string_p(v: mrb_value) -> u8;
     pub fn rgr_mrb_array_p(v: mrb_value) -> u8;
+    pub fn rgr_mrb_hash_p(v: mrb_value) -> u8;
 
     pub fn rgr_mrb_integer(v: mrb_value) -> mrb_int;
     pub fn rgr_mrb_float(v: mrb_value) -> mrb_float;
+    pub fn rgr_mrb_symbol(v: mrb_value) -> mrb_sym;
     pub fn rgr_mrb_str_ptr(v: mrb_value) -> *const c_char;
     pub fn rgr_mrb_str_len(v: mrb_value) -> mrb_int;
     pub fn rgr_mrb_ary_len(v: mrb_value) -> mrb_int;
     pub fn rgr_mrb_ary_ref(mrb: *mut mrb_state, ary: mrb_value, idx: mrb_int) -> mrb_value;
 
+    pub fn rgr_mrb_set_instance_tt_cdata(klass: *mut RClass);
+    pub fn rgr_mrb_data_wrap(
+        mrb: *mut mrb_state,
+        klass: *mut RClass,
+        ptr: *mut c_void,
+        dtype: *const mrb_data_type,
+    ) -> mrb_value;
+    pub fn rgr_mrb_data_set_ptr(obj: mrb_value, ptr: *mut c_void);
+
     pub fn rgr_mrb_object_class(mrb: *mut mrb_state) -> *mut RClass;
+    pub fn rgr_mrb_standard_error_class(mrb: *mut mrb_state) -> *mut RClass;
     pub fn rgr_mrb_gc_arena_save(mrb: *mut mrb_state) -> c_int;
     pub fn rgr_mrb_gc_arena_restore(mrb: *mut mrb_state, idx: c_int);
 

@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use rgr_core::RuntimeConfig;
+use rgr_http::HttpModule;
 use rgr_mruby::Vm;
+use rgr_rt::RtModule;
 use rgr_std::StdModule;
 
 enum Mode {
@@ -54,8 +56,11 @@ fn run() -> Result<(), String> {
     let vm = Vm::new().map_err(|e| e.format_with_backtrace())?;
 
     // Mount Rust host capability crates into the embedded mruby VM.
-    // Future crates (e.g. `rgr-http`, `rgr-tui`) plug in here with `vm.mount(...)`.
     vm.mount(&StdModule)
+        .map_err(|e| e.format_with_backtrace())?;
+    vm.mount(&RtModule)
+        .map_err(|e| e.format_with_backtrace())?;
+    vm.mount(&HttpModule)
         .map_err(|e| e.format_with_backtrace())?;
 
     match mode {
