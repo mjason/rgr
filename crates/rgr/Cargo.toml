@@ -20,5 +20,8 @@ rgr-std.workspace = true
 rgr-tui.workspace = true
 rustyline = "15"
 
+[dev-dependencies]
+serde_json = "1"
+
 [lints]
 workspace = true

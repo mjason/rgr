@@ -1348,6 +1348,7 @@ dependencies = [
  "rgr-std",
  "rgr-tui",
  "rustyline",
+ "serde_json",
 ]
 
 [[package]]

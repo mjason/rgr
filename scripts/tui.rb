@@ -2,7 +2,8 @@
 #
 # Starter declarative Ratatui TUI entrypoint (Thread 1 in `rgr --tui`).
 # Communicates with Thread 2 Agent VM strictly over ACP JSON-RPC 2.0.
-# Supports multi-line prompts (Shift+Enter / Alt+Enter / Ctrl+J for newline, Enter to send).
+# Supports multi-line prompts (Shift+Enter / Alt+Enter / Ctrl+J for newline, Enter to send)
+# and token-by-token streaming updates.
 
 Rgr::Loop.run do
   client = Rgr::Acp::Client.new
@@ -16,8 +17,38 @@ Rgr::Loop.run do
   status_text = "Connecting..."
   busy = false
   scroll = 0
+  auto_scroll = true
+  streaming_role = nil # nil | :agent | :thought
   session_id = nil
   max_input_lines = 6
+
+  append_stream_chunk = lambda do |role, chunk|
+    return if chunk.empty?
+    parts = chunk.split("\n", -1)
+    parts.each_with_index do |part, idx|
+      if idx == 0 && streaming_role == role && !messages.empty?
+        last_line = messages.last
+        if last_line.is_a?(Array)
+          last_line << (role == :thought ? { text: part, style: { fg: :dark_gray } } : part)
+        else
+          messages[-1] = "#{last_line}#{part}"
+        end
+      elsif idx == 0
+        if role == :thought
+          messages << [{ text: "[thought] ", style: { fg: :dark_gray, bold: true } }, { text: part, style: { fg: :dark_gray } }]
+        else
+          messages << [{ text: "Agent: ", style: { fg: :green, bold: true } }, part]
+        end
+        streaming_role = role
+      else
+        if role == :thought
+          messages << [{ text: part, style: { fg: :dark_gray } }]
+        else
+          messages << [part]
+        end
+      end
+    end
+  end
 
   redraw = lambda do
     input_lines = input_buf.split("\n", -1)
@@ -26,6 +57,10 @@ Rgr::Loop.run do
     input_scroll = line_count > visible_lines ? (line_count - visible_lines) : 0
     cursor_row = line_count - 1
     cursor_col = Rgr::Tui.display_width(input_lines.last.to_s)
+
+    if auto_scroll
+      scroll = [messages.size - 12, 0].max
+    end
 
     Rgr::Tui.render({
       type: :vstack,
@@ -44,7 +79,7 @@ Rgr::Loop.run do
           title: busy ? "Prompt (busy - Esc to cancel)" : "Prompt (Enter: send | Shift+Enter / Ctrl+J: newline)",
           border: :rounded,
           text: input_buf,
-          placeholder: "Ask the agent or run `/eval ...`",
+          placeholder: "Ask the agent, or try /status, /docs, /eval 1 + 2",
           cursor: cursor_col,
           cursor_row: cursor_row,
           scroll: input_scroll,
@@ -65,19 +100,21 @@ Rgr::Loop.run do
     case upd["sessionUpdate"]
     when "agent_message_chunk"
       chunk = upd["content"] ? upd["content"]["text"].to_s : ""
-      chunk.split("\n", -1).each_with_index do |part, idx|
-        if idx == 0
-          messages << [{ text: "Agent: ", style: { fg: :green, bold: true } }, part]
-        else
-          messages << part
-        end
-      end
+      append_stream_chunk.call(:agent, chunk)
+      redraw.call
+    when "agent_thought_chunk"
+      chunk = upd["content"] ? upd["content"]["text"].to_s : ""
+      append_stream_chunk.call(:thought, chunk)
       redraw.call
     when "tool_call"
+      streaming_role = nil
       messages << [{ text: "[tool] ", style: { fg: :yellow, bold: true } }, "#{upd['title']} (#{upd['status']})"]
       redraw.call
     when "tool_call_update"
-      messages << [{ text: "[tool] ", style: { fg: :yellow } }, "#{upd['toolCallId']} -> #{upd['status']}"]
+      streaming_role = nil
+      st = upd["status"].to_s
+      color = st == "failed" ? :red : :yellow
+      messages << [{ text: "[tool] ", style: { fg: color } }, "#{upd['toolCallId']} -> #{st}"]
       redraw.call
     end
   end
@@ -85,10 +122,12 @@ Rgr::Loop.run do
   client.start
   redraw.call
 
-  client.initialize_agent
-  sess = client.new_session(cwd: ".")
+  init_res = client.initialize_agent
+  agent_info = init_res.is_a?(Hash) ? (init_res["agentInfo"] || {}) : {}
+  sess = client.new_session(cwd: Dir.pwd)
   session_id = sess["sessionId"]
-  status_text = "Connected (session: #{session_id})"
+  model_label = agent_info["model"] ? " | #{agent_info['provider']}/#{agent_info['model']}" : ""
+  status_text = "Connected (#{session_id}#{model_label})"
   redraw.call
 
   Rgr::Tui.each_event do |ev|
@@ -102,6 +141,7 @@ Rgr::Loop.run do
       elsif code == "esc"
         client.cancel(session_id) if busy && session_id
       elsif code == "up"
+        auto_scroll = false
         scroll = [scroll - 1, 0].max
       elsif code == "down"
         scroll += 1
@@ -113,6 +153,8 @@ Rgr::Loop.run do
         prompt_text = input_buf.strip
         unless prompt_text.empty? || busy
           input_buf = +""
+          streaming_role = nil
+          auto_scroll = true
           prompt_text.split("\n", -1).each_with_index do |line, idx|
             if idx == 0
               messages << [{ text: "You: ", style: { fg: :cyan, bold: true } }, line]
@@ -127,11 +169,12 @@ Rgr::Loop.run do
           Rgr::Loop.spawn do
             begin
               res = client.prompt(session_id, prompt_text)
-              status_text = "Done (#{res['stopReason']})"
+              status_text = "Done (#{res['stopReason']}#{model_label})"
             rescue => e
               messages << [{ text: "Error: ", style: { fg: :red, bold: true } }, e.message]
               status_text = "Error"
             ensure
+              streaming_role = nil
               busy = false
               redraw.call
             end

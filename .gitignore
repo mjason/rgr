@@ -3,3 +3,5 @@
 **/*.rs.bk
 *.swp
 .DS_Store
+.rgr/.env
+.rgr/*.failed
