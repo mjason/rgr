@@ -18,6 +18,7 @@ rgr-mruby.workspace = true
 rgr-rt.workspace = true
 rgr-std.workspace = true
 rgr-tui.workspace = true
+rustyline = "15"
 
 [lints]
 workspace = true

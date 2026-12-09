@@ -8,16 +8,36 @@
 MRuby::Build.new do |conf|
   conf.toolchain
 
-  # Standard mruby gembox (includes compiler, fiber, print, io, etc.)
-  conf.gembox "default"
+  # Core standard library gemboxes (includes mruby-regexp, mruby-io, mruby-dir,
+  # mruby-socket, mruby-env, mruby-process, mruby-time, mruby-set, mruby-pack,
+  # mruby-fiber, mruby-eval, mruby-binding, mruby-bigint, etc.)
+  conf.gembox "stdlib"
+  conf.gembox "stdlib-ext"
+  conf.gembox "stdlib-io"
+  conf.gembox "math"
+  conf.gembox "metaprog"
+
+  # Bytecode compiler & build flags exporter (`libmruby.flags.mak` for rgr-mruby-sys)
+  conf.gem core: "mruby-bin-mrbc"
+  conf.gem core: "mruby-bin-config"
+
+  # Additional curated mruby 4.1.0 core gems for agent & scripting ergonomics.
+  # Deliberately excluded:
+  # - mruby-exit  (exit! calls C exit() and would abruptly terminate the Rust host/TUI)
+  # - mruby-sleep (blocking Kernel#sleep would stall the rgr-rt Fiber event loop)
+  # - mruby-task  (preemptive timer scheduler conflicts with rgr-rt & eval_guard)
+  conf.gem core: "mruby-strftime"
+  conf.gem core: "mruby-encoding"
+  conf.gem core: "mruby-error"
+  conf.gem core: "mruby-benchmark"
+  conf.gem core: "mruby-os-memsize"
 
   # UTF-8 string support (recommended for modern agent text/JSON handling)
   conf.cc.defines << "MRB_UTF8_STRING"
 
+  # Required by rgr's bytecode-level eval_guard (`mrb->code_fetch_hook`)
+  conf.cc.defines << "MRB_USE_DEBUG_HOOK"
+
   # Enable debug info so Ruby stack traces report file names and line numbers
   conf.enable_debug
-
-  # Add additional C mrbgems below, e.g.:
-  # conf.gem core: "mruby-eval"
-  # conf.gem github: "mattn/mruby-json"
 end

@@ -1,5 +1,8 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <mruby.h>
 #include <mruby/array.h>
 #include <mruby/class.h>
@@ -7,8 +10,11 @@
 #include <mruby/data.h>
 #include <mruby/error.h>
 #include <mruby/hash.h>
+#include <mruby/internal.h>
+#include <mruby/proc.h>
 #include <mruby/string.h>
 #include <mruby/value.h>
+#include <mruby/variable.h>
 
 /* Keep Rust's `#[repr(C)] struct mrb_value { w: usize }` layout-checked at compile time. */
 _Static_assert(sizeof(mrb_value) == sizeof(uintptr_t),
@@ -190,6 +196,23 @@ void rgr_mrb_ccontext_set_capture_errors(mrb_ccontext *cxt, uint8_t enable) {
     cxt->capture_errors = enable ? 1 : 0;
 }
 
+void rgr_mrb_ccontext_set_no_exec(mrb_ccontext *cxt, uint8_t enable) {
+    cxt->no_exec = enable ? 1 : 0;
+}
+
+mrb_value rgr_mrb_top_run_proc(mrb_state *mrb, mrb_value proc_val) {
+    if (!mrb_proc_p(proc_val)) {
+        return proc_val;
+    }
+    struct RProc *proc = mrb_proc_ptr(proc_val);
+    struct RClass *target = mrb->object_class;
+    MRB_PROC_SET_TARGET_CLASS(proc, target);
+    if (mrb->c->ci) {
+        mrb_vm_ci_target_class_set(mrb->c->ci, target);
+    }
+    return mrb_top_run(mrb, proc, mrb_top_self(mrb), 0);
+}
+
 typedef void (*rgr_mrb_code_fetch_hook_t)(
     mrb_state *mrb,
     const void *irep,
@@ -217,4 +240,195 @@ uint8_t rgr_mrb_has_debug_hook_support(void) {
 #else
     return 0;
 #endif
+}
+
+/* ---------- Persistent REPL session (inspired by official mirb) ---------- */
+
+typedef struct rgr_repl_state {
+    mrb_state *mrb;
+    mrb_ccontext *cxt;
+    mrb_int stack_keep;
+} rgr_repl_state;
+
+enum {
+    RGR_REPL_OK = 0,
+    RGR_REPL_INCOMPLETE = 1,
+    RGR_REPL_SYNTAX_ERROR = 2,
+    RGR_REPL_EXCEPTION = 3
+};
+
+static mrb_bool rgr_is_code_block_open(struct mrb_parser_state *parser) {
+    if (parser->parsing_heredoc != NULL) return TRUE;
+    if (parser->lex_strterm) return TRUE;
+
+    if (parser->nerr > 0) {
+        const char unexpected_end[] = "syntax error, unexpected end of file";
+        const char unexpected_eoi[] = "syntax error, unexpected end-of-input";
+        const char *message = parser->error_buffer[0].message;
+        if (message == NULL) return FALSE;
+
+        if (strncmp(message, unexpected_end, sizeof(unexpected_end) - 1) == 0 ||
+            strncmp(message, unexpected_eoi, sizeof(unexpected_eoi) - 1) == 0) {
+            return TRUE;
+        }
+        if (strcmp(message, "syntax error, unexpected keyword_end") == 0 ||
+            strcmp(message, "syntax error, unexpected tREGEXP_BEG") == 0) {
+            return FALSE;
+        }
+        return FALSE;
+    }
+
+    switch (parser->lstate) {
+    case EXPR_DOT:
+    case EXPR_CLASS:
+    case EXPR_FNAME:
+    case EXPR_VALUE:
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+rgr_repl_state *rgr_repl_new(mrb_state *mrb, const char *filename) {
+    rgr_repl_state *repl = (rgr_repl_state *)calloc(1, sizeof(rgr_repl_state));
+    if (repl == NULL) {
+        return NULL;
+    }
+    mrb_ccontext *cxt = mrb_ccontext_new(mrb);
+    if (cxt == NULL) {
+        free(repl);
+        return NULL;
+    }
+
+    repl->mrb = mrb;
+    repl->cxt = cxt;
+    repl->stack_keep = 0;
+
+    /* Declare local variable `_ = nil` in slot 1 so REPL retains last value. */
+    struct mrb_parser_state *parser = mrb_parse_string(mrb, "_ = nil", cxt);
+    if (parser != NULL) {
+        struct RProc *proc = mrb_generate_code(mrb, parser);
+        if (proc != NULL) {
+            mrb_vm_run(mrb, proc, mrb_top_self(mrb), 0);
+            repl->stack_keep = proc->body.irep->nlocals;
+            mrb->exc = NULL;
+        }
+        mrb_parser_free(parser);
+    }
+
+    cxt->capture_errors = TRUE;
+    cxt->lineno = 1;
+    mrb_ccontext_filename(mrb, cxt, filename ? filename : "(rgr-irb)");
+    return repl;
+}
+
+int rgr_repl_compile(
+    rgr_repl_state *repl,
+    const char *code,
+    size_t len,
+    mrb_value *out_proc,
+    int *err_line,
+    int *err_col,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    mrb_state *mrb = repl->mrb;
+    mrb_ccontext *cxt = repl->cxt;
+
+    if (out_proc) *out_proc = mrb_nil_value();
+    if (err_line) *err_line = 0;
+    if (err_col) *err_col = 0;
+    if (err_buf && err_buf_len > 0) err_buf[0] = '\0';
+
+    struct mrb_parser_state *parser = mrb_parser_new(mrb);
+    if (parser == NULL) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "failed to allocate mruby parser");
+        }
+        return RGR_REPL_SYNTAX_ERROR;
+    }
+
+    parser->s = code;
+    parser->send = code + len;
+    parser->lineno = cxt->lineno;
+    mrb_parser_parse(parser, cxt);
+
+    if (rgr_is_code_block_open(parser)) {
+        mrb_parser_free(parser);
+        return RGR_REPL_INCOMPLETE;
+    }
+
+    if (parser->nerr > 0) {
+        int abs_line = parser->error_buffer[0].lineno;
+        int rel_line = abs_line - cxt->lineno + 1;
+        if (rel_line < 1) rel_line = 1;
+        if (err_line) *err_line = rel_line;
+        if (err_col) *err_col = parser->error_buffer[0].column;
+        if (err_buf && err_buf_len > 0) {
+            const char *msg = parser->error_buffer[0].message;
+            snprintf(err_buf, err_buf_len, "%s", msg ? msg : "syntax error");
+        }
+        mrb_parser_free(parser);
+        return RGR_REPL_SYNTAX_ERROR;
+    }
+
+    struct RProc *proc = mrb_generate_code(mrb, parser);
+    mrb_parser_free(parser);
+    if (proc == NULL) {
+        if (err_buf && err_buf_len > 0) {
+            snprintf(err_buf, err_buf_len, "failed to generate mruby bytecode");
+        }
+        return RGR_REPL_SYNTAX_ERROR;
+    }
+
+    if (out_proc) *out_proc = mrb_obj_value(proc);
+    return RGR_REPL_OK;
+}
+
+int rgr_repl_run(
+    rgr_repl_state *repl,
+    mrb_value proc_val,
+    int lines,
+    mrb_value *out_val
+) {
+    mrb_state *mrb = repl->mrb;
+    mrb_ccontext *cxt = repl->cxt;
+    if (out_val) *out_val = mrb_nil_value();
+
+    if (!mrb_proc_p(proc_val)) {
+        return RGR_REPL_OK;
+    }
+    struct RProc *proc = mrb_proc_ptr(proc_val);
+
+    if (mrb->c->cibase->u.env) {
+        struct REnv *e = mrb_vm_ci_env(mrb->c->cibase);
+        if (e && MRB_ENV_LEN(e) < proc->body.irep->nlocals) {
+            MRB_ENV_SET_LEN(e, proc->body.irep->nlocals);
+        }
+    }
+
+    mrb_value result = mrb_vm_run(mrb, proc, mrb_top_self(mrb), repl->stack_keep);
+    repl->stack_keep = proc->body.irep->nlocals;
+    cxt->lineno = (uint16_t)(cxt->lineno + lines);
+
+    if (mrb->exc != NULL) {
+        return RGR_REPL_EXCEPTION;
+    }
+
+    /* Update `_` (local slot 1) with last successful evaluation result. */
+    if (repl->stack_keep >= 2 && mrb->c->ci && mrb->c->ci->stack) {
+        *(mrb->c->ci->stack + 1) = result;
+    }
+
+    if (out_val) *out_val = result;
+    return RGR_REPL_OK;
+}
+
+void rgr_repl_free(rgr_repl_state *repl) {
+    if (repl == NULL) return;
+    if (repl->cxt != NULL) {
+        mrb_ccontext_free(repl->mrb, repl->cxt);
+        repl->cxt = NULL;
+    }
+    free(repl);
 }

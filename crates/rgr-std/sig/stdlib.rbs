@@ -1,0 +1,212 @@
+# RBS signatures for standard Ruby libraries available in `rgr`
+# (mruby 4.1.0 curated core gems + `rgr-std` Ruby stdlib compatibility layer).
+#
+# Built-in `require` features (no-op, already loaded):
+#   "json", "http", "fileutils", "pathname", "base64", "digest",
+#   "digest/sha2", "digest/sha1", "digest/md5", "securerandom",
+#   "shellwords", "uri", "strscan", "benchmark", "time", "set", "socket"
+
+class IO
+  def self.write: (String path, Object string, ?Integer? offset, ?mode: String?) -> Integer
+  def self.binread: (String path, ?Integer? length, ?Integer? offset) -> String?
+  def self.binwrite: (String path, Object string, ?Integer? offset, ?mode: String?) -> Integer
+  def self.readlines: (String path, ?chomp: bool) -> Array[String]
+end
+
+class File < IO
+  FNM_DOTMATCH: Integer
+  FNM_CASEFOLD: Integer
+  def self.empty?: (String path) -> bool
+end
+
+class Dir
+  def self.glob: (String | Array[String] pattern, ?Integer flags, ?base: String?) -> Array[String]
+               | (String | Array[String] pattern, ?Integer flags, ?base: String?) { (String) -> void } -> nil
+  def self.[]: (*String patterns, ?base: String?) -> Array[String]
+end
+
+module FileUtils
+  def self.mkdir_p: (String | Array[String] list) -> (String | Array[String])
+  def self.mkdir: (String | Array[String] list) -> (String | Array[String])
+  def self.rm: (String | Array[String] list, ?force: bool) -> Array[String]
+  def self.rm_f: (String | Array[String] list) -> Array[String]
+  def self.rm_r: (String | Array[String] list, ?force: bool) -> Array[String]
+  def self.rm_rf: (String | Array[String] list) -> Array[String]
+  def self.cp: (String src, String dst) -> nil
+  def self.cp_r: (String src, String dst) -> nil
+  def self.mv: (String src, String dst) -> nil
+  def self.touch: (String | Array[String] list) -> Array[String]
+  def self.pwd: () -> String
+  def self.cd: [T] (String dir) { (String) -> T } -> T
+             | (String dir) -> Integer
+end
+
+class Pathname
+  def self.pwd: () -> Pathname
+  def initialize: (String | Pathname path) -> void
+  def to_s: () -> String
+  def +: (String | Pathname other) -> Pathname
+  def /: (String | Pathname other) -> Pathname
+  def join: (*(String | Pathname) parts) -> Pathname
+  def basename: (?String? suffix) -> Pathname
+  def dirname: () -> Pathname
+  def parent: () -> Pathname
+  def extname: () -> String
+  def expand_path: (?String? dir) -> Pathname
+  def realpath: () -> Pathname
+  def absolute?: () -> bool
+  def relative?: () -> bool
+  def exist?: () -> bool
+  def file?: () -> bool
+  def directory?: () -> bool
+  def symlink?: () -> bool
+  def empty?: () -> bool
+  def size: () -> Integer
+  def read: () -> String
+  def binread: () -> String
+  def write: (Object string, ?Integer? offset, ?mode: String?) -> Integer
+  def binwrite: (Object string, ?Integer? offset, ?mode: String?) -> Integer
+  def readlines: (?chomp: bool) -> Array[String]
+  def mkpath: () -> self
+  def rmtree: () -> self
+  def unlink: () -> self
+  def children: (?bool with_directory) -> Array[Pathname]
+  def glob: (String | Array[String] pattern, ?Integer flags) -> Array[Pathname]
+end
+
+module Base64
+  def self.encode64: (String bin) -> String
+  def self.strict_encode64: (String bin) -> String
+  def self.urlsafe_encode64: (String bin, ?padding: bool) -> String
+  def self.decode64: (String str) -> String
+  def self.strict_decode64: (String str) -> String
+  def self.urlsafe_decode64: (String str) -> String
+end
+
+module Digest
+  def self.hexencode: (String str) -> String
+
+  class Base
+    def self.digest: (String data) -> String
+    def self.hexdigest: (String data) -> String
+    def self.base64digest: (String data) -> String
+    def self.file: (String path) -> instance
+    def update: (String str) -> self
+    def <<: (String str) -> self
+    def reset: () -> self
+    def digest: (?String? str) -> String
+    def hexdigest: (?String? str) -> String
+    def base64digest: (?String? str) -> String
+  end
+
+  class SHA256 < Base
+  end
+
+  class SHA384 < Base
+  end
+
+  class SHA512 < Base
+  end
+
+  class SHA1 < Base
+  end
+
+  class MD5 < Base
+  end
+end
+
+module SecureRandom
+  def self.random_bytes: (?Integer? n) -> String
+  def self.bytes: (?Integer? n) -> String
+  def self.hex: (?Integer? n) -> String
+  def self.base64: (?Integer? n) -> String
+  def self.urlsafe_base64: (?Integer? n, ?bool padding) -> String
+  def self.uuid: () -> String
+  def self.alphanumeric: (?Integer? n, ?chars: Array[String]?) -> String
+  def self.random_number: (?Integer | Float | Range[untyped] n) -> (Integer | Float)
+end
+
+module Shellwords
+  def self.shellescape: (String str) -> String
+  def self.escape: (String str) -> String
+  def self.shelljoin: (Array[Object] array) -> String
+  def self.join: (Array[Object] array) -> String
+  def self.shellsplit: (String line) -> Array[String]
+  def self.split: (String line) -> Array[String]
+end
+
+module URI
+  class InvalidURIError < StandardError
+  end
+
+  class Generic
+    attr_accessor scheme: String?
+    attr_accessor userinfo: String?
+    attr_accessor host: String?
+    attr_accessor port: Integer?
+    attr_accessor path: String
+    attr_accessor query: String?
+    attr_accessor fragment: String?
+    def user: () -> String?
+    def password: () -> String?
+    def request_uri: () -> String
+    def to_s: () -> String
+  end
+
+  class HTTP < Generic
+  end
+
+  class HTTPS < HTTP
+  end
+
+  def self.parse: (String | Generic uri) -> Generic
+  def self.encode_www_form_component: (Object str) -> String
+  def self.decode_www_form_component: (String str) -> String
+  def self.encode_www_form: (Enumerable[[Object, Object]] enum) -> String
+  def self.decode_www_form: (String str) -> Array[[String, String]]
+end
+
+class StringScanner
+  attr_reader string: String
+  attr_accessor pos: Integer
+  def initialize: (String string) -> void
+  def eos?: () -> bool
+  def bol?: () -> bool
+  def rest: () -> String
+  def rest_size: () -> Integer
+  def peek: (Integer len) -> String
+  def getch: () -> String?
+  def scan: (Regexp | String pattern) -> String?
+  def check: (Regexp | String pattern) -> String?
+  def skip: (Regexp | String pattern) -> Integer?
+  def scan_until: (Regexp | String pattern) -> String?
+  def check_until: (Regexp | String pattern) -> String?
+  def skip_until: (Regexp | String pattern) -> Integer?
+  def matched: () -> String?
+  def matched_size: () -> Integer?
+  def matched?: () -> bool
+  def []: (Integer | Symbol | String idx) -> String?
+  def captures: () -> Array[String?]?
+  def pre_match: () -> String?
+  def post_match: () -> String?
+  def unscan: () -> self
+  def reset: () -> self
+  def terminate: () -> self
+end
+
+class Time
+  def strftime: (String format) -> String
+  def iso8601: (?Integer fraction_digits) -> String
+  def self.iso8601: (String str) -> Time
+end
+
+module Encoding
+  UTF_8: untyped
+  ASCII_8BIT: untyped
+  BINARY: untyped
+end
+
+module Benchmark
+  def self.measure: (?String label) { () -> void } -> untyped
+  def self.realtime: () { () -> void } -> Float
+end

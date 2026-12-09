@@ -148,6 +148,26 @@ module Rgr
   # ---------- Ruby Script Loader (`require` / `require_relative` / `load`) ----------
 
   module Loader
+    BUILTIN_FEATURES = {
+      "json" => true,
+      "http" => true,
+      "fileutils" => true,
+      "pathname" => true,
+      "base64" => true,
+      "digest" => true,
+      "digest/sha2" => true,
+      "digest/sha1" => true,
+      "digest/md5" => true,
+      "securerandom" => true,
+      "shellwords" => true,
+      "uri" => true,
+      "strscan" => true,
+      "benchmark" => true,
+      "time" => true,
+      "set" => true,
+      "socket" => true,
+    }
+
     @file_stack = []
 
     class << self
@@ -166,6 +186,9 @@ module Rgr
       end
 
       def require_file(feature)
+        key = feature.to_s.sub(/\.rb\z/, "")
+        return false if BUILTIN_FEATURES[key]
+
         resolved = resolve_path(feature, search_load_path: true)
         raise LoadError, "cannot load such file -- #{feature}" unless resolved
         return false if $LOADED_FEATURES.include?(resolved)
@@ -179,9 +202,24 @@ module Rgr
         true
       end
 
-      def require_relative_file(relative_path)
-        base = current_dir
-        joined = "#{base}/#{relative_path}"
+      def caller_file(frames)
+        return nil unless frames && !frames.empty?
+        frame = frames.first.to_s
+        path = frame.sub(/:\d+(?::in .*)?\z/, "")
+        return nil if path.empty? || path == "-e" || path == "-" ||
+                      path.start_with?("(") || path.start_with?("<")
+        path
+      end
+
+      def require_relative_file(relative_path, caller_path: nil)
+        base =
+          if caller_path
+            File.dirname(File.expand_path(caller_path))
+          else
+            current_dir
+          end
+        rel = relative_path.to_s
+        joined = rel.start_with?("/") ? rel : "#{base}/#{rel}"
         resolved = resolve_path(joined, search_load_path: false)
         raise LoadError, "cannot load such file -- #{relative_path} (from #{base})" unless resolved
         return false if $LOADED_FEATURES.include?(resolved)
@@ -278,10 +316,17 @@ module Kernel
   end
 
   def require_relative(relative_path)
-    Rgr::Loader.require_relative_file(relative_path)
+    caller_path = Rgr::Loader.caller_file(caller(1, 1))
+    Rgr::Loader.require_relative_file(relative_path, caller_path: caller_path)
   end
 
   def load(path)
     Rgr::Loader.load_file(path)
+  end
+
+  def __dir__
+    path = Rgr::Loader.caller_file(caller(1, 1))
+    return nil unless path
+    File.dirname(File.expand_path(path))
   end
 end

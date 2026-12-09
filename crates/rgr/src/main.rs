@@ -1,7 +1,12 @@
-//! `rgr` Rust host binary with outer Supervisor reboot loops, ACP stdio server
-//! mode (`--acp`), and 2-thread dual-VM interactive TUI mode (`--tui`).
+//! `rgr` Rust host binary with outer Supervisor reboot loops, Ruby script/code
+//! execution (`-e`, `-`, `-I`, `-r`, `ARGV`), interactive `irb`-style REPL
+//! (`irb` / `repl`), ACP stdio server mode (`--acp`), and 2-thread dual-VM
+//! interactive TUI mode (`--tui`).
+
+mod repl;
 
 use std::env;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
@@ -12,96 +17,221 @@ use rgr_exec::{EXEC_RBS, ExecModule};
 use rgr_http::{HTTP_RBS, HttpModule};
 use rgr_mruby::{RuntimeError, Vm};
 use rgr_rt::{LOOP_RBS, RtModule};
-use rgr_std::{BootFailure, HostBridge, StdModule, register_doc, run_entry_file};
+use rgr_std::{
+    BootFailure, HostBridge, StdModule, prepend_load_paths, register_doc, require_feature,
+    run_entry_file,
+};
 use rgr_tui::{TUI_RBS, TuiModule, TuiSession};
+
+#[derive(Debug, Clone, Default)]
+struct RubyOpts {
+    load_paths: Vec<String>,
+    requires: Vec<String>,
+    script_args: Vec<String>,
+}
 
 enum Mode {
     File {
         path: PathBuf,
         acp_stdio: bool,
+        opts: RubyOpts,
     },
     Tui {
         tui_script: PathBuf,
         agent_script: PathBuf,
     },
-    Eval(String),
+    Eval {
+        snippets: Vec<String>,
+        opts: RubyOpts,
+    },
+    Stdin {
+        opts: RubyOpts,
+    },
+    Repl {
+        opts: RubyOpts,
+    },
+    Version,
     Help,
 }
 
-fn parse_args(config: &RuntimeConfig) -> Result<Mode, String> {
-    let mut args = env::args().skip(1);
-    match args.next().as_deref() {
-        None => Ok(Mode::File {
-            path: config.entry_script.clone(),
-            acp_stdio: false,
-        }),
-        Some("-h" | "--help") => Ok(Mode::Help),
-        Some("-e") => {
-            let code = args
-                .next()
-                .ok_or_else(|| "missing Ruby code after `-e`".to_owned())?;
-            Ok(Mode::Eval(code))
-        }
-        Some("--acp") => {
-            let path = args
-                .next()
-                .map_or_else(|| PathBuf::from("scripts/agent.rb"), PathBuf::from);
-            Ok(Mode::File {
-                path,
-                acp_stdio: true,
-            })
-        }
-        Some("--tui") => {
-            let mut tui_script = PathBuf::from("scripts/tui.rb");
-            let mut agent_script = PathBuf::from("scripts/agent.rb");
-            while let Some(flag) = args.next() {
-                match flag.as_str() {
-                    "--tui-script" => {
-                        let p = args
-                            .next()
-                            .ok_or_else(|| "missing path after `--tui-script`".to_owned())?;
-                        tui_script = PathBuf::from(p);
-                    }
-                    "--agent-script" => {
-                        let p = args
-                            .next()
-                            .ok_or_else(|| "missing path after `--agent-script`".to_owned())?;
-                        agent_script = PathBuf::from(p);
-                    }
-                    other => {
-                        return Err(format!("unknown option `{other}` for `--tui`"));
-                    }
-                }
-            }
-            Ok(Mode::Tui {
-                tui_script,
-                agent_script,
-            })
-        }
-        Some(path) => Ok(Mode::File {
-            path: PathBuf::from(path),
-            acp_stdio: false,
-        }),
+fn take_opt_value(
+    flag: &str,
+    attached: &str,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<String, String> {
+    if !attached.is_empty() {
+        return Ok(attached.to_owned());
     }
+    args.next()
+        .ok_or_else(|| format!("missing argument after `{flag}`"))
+}
+
+fn parse_tui_args(args: &mut impl Iterator<Item = String>) -> Result<Mode, String> {
+    let mut tui_script = PathBuf::from("scripts/tui.rb");
+    let mut agent_script = PathBuf::from("scripts/agent.rb");
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Mode::Help),
+            "--tui-script" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "missing path after `--tui-script`".to_owned())?;
+                tui_script = PathBuf::from(p);
+            }
+            "--agent-script" => {
+                let p = args
+                    .next()
+                    .ok_or_else(|| "missing path after `--agent-script`".to_owned())?;
+                agent_script = PathBuf::from(p);
+            }
+            other => {
+                return Err(format!("unknown option `{other}` for `--tui`"));
+            }
+        }
+    }
+    Ok(Mode::Tui {
+        tui_script,
+        agent_script,
+    })
+}
+
+fn parse_args_from<I>(config: &RuntimeConfig, iter: I) -> Result<Mode, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = iter.into_iter();
+    let mut opts = RubyOpts::default();
+    let mut snippets: Vec<String> = Vec::new();
+    let mut repl_mode = false;
+    let mut acp_stdio = false;
+    let mut read_stdin = false;
+    let mut script_path: Option<PathBuf> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Mode::Help),
+            "-v" | "--version" => return Ok(Mode::Version),
+            "--tui" => return parse_tui_args(&mut args),
+            "--acp" => {
+                acp_stdio = true;
+            }
+            "irb" | "repl" | "--irb" | "--repl" if script_path.is_none() && snippets.is_empty() => {
+                repl_mode = true;
+            }
+            "--" => {
+                opts.script_args.extend(args);
+                break;
+            }
+            "-" => {
+                read_stdin = true;
+                opts.script_args.extend(args);
+                break;
+            }
+            s if s.starts_with("-e") => {
+                let code = take_opt_value("-e", &s[2..], &mut args)?;
+                snippets.push(code);
+            }
+            s if s.starts_with("-I") => {
+                let dir = take_opt_value("-I", &s[2..], &mut args)?;
+                opts.load_paths.push(dir);
+            }
+            s if s.starts_with("-r") => {
+                let feat = take_opt_value("-r", &s[2..], &mut args)?;
+                opts.requires.push(feat);
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option `{s}` (try `rgr --help`)"));
+            }
+            other => {
+                if snippets.is_empty() && !repl_mode {
+                    script_path = Some(PathBuf::from(other));
+                    opts.script_args.extend(args);
+                    break;
+                }
+                opts.script_args.push(other.to_owned());
+                opts.script_args.extend(args);
+                break;
+            }
+        }
+    }
+
+    if acp_stdio && (repl_mode || !snippets.is_empty() || read_stdin) {
+        return Err("`--acp` cannot be combined with `-e`, `-`, or `irb`".to_owned());
+    }
+    if repl_mode {
+        return Ok(Mode::Repl { opts });
+    }
+    if !snippets.is_empty() {
+        return Ok(Mode::Eval { snippets, opts });
+    }
+    if read_stdin {
+        return Ok(Mode::Stdin { opts });
+    }
+    if acp_stdio {
+        let path = script_path.unwrap_or_else(|| PathBuf::from("scripts/agent.rb"));
+        return Ok(Mode::File {
+            path,
+            acp_stdio: true,
+            opts,
+        });
+    }
+
+    Ok(Mode::File {
+        path: script_path.unwrap_or_else(|| config.entry_script.clone()),
+        acp_stdio: false,
+        opts,
+    })
 }
 
 fn print_usage() {
-    println!("rgr {} (Rust host + embedded C mruby)", rgr_core::VERSION);
+    println!(
+        "rgr {} (Rust host + embedded C mruby 4.1.0)",
+        rgr_core::VERSION
+    );
     println!();
     println!("Usage:");
     println!("  rgr                               Run default entrypoint (scripts/main.rb)");
-    println!("  rgr <script.rb>                   Run a specific mruby script");
+    println!("  rgr [opts] <script.rb> [args...]  Run a Ruby script with ARGV");
+    println!("  rgr [opts] -e <code> [-e ...]     Evaluate one or more inline Ruby snippets");
+    println!("  rgr [opts] - [args...]            Read and evaluate Ruby code from stdin");
+    println!("  rgr [opts] irb | repl             Start interactive irb-style Ruby REPL");
     println!("  rgr --tui [--tui-script P] [--agent-script P]");
     println!("                                    Run 2-thread dual-VM TUI + ACP Agent");
     println!("  rgr --acp [scripts/agent.rb]      Run as an ACP JSON-RPC 2.0 server over stdio");
-    println!("  rgr -e <code>                     Evaluate inline mruby code");
-    println!("  rgr -h, --help                    Show this help message");
+    println!();
+    println!("Options:");
+    println!("  -e <code>         Evaluate inline Ruby code (repeatable)");
+    println!("  -I <dir>          Prepend directory to $LOAD_PATH (repeatable)");
+    println!("  -r <library>      Require library before execution (repeatable)");
+    println!("  -v, --version     Show version info");
+    println!("  -h, --help        Show this help message");
+}
+
+fn apply_ruby_opts(vm: &Vm, program_name: &str, opts: &RubyOpts) -> Result<(), String> {
+    let ctx = vm.ctx();
+
+    let argv = ctx.new_array(opts.script_args.len());
+    for arg in &opts.script_args {
+        ctx.array_push(argv, ctx.str(arg));
+    }
+    ctx.define_global_const(c"ARGV", argv);
+    ctx.set_global(c"$0", ctx.str(program_name));
+
+    prepend_load_paths(ctx, &opts.load_paths).map_err(|e| e.format_with_backtrace())?;
+
+    for feat in &opts.requires {
+        require_feature(ctx, feat).map_err(|e| e.format_with_backtrace())?;
+    }
+
+    Ok(())
 }
 
 fn boot_vm(
     bridge: &HostBridge,
     acp_endpoint: Option<&AcpEndpoint>,
     tui_session: Option<&TuiSession>,
+    program_name: &str,
+    opts: &RubyOpts,
 ) -> Result<Vm, String> {
     bridge.begin_boot();
 
@@ -130,6 +260,8 @@ fn boot_vm(
     register_doc(ctx, "acp", ACP_RBS).map_err(|e| e.format_with_backtrace())?;
     register_doc(ctx, "tui", TUI_RBS).map_err(|e| e.format_with_backtrace())?;
 
+    apply_ruby_opts(&vm, program_name, opts)?;
+
     Ok(vm)
 }
 
@@ -137,13 +269,15 @@ fn run_supervised(
     initial_entry: PathBuf,
     acp_endpoint: Option<&AcpEndpoint>,
     tui_session: Option<&TuiSession>,
+    opts: &RubyOpts,
 ) -> Result<(), String> {
     let bridge = HostBridge::new();
     let mut current_entry = initial_entry.clone();
     let mut last_good_entry = initial_entry;
 
     loop {
-        let vm = boot_vm(&bridge, acp_endpoint, tui_session)?;
+        let program_name = current_entry.display().to_string();
+        let vm = boot_vm(&bridge, acp_endpoint, tui_session, &program_name, opts)?;
         let eval_res = run_entry_file(vm.ctx(), &current_entry);
 
         // Drop old VM before reboot/rollback so EventLoop readers release shared channels cleanly.
@@ -186,16 +320,23 @@ fn run_supervised(
 fn run_tui_mode(tui_script: PathBuf, agent_script: PathBuf) -> Result<(), String> {
     let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
     let tui_session = TuiSession::enter_live()?;
+    let default_opts = RubyOpts::default();
 
     // Thread 2: Agent VM Supervisor (ACP Server, runs independently of TUI).
     let agent_ep_for_thread = agent_ep.clone();
+    let agent_opts = default_opts.clone();
     let agent_handle = thread::Builder::new()
         .name("rgr-agent".to_owned())
-        .spawn(move || run_supervised(agent_script, Some(&agent_ep_for_thread), None))
+        .spawn(move || run_supervised(agent_script, Some(&agent_ep_for_thread), None, &agent_opts))
         .map_err(|e| format!("failed to spawn agent thread: {e}"))?;
 
     // Thread 1: TUI VM Supervisor (ACP Client + Ratatui renderer).
-    let tui_res = run_supervised(tui_script, Some(&client_ep), Some(&tui_session));
+    let tui_res = run_supervised(
+        tui_script,
+        Some(&client_ep),
+        Some(&tui_session),
+        &default_opts,
+    );
 
     // Clean shutdown: close client ACP channel so Agent thread exits `serve`, restore TTY.
     client_ep.close();
@@ -212,26 +353,52 @@ fn run_tui_mode(tui_script: PathBuf, agent_script: PathBuf) -> Result<(), String
 
 fn run() -> Result<(), String> {
     let config = RuntimeConfig::default();
-    let mode = parse_args(&config)?;
+    let mode = parse_args_from(&config, env::args().skip(1))?;
 
     match mode {
         Mode::Help => {
             print_usage();
             Ok(())
         }
-        Mode::File { path, acp_stdio } => {
+        Mode::Version => {
+            println!("rgr {} (mruby 4.1.0)", rgr_core::VERSION);
+            Ok(())
+        }
+        Mode::File {
+            path,
+            acp_stdio,
+            opts,
+        } => {
             let ep = acp_stdio.then(AcpEndpoint::stdio);
-            run_supervised(path, ep.as_ref(), None)
+            run_supervised(path, ep.as_ref(), None, &opts)
         }
         Mode::Tui {
             tui_script,
             agent_script,
         } => run_tui_mode(tui_script, agent_script),
-        Mode::Eval(code) => {
+        Mode::Eval { snippets, opts } => {
             let bridge = HostBridge::new();
-            let vm = boot_vm(&bridge, None, None)?;
-            vm.eval(&code).map_err(|e| e.format_with_backtrace())?;
+            let vm = boot_vm(&bridge, None, None, "-e", &opts)?;
+            let combined = snippets.join("\n");
+            vm.eval(&combined).map_err(|e| e.format_with_backtrace())?;
             Ok(())
+        }
+        Mode::Stdin { opts } => {
+            let mut source = Vec::new();
+            io::stdin()
+                .read_to_end(&mut source)
+                .map_err(|e| format!("failed to read Ruby source from stdin: {e}"))?;
+            let bridge = HostBridge::new();
+            let vm = boot_vm(&bridge, None, None, "-", &opts)?;
+            vm.ctx()
+                .eval_named(&source, c"-")
+                .map_err(|e| e.format_with_backtrace())?;
+            Ok(())
+        }
+        Mode::Repl { opts } => {
+            let bridge = HostBridge::new();
+            let mut vm = boot_vm(&bridge, None, None, "rgr-irb", &opts)?;
+            repl::run_repl(&mut vm)
         }
     }
 }

@@ -9,20 +9,26 @@
 
 mod host;
 mod json;
+mod stdlib;
 
-use std::ffi::{CString, c_char};
+use std::ffi::CString;
 use std::fs;
 use std::path::Path;
 
-use rgr_mruby::{Context, HostModule, RuntimeError, Value, args, drop_boxed_data, sys};
+use rgr_mruby::{
+    Context, EvalRawError, HostModule, RuntimeError, Value, args, drop_boxed_data, sys,
+};
 
 pub use crate::host::{BootFailure, HostBridge, RebootRequest};
 pub use crate::json::{json_to_mrb, mrb_to_json};
 
 const STD_RB_SOURCE: &str = include_str!("../mrblib/std.rb");
+const STDLIB_COMPAT_RB_SOURCE: &str = include_str!("../mrblib/stdlib_compat.rb");
 
 /// RBS signature text for `rgr-std`.
 pub const STD_RBS: &str = include_str!("../sig/std.rbs");
+/// RBS signature text for standard Ruby compatibility libraries in `rgr-std`.
+pub const STDLIB_RBS: &str = include_str!("../sig/stdlib.rbs");
 
 struct BridgeHolder {
     bridge: HostBridge,
@@ -44,6 +50,30 @@ pub fn run_entry_file(ctx: Context, path: &Path) -> Result<Value, RuntimeError> 
     let escaped = serde_json::to_string(&display).unwrap_or_else(|_| "\"\"".to_owned());
     let code = format!("Rgr::Loader.load_file({escaped})");
     ctx.eval_named(code.as_bytes(), c"<rgr-host>")
+}
+
+/// Load a feature through `Rgr::Loader.require_file` (used for CLI `-r`).
+///
+/// # Errors
+/// Returns [`RuntimeError`] if the feature cannot be found or raises while loading.
+pub fn require_feature(ctx: Context, feature: &str) -> Result<Value, RuntimeError> {
+    let escaped = serde_json::to_string(feature).unwrap_or_else(|_| "\"\"".to_owned());
+    let code = format!("Rgr::Loader.require_file({escaped})");
+    ctx.eval_named(code.as_bytes(), c"<rgr-host>")
+}
+
+/// Prepend directories onto Ruby's `$LOAD_PATH` without clobbering existing entries.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if updating `$LOAD_PATH` fails.
+pub fn prepend_load_paths(ctx: Context, dirs: &[String]) -> Result<(), RuntimeError> {
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    let escaped = serde_json::to_string(dirs).unwrap_or_else(|_| "[]".to_owned());
+    let code = format!("$LOAD_PATH.unshift(*{escaped})");
+    ctx.eval_named(code.as_bytes(), c"<rgr-host>")?;
+    Ok(())
 }
 
 /// Register an `.rbs` signature document into `Rgr::Docs` on the given VM.
@@ -124,7 +154,7 @@ unsafe extern "C" fn native_canonical_path(
 
 enum EvalFileOutcome {
     Ok(Value),
-    RubyExc(sys::mrb_value),
+    RubyExc(Value),
     Err(String),
 }
 
@@ -141,24 +171,11 @@ fn eval_file_impl(ctx: Context) -> EvalFileOutcome {
         return EvalFileOutcome::Err(format!("invalid filename `{path_str}`"));
     };
 
-    // SAFETY: `raw_mrb` is live, `c_name` is NUL-terminated, `source` is valid for its len,
-    // and `cxt` is freed immediately after execution.
-    unsafe {
-        let raw_mrb = ctx.raw();
-        let cxt = sys::mrb_ccontext_new(raw_mrb);
-        if cxt.is_null() {
-            return EvalFileOutcome::Err("failed to allocate mruby compile context".to_owned());
-        }
-        sys::mrb_ccontext_filename(raw_mrb, cxt, c_name.as_ptr());
-        let val =
-            sys::mrb_load_nstring_cxt(raw_mrb, source.as_ptr().cast::<c_char>(), source.len(), cxt);
-        sys::mrb_ccontext_free(raw_mrb, cxt);
-
-        if sys::rgr_mrb_has_exc(raw_mrb) != 0 {
-            let exc = sys::rgr_mrb_take_exc(raw_mrb);
-            return EvalFileOutcome::RubyExc(exc);
-        }
-        EvalFileOutcome::Ok(Value::from_raw(val))
+    match ctx.eval_named_raw_exc(&source, &c_name) {
+        Ok(val) => EvalFileOutcome::Ok(val),
+        Err(EvalRawError::RubyException(exc)) => EvalFileOutcome::RubyExc(exc),
+        Err(EvalRawError::Runtime(err)) => EvalFileOutcome::Err(err.to_string()),
+        Err(_) => EvalFileOutcome::Err("unexpected mruby eval error".to_owned()),
     }
 }
 
@@ -170,10 +187,7 @@ unsafe extern "C" fn native_eval_file(
     let ctx = unsafe { Context::from_raw(mrb) };
     match eval_file_impl(ctx) {
         EvalFileOutcome::Ok(val) => val.into_raw(),
-        EvalFileOutcome::RubyExc(exc) => {
-            // SAFETY: Re-raises the captured mruby exception object directly.
-            unsafe { sys::mrb_exc_raise(mrb, exc) }
-        }
+        EvalFileOutcome::RubyExc(exc) => ctx.raise_value(exc),
         EvalFileOutcome::Err(msg) => ctx.raise_runtime_owned(msg),
     }
 }
@@ -333,13 +347,19 @@ impl HostModule for StdModule {
             native_host_last_boot_error,
             args::none(),
         );
+        stdlib::mount_native_helpers(native);
 
         let docs = rgr.define_module(c"Docs");
         let registry = ctx.new_hash(8);
         docs.define_const(c"REGISTRY", registry);
 
         ctx.eval_named(STD_RB_SOURCE.as_bytes(), c"<rgr-std>/std.rb")?;
+        ctx.eval_named(
+            STDLIB_COMPAT_RB_SOURCE.as_bytes(),
+            c"<rgr-std>/stdlib_compat.rb",
+        )?;
         register_doc(ctx, "std", STD_RBS)?;
+        register_doc(ctx, "stdlib", STDLIB_RBS)?;
         Ok(())
     }
 }

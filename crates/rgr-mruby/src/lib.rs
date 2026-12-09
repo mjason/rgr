@@ -11,8 +11,19 @@ use std::fs;
 use std::path::Path;
 use std::ptr;
 use std::slice;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+/// Process-wide lock around mruby 4.1.0's Prism compiler (`mrc_presym.c` uses a
+/// static `offset` global during parsing/codegen). Only held during compilation,
+/// never during Ruby bytecode execution, so multiple VMs run fully concurrently.
+static COMPILE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_compiler() -> std::sync::MutexGuard<'static, ()> {
+    COMPILE_LOCK
+        .lock()
+        .expect("mruby compiler lock poisoned by unexpected panic")
+}
 
 pub use rgr_mruby_sys as sys;
 pub use rgr_mruby_sys::args;
@@ -699,6 +710,13 @@ impl Context {
         unsafe { sys::rgr_mrb_raise_argument_error(self.raw, msg.as_ptr()) }
     }
 
+    /// Re-raise an existing mruby exception object directly (diverges via mruby
+    /// `longjmp`; drop all owned Rust values first!).
+    pub fn raise_value(self, exc: Value) -> ! {
+        // SAFETY: `self.raw` is live and `exc` is an mruby exception object from this VM.
+        unsafe { sys::mrb_exc_raise(self.raw, exc.into_raw()) }
+    }
+
     /// Raise a Ruby `TypeError` (diverges via mruby `longjmp`; drop Rust locals first!).
     pub fn raise_type_error(self, msg: &CStr) -> ! {
         // SAFETY: `self.raw` is live and `msg` is NUL-terminated.
@@ -738,48 +756,116 @@ impl Context {
         unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, None) };
     }
 
-    /// Evaluate Ruby source bytes with a custom filename for backtraces.
+    /// Define a global constant (e.g. `ARGV`).
+    pub fn define_global_const(self, name: &CStr, value: Value) {
+        // SAFETY: `self.raw` is live and `name` is NUL-terminated.
+        unsafe { sys::mrb_define_global_const(self.raw, name.as_ptr(), value.into_raw()) };
+    }
+
+    /// Set a Ruby global variable (e.g. `c"$0"`).
+    pub fn set_global(self, name: &CStr, value: Value) {
+        // SAFETY: `self.raw` is live and `name` is NUL-terminated.
+        unsafe {
+            let sym = sys::mrb_intern_cstr(self.raw, name.as_ptr());
+            sys::mrb_gv_set(self.raw, sym, value.into_raw());
+        }
+    }
+
+    /// Inspect a Ruby value into a Rust `String` (clearing any exception from `#inspect`).
+    #[must_use]
+    pub fn inspect(self, value: Value) -> String {
+        let _arena = self.arena_guard();
+        // SAFETY: `self.raw` is live; temporary Ruby string is scoped to `_arena`.
+        unsafe {
+            let inspected = Value::from_raw(sys::mrb_inspect(self.raw, value.into_raw()));
+            if sys::rgr_mrb_has_exc(self.raw) != 0 {
+                sys::rgr_mrb_clear_exc(self.raw);
+                return self.value_to_string(value);
+            }
+            inspected
+                .to_string_lossy()
+                .unwrap_or_else(|| self.value_to_string(value))
+        }
+    }
+
+    /// Compile and evaluate Ruby source bytes with a custom filename, returning
+    /// either the resulting [`Value`] or [`EvalRawError`] so callers like
+    /// `Kernel#require` can re-raise the original Ruby exception object via
+    /// [`Context::raise_value`].
+    ///
+    /// Note: The returned [`Value`] remains registered in the caller's current
+    /// mruby GC arena. Callers evaluating in a loop should scope each iteration
+    /// with [`Context::arena_guard`].
     ///
     /// # Errors
-    /// Returns [`RuntimeError::CompileContext`] if allocating `mrb_ccontext` fails,
-    /// or [`RuntimeError::Ruby`] if parsing or execution raises an exception.
-    pub fn eval_named(self, source: &[u8], filename: &CStr) -> Result<Value, RuntimeError> {
+    /// Returns [`EvalRawError::RubyException`] when Ruby raised an exception, or
+    /// [`EvalRawError::Runtime`] if allocating the compile context failed.
+    pub fn eval_named_raw_exc(self, source: &[u8], filename: &CStr) -> Result<Value, EvalRawError> {
         // SAFETY: `self.raw` is live.
         let cxt = unsafe { sys::mrb_ccontext_new(self.raw) };
         if cxt.is_null() {
-            return Err(RuntimeError::CompileContext);
+            return Err(EvalRawError::Runtime(RuntimeError::CompileContext));
         }
 
-        // SAFETY: `cxt` is non-null, `filename` is NUL-terminated, `source` is valid for its len,
-        // and `cxt` is freed immediately after execution.
-        let val = unsafe {
-            sys::mrb_ccontext_filename(self.raw, cxt, filename.as_ptr());
-            let result = sys::mrb_load_nstring_cxt(
-                self.raw,
-                source.as_ptr().cast::<c_char>(),
-                source.len(),
-                cxt,
-            );
-            sys::mrb_ccontext_free(self.raw, cxt);
-            result
+        // Phase 1: Compile under `COMPILE_LOCK` (`no_exec = true`) so concurrent VMs
+        // cannot race on mruby-compiler's static presym offset.
+        let proc_val = {
+            let _guard = lock_compiler();
+            // SAFETY: `cxt` is non-null, `filename` is NUL-terminated, `source` is valid for its len.
+            unsafe {
+                sys::mrb_ccontext_filename(self.raw, cxt, filename.as_ptr());
+                sys::rgr_mrb_ccontext_set_no_exec(cxt, 1);
+                let compiled = sys::mrb_load_nstring_cxt(
+                    self.raw,
+                    source.as_ptr().cast::<c_char>(),
+                    source.len(),
+                    cxt,
+                );
+                sys::mrb_ccontext_free(self.raw, cxt);
+                compiled
+            }
         };
 
-        if let Some(err) = self.take_exception_error() {
-            return Err(err);
+        // SAFETY: `self.raw` is live.
+        if unsafe { sys::rgr_mrb_has_exc(self.raw) != 0 } {
+            let exc = Value::from_raw(unsafe { sys::rgr_mrb_take_exc(self.raw) });
+            return Err(EvalRawError::RubyException(exc));
+        }
+
+        // Phase 2: Execute compiled `RProc` outside `COMPILE_LOCK`.
+        // SAFETY: `proc_val` was produced by `mrb_load_nstring_cxt` with `no_exec = 1`.
+        let val = unsafe { sys::rgr_mrb_top_run_proc(self.raw, proc_val) };
+        if unsafe { sys::rgr_mrb_has_exc(self.raw) != 0 } {
+            let exc = Value::from_raw(unsafe { sys::rgr_mrb_take_exc(self.raw) });
+            return Err(EvalRawError::RubyException(exc));
         }
 
         Ok(Value::from_raw(val))
     }
 
-    fn take_exception_error(self) -> Option<RuntimeError> {
+    /// Evaluate Ruby source bytes with a custom filename for backtraces.
+    ///
+    /// Note: The returned [`Value`] remains registered in the caller's current
+    /// mruby GC arena. Callers evaluating in a loop should scope each iteration
+    /// with [`Context::arena_guard`].
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::CompileContext`] if allocating `mrb_ccontext` fails,
+    /// or [`RuntimeError::Ruby`] if parsing or execution raises an exception.
+    pub fn eval_named(self, source: &[u8], filename: &CStr) -> Result<Value, RuntimeError> {
+        match self.eval_named_raw_exc(source, filename) {
+            Ok(val) => Ok(val),
+            Err(EvalRawError::Runtime(err)) => Err(err),
+            Err(EvalRawError::RubyException(exc)) => {
+                Err(self.format_exception_value(exc.into_raw()))
+            }
+        }
+    }
+
+    fn format_exception_value(self, exc: sys::mrb_value) -> RuntimeError {
         // SAFETY: `self.raw` is live; all temporary Ruby values are scoped by `_arena`.
         unsafe {
-            if sys::rgr_mrb_has_exc(self.raw) == 0 {
-                return None;
-            }
             let _arena = self.arena_guard();
-            let exc = sys::rgr_mrb_take_exc(self.raw);
-
             let inspected = Value::from_raw(sys::mrb_inspect(self.raw, exc));
             let message = inspected
                 .to_string_lossy()
@@ -800,7 +886,18 @@ impl Context {
                 }
             }
 
-            Some(RuntimeError::Ruby { message, backtrace })
+            RuntimeError::Ruby { message, backtrace }
+        }
+    }
+
+    fn take_exception_error(self) -> Option<RuntimeError> {
+        // SAFETY: `self.raw` is live.
+        unsafe {
+            if sys::rgr_mrb_has_exc(self.raw) == 0 {
+                return None;
+            }
+            let exc = sys::rgr_mrb_take_exc(self.raw);
+            Some(self.format_exception_value(exc))
         }
     }
 }
@@ -877,6 +974,132 @@ impl Vm {
         let c_filename = CString::new(display_path.as_str())
             .map_err(|_| RuntimeError::InvalidFilename(display_path))?;
         self.ctx().eval_named(&source, &c_filename)
+    }
+
+    /// Open an exclusive persistent interactive REPL session bound to this VM.
+    ///
+    /// Taking `&mut self` guarantees at most one active [`ReplSession`] per
+    /// [`Vm`] so top-level local variable slots (including `_`) cannot be
+    /// aliased or corrupted by concurrent sessions.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::CompileContext`] if allocating the REPL compile
+    /// context fails.
+    pub fn repl_session(&mut self, filename: &CStr) -> Result<ReplSession<'_>, RuntimeError> {
+        let _guard = lock_compiler();
+        // SAFETY: `self.raw` is live and `filename` is NUL-terminated.
+        let raw = unsafe { sys::rgr_repl_new(self.raw, filename.as_ptr()) };
+        if raw.is_null() {
+            return Err(RuntimeError::CompileContext);
+        }
+        Ok(ReplSession { vm: self, raw })
+    }
+}
+
+/// Error returned by [`Context::eval_named_raw_exc`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EvalRawError {
+    /// Ruby raised an exception object (already cleared from `mrb->exc`).
+    RubyException(Value),
+    /// Host-side runtime error before Ruby execution.
+    Runtime(RuntimeError),
+}
+
+/// Outcome of evaluating a snippet in [`ReplSession`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ReplOutcome {
+    /// Expression evaluated successfully; holds its `#inspect` string (also saved in `_`).
+    Value(String),
+    /// Code has an unclosed block/string/paren/heredoc; prompt for more lines.
+    Incomplete,
+    /// Parse error on complete input.
+    SyntaxError {
+        line: i32,
+        column: i32,
+        message: String,
+    },
+    /// Runtime Ruby exception raised while evaluating the snippet.
+    Exception(RuntimeError),
+}
+
+/// Persistent interactive REPL session tied to a [`Vm`].
+#[derive(Debug)]
+pub struct ReplSession<'vm> {
+    vm: &'vm Vm,
+    raw: *mut sys::rgr_repl_state,
+}
+
+impl ReplSession<'_> {
+    /// Evaluate a Ruby snippet inside this persistent REPL session.
+    #[must_use]
+    pub fn eval(&mut self, code: &str) -> ReplOutcome {
+        let ctx = self.vm.ctx();
+        let _arena = ctx.arena_guard();
+        let mut proc_val = Value::nil().into_raw();
+        let mut err_line: c_int = 0;
+        let mut err_col: c_int = 0;
+        let mut err_buf = [0u8; 512];
+
+        let compile_status = {
+            let _guard = lock_compiler();
+            // SAFETY: `self.raw` is valid for the lifetime of `ReplSession`, `code` is valid
+            // for `code.len()`, and all output pointers are valid stack locals.
+            unsafe {
+                sys::rgr_repl_compile(
+                    self.raw,
+                    code.as_ptr().cast::<c_char>(),
+                    code.len(),
+                    &raw mut proc_val,
+                    &raw mut err_line,
+                    &raw mut err_col,
+                    err_buf.as_mut_ptr().cast::<c_char>(),
+                    err_buf.len(),
+                )
+            }
+        };
+
+        match compile_status {
+            0 => {}
+            1 => return ReplOutcome::Incomplete,
+            _ => {
+                let end = err_buf
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(err_buf.len());
+                let message = String::from_utf8_lossy(&err_buf[..end]).into_owned();
+                return ReplOutcome::SyntaxError {
+                    line: err_line,
+                    column: err_col,
+                    message,
+                };
+            }
+        }
+
+        let line_count =
+            c_int::try_from(code.bytes().filter(|&b| b == b'\n').count() + 1).unwrap_or(1);
+        let mut out_val = Value::nil().into_raw();
+        // SAFETY: `proc_val` was just compiled by `rgr_repl_compile` while `_arena` pins it.
+        let run_status =
+            unsafe { sys::rgr_repl_run(self.raw, proc_val, line_count, &raw mut out_val) };
+
+        if run_status == 0 {
+            ReplOutcome::Value(ctx.inspect(Value::from_raw(out_val)))
+        } else {
+            let err = ctx.take_exception_error().unwrap_or(RuntimeError::Ruby {
+                message: "unknown mruby exception".to_owned(),
+                backtrace: Vec::new(),
+            });
+            ReplOutcome::Exception(err)
+        }
+    }
+}
+
+impl Drop for ReplSession<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.raw` was allocated by `rgr_repl_new` and freed once while `self.vm` is live.
+        unsafe { sys::rgr_repl_free(self.raw) };
     }
 }
 
@@ -982,5 +1205,44 @@ mod tests {
         assert_eq!(vm.ctx().symbol_name(entries[0].0).as_deref(), Some("a"));
         assert!(entries[0].1.is_array());
         assert_eq!(vm.ctx().array_len(entries[0].1), 2);
+    }
+
+    #[test]
+    fn repl_session_persists_locals_underscore_and_detects_multiline() {
+        let mut vm = Vm::new().expect("open mruby VM");
+        let mut repl = vm.repl_session(c"(test-irb)").expect("open repl session");
+
+        match repl.eval("x = 20") {
+            ReplOutcome::Value(v) => assert_eq!(v, "20"),
+            other => panic!("expected Value(20), got {other:?}"),
+        }
+        match repl.eval("x + 22") {
+            ReplOutcome::Value(v) => assert_eq!(v, "42"),
+            other => panic!("expected Value(42), got {other:?}"),
+        }
+        match repl.eval("_ * 2") {
+            ReplOutcome::Value(v) => assert_eq!(v, "84"),
+            other => panic!("expected Value(84) via `_`, got {other:?}"),
+        }
+        assert!(matches!(
+            repl.eval("def double(n)"),
+            ReplOutcome::Incomplete
+        ));
+        match repl.eval("def double(n)\n  n * 2\nend") {
+            ReplOutcome::Value(v) => assert_eq!(v, ":double"),
+            other => panic!("expected Value(:double), got {other:?}"),
+        }
+        match repl.eval("double(21)") {
+            ReplOutcome::Value(v) => assert_eq!(v, "42"),
+            other => panic!("expected Value(42), got {other:?}"),
+        }
+        assert!(matches!(
+            repl.eval("1 + )"),
+            ReplOutcome::SyntaxError { .. }
+        ));
+        assert!(matches!(
+            repl.eval("raise 'oops'"),
+            ReplOutcome::Exception(_)
+        ));
     }
 }

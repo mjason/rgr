@@ -29,6 +29,9 @@ module Kernel
 
   # Always load and re-evaluate a Ruby file (for hot-reloading edited code).
   def load: (String path) -> true
+
+  # Canonical directory of the file containing the call site (`nil` in `-e` / REPL).
+  def __dir__: () -> String?
 end
 
 module Rgr

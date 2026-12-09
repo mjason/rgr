@@ -29,6 +29,13 @@ pub struct mrb_ccontext {
     _private: [u8; 0],
 }
 
+/// Opaque persistent REPL session state (`rgr_repl_state`).
+#[repr(C)]
+#[derive(Debug)]
+pub struct rgr_repl_state {
+    _private: [u8; 0],
+}
+
 /// Word-boxed `mrb_value` (size statically verified in `c/shim.c`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -142,6 +149,8 @@ unsafe extern "C" {
         name: *const c_char,
         val: mrb_value,
     );
+    pub fn mrb_define_global_const(mrb: *mut mrb_state, name: *const c_char, val: mrb_value);
+    pub fn mrb_gv_set(mrb: *mut mrb_state, sym: mrb_sym, val: mrb_value);
     pub fn mrb_const_get(mrb: *mut mrb_state, mod_val: mrb_value, id: mrb_sym) -> mrb_value;
     pub fn mrb_const_defined_at(mrb: *mut mrb_state, mod_val: mrb_value, id: mrb_sym) -> u8;
     pub fn mrb_define_method(
@@ -279,9 +288,30 @@ unsafe extern "C" {
     pub fn rgr_mrb_raise_argument_error(mrb: *mut mrb_state, msg: *const c_char) -> !;
 
     pub fn rgr_mrb_ccontext_set_capture_errors(cxt: *mut mrb_ccontext, enable: u8);
+    pub fn rgr_mrb_ccontext_set_no_exec(cxt: *mut mrb_ccontext, enable: u8);
+    pub fn rgr_mrb_top_run_proc(mrb: *mut mrb_state, proc_val: mrb_value) -> mrb_value;
     pub fn rgr_mrb_set_code_fetch_hook(
         mrb: *mut mrb_state,
         hook: Option<rgr_mrb_code_fetch_hook_t>,
     );
     pub fn rgr_mrb_has_debug_hook_support() -> u8;
+
+    pub fn rgr_repl_new(mrb: *mut mrb_state, filename: *const c_char) -> *mut rgr_repl_state;
+    pub fn rgr_repl_compile(
+        repl: *mut rgr_repl_state,
+        code: *const c_char,
+        len: usize,
+        out_proc: *mut mrb_value,
+        err_line: *mut c_int,
+        err_col: *mut c_int,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> c_int;
+    pub fn rgr_repl_run(
+        repl: *mut rgr_repl_state,
+        proc_val: mrb_value,
+        lines: c_int,
+        out_val: *mut mrb_value,
+    ) -> c_int;
+    pub fn rgr_repl_free(repl: *mut rgr_repl_state);
 }
