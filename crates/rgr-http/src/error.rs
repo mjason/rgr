@@ -1,8 +1,6 @@
 //! Mapping Rust / `wreq` errors to `http.rb` Ruby exception classes safely
 //! across the mruby `longjmp` boundary.
 
-use std::ffi::CStr;
-
 use rgr_mruby::{Context, ModuleHandle};
 
 #[derive(Debug, Clone, Copy)]
@@ -19,7 +17,7 @@ pub enum HttpErrorKind {
 }
 
 impl HttpErrorKind {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Error => "error",
             Self::Request => "request",
@@ -76,17 +74,6 @@ fn resolve_error_class(ctx: Context, kind: HttpErrorKind) -> ModuleHandle {
 
 /// Drop `msg` before invoking `mrb_raise` (`longjmp`), preventing Rust heap leaks.
 pub fn raise_http_error(ctx: Context, kind: HttpErrorKind, msg: String) -> ! {
-    let mut buf = [0u8; 2048];
-    let bytes = msg.as_bytes();
-    let mut n = 0;
-    for &b in bytes.iter().take(buf.len() - 1) {
-        buf[n] = if b == 0 { b' ' } else { b };
-        n += 1;
-    }
-    buf[n] = 0;
-    drop(msg);
-
     let cls = resolve_error_class(ctx, kind);
-    let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=n]) };
-    ctx.raise(cls, cstr)
+    ctx.raise_owned(cls, msg)
 }

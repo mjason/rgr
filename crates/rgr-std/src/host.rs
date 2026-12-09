@@ -1,7 +1,7 @@
 //! Host supervisor bridge enabling context-preserving VM hot-reboots.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value as JsonValue;
 
@@ -41,43 +41,82 @@ pub struct HostBridge {
 }
 
 impl HostBridge {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    fn lock(&self) -> MutexGuard<'_, BridgeInner> {
+        self.inner.lock().expect("host bridge lock poisoned")
+    }
+
     /// Increment boot counter before starting a new VM generation.
-    pub fn begin_boot(&self) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
+    pub fn begin_boot(&self) {
+        let mut inner = self.lock();
         inner.boot_count += 1;
         inner.pending_reboot = None;
-        inner.boot_count
     }
 
+    /// Current boot generation counter (starts at 1 after the first `begin_boot`).
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
     pub fn boot_count(&self) -> u64 {
-        self.inner.lock().unwrap().boot_count
+        self.lock().boot_count
     }
 
+    /// Store a state snapshot to expose as `Rgr::Host.restored_state` on the next boot.
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
     pub fn set_restored_state(&self, state: Option<JsonValue>) {
-        self.inner.lock().unwrap().restored_state = state;
+        self.lock().restored_state = state;
     }
 
+    /// Clone the currently restored state snapshot, if any.
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
     pub fn restored_state(&self) -> Option<JsonValue> {
-        self.inner.lock().unwrap().restored_state.clone()
+        self.lock().restored_state.clone()
     }
 
+    /// Record a pending hot-reboot request issued from mruby.
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
     pub fn request_reboot(&self, req: RebootRequest) {
-        self.inner.lock().unwrap().pending_reboot = Some(req);
+        self.lock().pending_reboot = Some(req);
     }
 
+    /// Consume any pending hot-reboot request recorded during the last VM run.
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
     pub fn take_reboot_request(&self) -> Option<RebootRequest> {
-        self.inner.lock().unwrap().pending_reboot.take()
+        self.lock().pending_reboot.take()
     }
 
+    /// Record or clear a startup failure from a rolled-back reboot attempt.
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
     pub fn set_last_boot_error(&self, failure: Option<BootFailure>) {
-        self.inner.lock().unwrap().last_boot_error = failure;
+        self.lock().last_boot_error = failure;
     }
 
+    /// Return details of the previous crashed reboot attempt, if any.
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
     pub fn last_boot_error(&self) -> Option<BootFailure> {
-        self.inner.lock().unwrap().last_boot_error.clone()
+        self.lock().last_boot_error.clone()
     }
 }

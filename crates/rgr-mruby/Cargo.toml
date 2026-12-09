@@ -8,3 +8,6 @@ publish.workspace = true
 [dependencies]
 rgr-core.workspace = true
 rgr-mruby-sys.workspace = true
+
+[lints]
+workspace = true

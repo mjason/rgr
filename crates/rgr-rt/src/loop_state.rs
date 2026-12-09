@@ -1,9 +1,10 @@
-//! Shared Tokio runtime + per-VM `EventLoop` with race-free task cancellation.
+//! Shared Tokio runtime + per-VM [`EventLoop`] with race-free task cancellation.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use tokio::runtime::{Builder, Runtime};
@@ -14,6 +15,10 @@ use crate::event::{HostEvent, TaskId};
 static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
 
 /// Access the process-wide shared multi-threaded Tokio runtime.
+///
+/// # Panics
+/// Panics if the operating system fails to initialize the Tokio thread pool.
+#[must_use]
 pub fn shared_tokio() -> &'static Runtime {
     TOKIO_RT.get_or_init(|| {
         Builder::new_multi_thread()
@@ -25,13 +30,14 @@ pub fn shared_tokio() -> &'static Runtime {
 }
 
 /// Async cancellation token passed to every spawned host task.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct CancelSignal {
     rx: watch::Receiver<bool>,
 }
 
 impl CancelSignal {
     /// Returns `true` if cancellation has already been requested.
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         *self.rx.borrow()
     }
@@ -50,36 +56,48 @@ impl CancelSignal {
 }
 
 /// Per-task handle used by spawned Tokio futures to push events safely.
-#[derive(Clone)]
+///
+/// Holds a [`Weak`] reference to [`EventLoop`] so running background tasks
+/// never create a reference cycle that prevents `EventLoop` shutdown on VM drop.
+#[derive(Clone, Debug)]
 pub struct TaskHandle {
     task_id: TaskId,
-    loop_ref: Arc<EventLoop>,
+    loop_ref: Weak<EventLoop>,
 }
 
 impl TaskHandle {
-    pub fn task_id(&self) -> TaskId {
+    #[must_use]
+    pub const fn task_id(&self) -> TaskId {
         self.task_id
     }
 
     /// Push a non-terminal or terminal event to the VM's event queue.
     /// Returns `false` if the task was already cancelled or the VM closed.
+    #[must_use]
     pub fn emit(&self, event: HostEvent) -> bool {
-        if !self.loop_ref.is_active(self.task_id) {
+        let Some(el) = self.loop_ref.upgrade() else {
+            return false;
+        };
+        if !el.is_active(self.task_id) {
             return false;
         }
-        self.loop_ref.tx.send(event).is_ok()
+        el.tx.send(event).is_ok()
     }
 
     /// Mark the task finished and emit its final event only if not already cancelled.
     pub fn finish_with(&self, event: HostEvent) {
-        if self.loop_ref.remove_task(self.task_id) {
-            let _ = self.loop_ref.tx.send(event);
+        if let Some(el) = self.loop_ref.upgrade()
+            && el.remove_task(self.task_id)
+        {
+            let _ = el.tx.send(event);
         }
     }
 
     /// Mark the task finished without emitting an extra event.
     pub fn finish(&self) {
-        let _ = self.loop_ref.remove_task(self.task_id);
+        if let Some(el) = self.loop_ref.upgrade() {
+            let _ = el.remove_task(self.task_id);
+        }
     }
 }
 
@@ -91,7 +109,16 @@ pub struct EventLoop {
     tasks: Mutex<HashMap<TaskId, watch::Sender<bool>>>,
 }
 
+impl fmt::Debug for EventLoop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EventLoop")
+            .field("active_tasks", &self.active_count())
+            .finish_non_exhaustive()
+    }
+}
+
 impl EventLoop {
+    #[must_use]
     pub fn new() -> Arc<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         Arc::new(Self {
@@ -103,26 +130,24 @@ impl EventLoop {
     }
 
     /// Number of currently active background tasks.
+    #[must_use]
     pub fn active_count(&self) -> usize {
-        self.tasks.lock().map(|m| m.len()).unwrap_or(0)
+        self.tasks.lock().map_or(0, |m| m.len())
     }
 
     fn is_active(&self, task_id: TaskId) -> bool {
-        self.tasks
-            .lock()
-            .map(|m| m.contains_key(&task_id))
-            .unwrap_or(false)
+        self.tasks.lock().is_ok_and(|m| m.contains_key(&task_id))
     }
 
     fn remove_task(&self, task_id: TaskId) -> bool {
         self.tasks
             .lock()
-            .map(|mut m| m.remove(&task_id).is_some())
-            .unwrap_or(false)
+            .is_ok_and(|mut m| m.remove(&task_id).is_some())
     }
 
     /// Spawn a cancellable background task on the shared Tokio runtime and
-    /// immediately return its `TaskId`.
+    /// immediately return its [`TaskId`].
+    #[must_use]
     pub fn spawn_cancellable<F, Fut>(self: &Arc<Self>, make_future: F) -> TaskId
     where
         F: FnOnce(TaskHandle, CancelSignal) -> Fut,
@@ -137,7 +162,7 @@ impl EventLoop {
 
         let handle = TaskHandle {
             task_id,
-            loop_ref: Arc::clone(self),
+            loop_ref: Arc::downgrade(self),
         };
         let signal = CancelSignal { rx: cancel_rx };
         let fut = make_future(handle.clone(), signal);
@@ -151,13 +176,14 @@ impl EventLoop {
         task_id
     }
 
-    /// Spawn a timer that fires `HostEvent::Timer` after `delay`.
+    /// Spawn a timer that fires [`HostEvent::Timer`] after `delay`.
+    #[must_use]
     pub fn spawn_timer(self: &Arc<Self>, delay: Duration) -> TaskId {
         self.spawn_cancellable(move |handle, mut cancel| async move {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => {}
-                _ = tokio::time::sleep(delay) => {
+                () = cancel.cancelled() => {}
+                () = tokio::time::sleep(delay) => {
                     handle.finish_with(HostEvent::Timer {
                         task_id: handle.task_id(),
                     });
@@ -169,7 +195,8 @@ impl EventLoop {
     /// Cancel an active task by ID.
     ///
     /// Returns `true` if the task was still active and cancellation was signalled
-    /// (also pushing `HostEvent::Cancelled` so awaiting Fibers wake immediately).
+    /// (also pushing [`HostEvent::Cancelled`] so awaiting Fibers wake immediately).
+    #[must_use]
     pub fn cancel(&self, task_id: TaskId) -> bool {
         let sender = self.tasks.lock().ok().and_then(|mut m| m.remove(&task_id));
         if let Some(cancel_tx) = sender {
@@ -183,6 +210,7 @@ impl EventLoop {
 
     /// Block the calling (mruby) thread until the next [`HostEvent`] arrives,
     /// or return `None` if `timeout` elapses first.
+    #[must_use]
     pub fn poll(&self, timeout: Option<Duration>) -> Option<HostEvent> {
         let mut rx = self.rx.lock().ok()?;
         // Fast path: return immediately if an event is already queued.
@@ -196,14 +224,19 @@ impl EventLoop {
             }
         })
     }
-}
 
-impl Drop for EventLoop {
-    fn drop(&mut self) {
+    /// Cancel all active tasks owned by this [`EventLoop`] (e.g. on VM shutdown/reboot).
+    pub fn cancel_all(&self) {
         if let Ok(mut map) = self.tasks.lock() {
             for (_, cancel_tx) in map.drain() {
                 let _ = cancel_tx.send(true);
             }
         }
+    }
+}
+
+impl Drop for EventLoop {
+    fn drop(&mut self) {
+        self.cancel_all();
     }
 }

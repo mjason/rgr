@@ -1,8 +1,8 @@
 //! Shared Tokio runtime + `Rgr::Loop` event loop & Fiber scheduler for `rgr`.
 //!
 //! Mount [`RtModule`] onto an [`rgr_mruby::Vm`] before async capability crates
-//! (such as `rgr-http`, future `rgr-exec`, `rgr-tui`) so all background IO
-//! tasks share one Tokio executor and deliver events to one unified mruby loop.
+//! (such as `rgr-http`, `rgr-exec`, `rgr-acp`) so all background IO tasks share
+//! one Tokio executor and deliver events to one unified mruby loop.
 
 mod event;
 mod loop_state;
@@ -24,6 +24,12 @@ struct LoopHolder {
     event_loop: Arc<EventLoop>,
 }
 
+impl Drop for LoopHolder {
+    fn drop(&mut self) {
+        self.event_loop.cancel_all();
+    }
+}
+
 static LOOP_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
     struct_name: c"RgrRtEventLoop".as_ptr(),
     dfree: Some(drop_boxed_data::<LoopHolder>),
@@ -32,11 +38,13 @@ static LOOP_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
 /// Retrieve the [`EventLoop`] mounted on the given mruby [`Context`].
 ///
 /// Returns `None` if [`RtModule`] has not been mounted onto this VM.
+#[must_use]
 pub fn event_loop(ctx: Context) -> Option<Arc<EventLoop>> {
     let rgr = ctx.module_get(c"Rgr");
     let loop_mod = rgr.module_get(c"Loop");
     let native = loop_mod.module_get(c"Native");
     let instance = native.const_get(c"INSTANCE")?;
+    // SAFETY: `INSTANCE` is always created with `LoopHolder` and `LOOP_DATA_TYPE`.
     unsafe {
         ctx.data_mut::<LoopHolder>(instance, &LOOP_DATA_TYPE)
             .map(|holder| Arc::clone(&holder.event_loop))
@@ -44,6 +52,7 @@ pub fn event_loop(ctx: Context) -> Option<Arc<EventLoop>> {
 }
 
 /// Rust host module mounting `Rgr::Loop`, `Rgr::CancelToken`, and the Fiber scheduler.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct RtModule;
 
 impl HostModule for RtModule {
@@ -69,22 +78,35 @@ impl HostModule for RtModule {
     }
 }
 
+fn value_as_nonneg_u64(v: Value) -> Option<u64> {
+    if let Some(i) = v.as_i64() {
+        return Some(u64::try_from(i).unwrap_or(0));
+    }
+    if let Some(f) = v.as_f64() {
+        if !f.is_finite() || f <= 0.0 {
+            return Some(0);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "f is checked finite and > 0.0; clamped to u64 range"
+        )]
+        return Some(f.min(1.0e15) as u64);
+    }
+    None
+}
+
 unsafe extern "C" fn native_poll(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     let call_args = ctx.args();
     let timeout = match call_args.first().copied() {
         None => None,
         Some(v) if v.is_nil() => None,
-        Some(v) => {
-            let ms = v
-                .as_i64()
-                .map(|i| i.max(0) as u64)
-                .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64));
-            ms.map(Duration::from_millis)
-        }
+        Some(v) => value_as_nonneg_u64(v).map(Duration::from_millis),
     };
 
     let Some(el) = event_loop(ctx) else {
@@ -101,18 +123,18 @@ unsafe extern "C" fn native_cancel(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     let call_args = ctx.args();
     let Some(task_id) = call_args
         .first()
         .and_then(|v| v.as_i64())
-        .filter(|&id| id > 0)
-        .map(|id| id as u64)
+        .and_then(|id| (id > 0).then(|| u64::try_from(id).ok()).flatten())
     else {
         return Value::bool(false).into_raw();
     };
 
-    let cancelled = event_loop(ctx).map(|el| el.cancel(task_id)).unwrap_or(false);
+    let cancelled = event_loop(ctx).is_some_and(|el| el.cancel(task_id));
     Value::bool(cancelled).into_raw()
 }
 
@@ -120,31 +142,31 @@ unsafe extern "C" fn native_timer(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     let call_args = ctx.args();
     let ms = call_args
         .first()
-        .and_then(|v| {
-            v.as_i64()
-                .map(|i| i.max(0) as u64)
-                .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
-        })
+        .copied()
+        .and_then(value_as_nonneg_u64)
         .unwrap_or(0);
 
     let Some(el) = event_loop(ctx) else {
         return Value::nil().into_raw();
     };
     let task_id = el.spawn_timer(Duration::from_millis(ms));
-    ctx.int(task_id as i64).into_raw()
+    ctx.int(i64::try_from(task_id).unwrap_or(i64::MAX))
+        .into_raw()
 }
 
 unsafe extern "C" fn native_active_tasks(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
-    let count = event_loop(ctx).map(|el| el.active_count()).unwrap_or(0);
-    ctx.int(count as i64).into_raw()
+    let count = event_loop(ctx).map_or(0, |el| el.active_count());
+    ctx.int(i64::try_from(count).unwrap_or(i64::MAX)).into_raw()
 }
 
 #[cfg(test)]

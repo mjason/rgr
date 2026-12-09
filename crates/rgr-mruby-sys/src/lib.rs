@@ -10,18 +10,21 @@ use core::ffi::{c_char, c_int, c_void};
 
 /// Opaque mruby interpreter state (`mrb_state`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct mrb_state {
     _private: [u8; 0],
 }
 
 /// Opaque Ruby class/module struct (`struct RClass`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct RClass {
     _private: [u8; 0],
 }
 
 /// Opaque mruby compile context (`mrb_ccontext`).
 #[repr(C)]
+#[derive(Debug)]
 pub struct mrb_ccontext {
     _private: [u8; 0],
 }
@@ -35,12 +38,13 @@ pub struct mrb_value {
 
 /// Descriptor for typed native userdata wrapped in mruby `RData`.
 #[repr(C)]
+#[derive(Debug)]
 pub struct mrb_data_type {
     pub struct_name: *const c_char,
     pub dfree: Option<unsafe extern "C" fn(mrb: *mut mrb_state, ptr: *mut c_void)>,
 }
 
-// `mrb_data_type` holds a static C string pointer and a static function pointer.
+// SAFETY: `mrb_data_type` holds only immutable static C string and function pointers.
 unsafe impl Sync for mrb_data_type {}
 
 pub type mrb_int = i64;
@@ -59,30 +63,37 @@ pub type rgr_mrb_code_fetch_hook_t = unsafe extern "C" fn(
 pub mod args {
     use super::mrb_aspec;
 
+    #[must_use]
     pub const fn none() -> mrb_aspec {
         0
     }
 
+    #[must_use]
     pub const fn req(n: u32) -> mrb_aspec {
         (n & 0x1f) << 18
     }
 
+    #[must_use]
     pub const fn opt(n: u32) -> mrb_aspec {
         (n & 0x1f) << 13
     }
 
+    #[must_use]
     pub const fn arg(required: u32, optional: u32) -> mrb_aspec {
         req(required) | opt(optional)
     }
 
+    #[must_use]
     pub const fn rest() -> mrb_aspec {
         1 << 12
     }
 
+    #[must_use]
     pub const fn any() -> mrb_aspec {
         rest()
     }
 
+    #[must_use]
     pub const fn block() -> mrb_aspec {
         1
     }
@@ -160,11 +171,8 @@ unsafe extern "C" {
     pub fn mrb_get_arg1(mrb: *mut mrb_state) -> mrb_value;
 
     pub fn mrb_intern_cstr(mrb: *mut mrb_state, s: *const c_char) -> mrb_sym;
-    pub fn mrb_sym_name_len(
-        mrb: *mut mrb_state,
-        sym: mrb_sym,
-        lenp: *mut mrb_int,
-    ) -> *const c_char;
+    pub fn mrb_sym_name_len(mrb: *mut mrb_state, sym: mrb_sym, lenp: *mut mrb_int)
+    -> *const c_char;
     pub fn mrb_funcall_argv(
         mrb: *mut mrb_state,
         val: mrb_value,

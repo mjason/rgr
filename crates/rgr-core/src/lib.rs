@@ -26,6 +26,7 @@ impl Default for RuntimeConfig {
 
 /// Top-level kernel error type.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum CoreError {
     Io(std::io::Error),
     Runtime(String),

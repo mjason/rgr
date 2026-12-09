@@ -10,9 +10,13 @@ name = "rgr"
 path = "src/main.rs"
 
 [dependencies]
+rgr-acp.workspace = true
 rgr-core.workspace = true
 rgr-exec.workspace = true
 rgr-http.workspace = true
 rgr-mruby.workspace = true
 rgr-rt.workspace = true
 rgr-std.workspace = true
+
+[lints]
+workspace = true

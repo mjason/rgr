@@ -1,0 +1,106 @@
+# RBS type signatures for `rgr-acp` (Agent Client Protocol, JSON-RPC 2.0).
+
+module Rgr
+  # Bidirectional Agent Client Protocol (ACP) transport over NDJSON
+  # (supports both in-process 2-thread duplex channels and `rgr --acp` stdio).
+  module Acp
+    PROTOCOL_VERSION: Integer
+    PARSE_ERROR: Integer
+    INVALID_REQUEST: Integer
+    METHOD_NOT_FOUND: Integer
+    INVALID_PARAMS: Integer
+    INTERNAL_ERROR: Integer
+
+    class Error < StandardError
+    end
+
+    class RpcError < Error
+      attr_reader code: Integer
+      attr_reader data: untyped
+
+      def initialize: (Integer code, String message, ?untyped data) -> void
+    end
+
+    # Symmetric JSON-RPC 2.0 multiplexed connection driven by `Rgr::Loop`.
+    class Connection
+      def initialize: () -> void
+      def closed?: () -> bool
+      def on_request: () { (Integer | String id, String method, untyped params) -> untyped } -> self
+      def on_notification: () { (String method, untyped params) -> void } -> self
+      def on_close: () { () -> void } -> self
+
+      def send_message: (Hash[untyped, untyped] hash) -> bool
+      def notify: (String method, ?untyped params) -> bool
+      def respond: (Integer | String | nil id, untyped result) -> bool
+      def respond_error: (Integer | String | nil id, Integer code, String message, ?untyped data) -> bool
+      def request: (String method, ?untyped params) -> untyped
+
+      def start: () -> Rgr::Loop::Task[untyped]
+      def run: () -> nil
+      def close: () -> nil
+    end
+
+    # High-level ACP Agent Server helper (Thread 2 / `rgr --acp`).
+    class Agent
+      attr_reader connection: Connection
+
+      def initialize: (?Connection connection) -> void
+      def on_initialize: () { (Hash[String, untyped] params) -> Hash[untyped, untyped] } -> self
+      def on_new_session: () { (Hash[String, untyped] params) -> Hash[untyped, untyped] } -> self
+      def on_prompt: () { (Hash[String, untyped] params, Rgr::CancelToken cancel) -> Hash[untyped, untyped] } -> self
+      def on_cancel: () { (String session_id) -> void } -> self
+      def on_custom_request: () { (String method, Hash[String, untyped] params) -> untyped } -> self
+      def on_custom_notification: () { (String method, Hash[String, untyped] params) -> void } -> self
+
+      def send_update: (String session_id, Hash[untyped, untyped] update) -> bool
+      def send_text_chunk: (String session_id, String text) -> bool
+      def send_thought_chunk: (String session_id, String text) -> bool
+      def send_tool_call: (
+        String session_id,
+        tool_call_id: String,
+        title: String,
+        ?kind: String,
+        ?status: String,
+        ?raw_input: untyped
+      ) -> bool
+      def send_tool_call_update: (
+        String session_id,
+        tool_call_id: String,
+        status: String,
+        ?content: untyped,
+        ?raw_output: untyped
+      ) -> bool
+      def request_permission: (
+        String session_id,
+        tool_call: Hash[untyped, untyped],
+        options: Array[Hash[untyped, untyped]]
+      ) -> Hash[String, untyped]
+
+      def notify: (String method, ?untyped params) -> bool
+      def serve: () -> nil
+      def close: () -> nil
+    end
+
+    # High-level ACP Client helper (Thread 1 TUI VM).
+    class Client
+      attr_reader connection: Connection
+
+      def initialize: (?Connection connection) -> void
+      def on_update: () { (Hash[String, untyped] params) -> void } -> self
+      def on_permission_request: () { (Hash[String, untyped] params) -> Hash[untyped, untyped] } -> self
+      def on_notification: () { (String method, Hash[String, untyped] params) -> void } -> self
+
+      def start: () -> Rgr::Loop::Task[untyped]
+      def initialize_agent: (?client_info: Hash[untyped, untyped], ?capabilities: Hash[untyped, untyped]) -> Hash[String, untyped]
+      def new_session: (?cwd: String, ?mcp_servers: Array[untyped]) -> Hash[String, untyped]
+      def prompt: (String session_id, String | Array[Hash[untyped, untyped]] content) -> Hash[String, untyped]
+      def cancel: (String session_id) -> bool
+      def notify: (String method, ?untyped params) -> bool
+      def request: (String method, ?untyped params) -> untyped
+      def close: () -> nil
+    end
+
+    def self.cancel_requested?: () -> bool
+    def self.clear_cancel_flag: () -> nil
+  end
+end

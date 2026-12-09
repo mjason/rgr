@@ -1,19 +1,20 @@
 //! Async subprocess execution engine with Unix process-group isolation,
 //! live stdout/stderr streaming, timeout, cancellation, and output caps.
 
-use std::ffi::CStr;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rgr_mruby::{Context, ModuleHandle, Value, args, drop_boxed_data, sys};
-use rgr_rt::{HostEvent, shared_tokio};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rgr_rt::{HostEvent, TaskHandle, shared_tokio};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1_048_576; // 1 MiB
+const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 enum StdinMsg {
@@ -51,6 +52,90 @@ struct ExecSpec {
     interactive_stdin: bool,
 }
 
+#[derive(Clone)]
+struct OutputBudget {
+    max_bytes: usize,
+    total_bytes: Arc<AtomicUsize>,
+    truncated: Arc<AtomicBool>,
+}
+
+impl OutputBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: Arc::new(AtomicUsize::new(0)),
+            truncated: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn take_allowance(&self, chunk_len: usize) -> usize {
+        let prev = self.total_bytes.fetch_add(chunk_len, Ordering::Relaxed);
+        if prev >= self.max_bytes {
+            self.truncated.store(true, Ordering::Relaxed);
+            return 0;
+        }
+        let keep = (self.max_bytes - prev).min(chunk_len);
+        if keep < chunk_len {
+            self.truncated.store(true, Ordering::Relaxed);
+        }
+        keep
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated.load(Ordering::Relaxed)
+    }
+}
+
+fn spawn_event_pipe_reader<R>(
+    mut reader: R,
+    stream: &'static str,
+    handle: TaskHandle,
+    budget: OutputBudget,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let keep = budget.take_allowance(n);
+            if keep == 0 {
+                continue;
+            }
+            if !handle.emit(HostEvent::ExecOutput {
+                task_id: handle.task_id(),
+                stream,
+                data: buf[..keep].to_vec(),
+            }) {
+                break;
+            }
+        }
+    })
+}
+
+fn spawn_collect_pipe_reader<R>(mut reader: R, budget: OutputBudget) -> JoinHandle<Vec<u8>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut acc = Vec::new();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let keep = budget.take_allowance(n);
+            if keep > 0 {
+                acc.extend_from_slice(&buf[..keep]);
+            }
+        }
+        acc
+    })
+}
+
 fn hash_get_str(ctx: Context, hash: Value, key: &str) -> Option<Value> {
     let v = ctx.hash_get(hash, ctx.str(key));
     if v.is_nil() { None } else { Some(v) }
@@ -80,27 +165,22 @@ fn parse_spec(ctx: Context, hash: Value, interactive_stdin: bool) -> Result<Exec
         None
     };
 
-    let shell = match hash_get_str(ctx, hash, "shell") {
-        Some(v) => v.is_truthy(),
-        None => args.is_none(),
-    };
-
+    let shell = hash_get_str(ctx, hash, "shell").map_or(args.is_none(), Value::is_truthy);
     let cwd = hash_get_str(ctx, hash, "cwd").and_then(Value::to_string_lossy);
 
     let mut env = Vec::new();
-    if let Some(env_val) = hash_get_str(ctx, hash, "env") {
-        if env_val.is_hash() {
-            for (k, v) in ctx.hash_entries(env_val) {
-                let ks = if let Some(s) = k.to_string_lossy() {
-                    s
-                } else if let Some(sym) = ctx.symbol_name(k) {
-                    sym
-                } else {
-                    ctx.value_to_string(k)
-                };
-                let vs = ctx.value_to_string(v);
-                env.push((ks, vs));
-            }
+    if let Some(env_val) = hash_get_str(ctx, hash, "env")
+        && env_val.is_hash()
+    {
+        for (k, v) in ctx.hash_entries(env_val) {
+            let ks = if let Some(s) = k.to_string_lossy() {
+                s
+            } else if let Some(sym) = ctx.symbol_name(k) {
+                sym
+            } else {
+                ctx.value_to_string(k)
+            };
+            env.push((ks, ctx.value_to_string(v)));
         }
     }
 
@@ -111,13 +191,11 @@ fn parse_spec(ctx: Context, hash: Value, interactive_stdin: bool) -> Result<Exec
 
     let timeout_ms = hash_get_str(ctx, hash, "timeout_ms")
         .and_then(Value::as_i64)
-        .filter(|&n| n > 0)
-        .map(|n| n as u64);
+        .and_then(|n| (n > 0).then(|| u64::try_from(n).ok()).flatten());
 
     let max_output_bytes = hash_get_str(ctx, hash, "max_output_bytes")
         .and_then(Value::as_i64)
-        .filter(|&n| n > 0)
-        .map(|n| n as usize)
+        .and_then(|n| (n > 0).then(|| usize::try_from(n).ok()).flatten())
         .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
 
     Ok(ExecSpec {
@@ -169,30 +247,154 @@ fn build_command(spec: &ExecSpec) -> Command {
 
 fn kill_child_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
+    if let Some(pid) = child.id()
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
+    {
+        // SAFETY: Sending SIGKILL to the child's own process group (`process_group(0)`).
         unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
     let _ = child.start_kill();
 }
 
 fn raise_exec_error(ctx: Context, msg: String) -> ! {
-    let mut buf = [0u8; 1024];
-    let bytes = msg.as_bytes();
-    let mut n = 0;
-    for &b in bytes.iter().take(buf.len() - 1) {
-        buf[n] = if b == 0 { b' ' } else { b };
-        n += 1;
-    }
-    buf[n] = 0;
-    drop(msg);
-
     let rgr = ctx.module_get(c"Rgr");
     let exec_mod = rgr.module_get(c"Exec");
     let err_cls = exec_mod.class_get(c"Error");
-    let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=n]) };
-    ctx.raise(err_cls, cstr)
+    ctx.raise_owned(err_cls, msg)
+}
+
+fn spawn_stdin_feeder(
+    mut child_stdin: tokio::process::ChildStdin,
+    initial_stdin: Option<Vec<u8>>,
+    mut stdin_rx: Option<mpsc::UnboundedReceiver<StdinMsg>>,
+) {
+    tokio::spawn(async move {
+        if let Some(bytes) = initial_stdin {
+            let _ = child_stdin.write_all(&bytes).await;
+            let _ = child_stdin.flush().await;
+        }
+        if let Some(ref mut rx) = stdin_rx {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    StdinMsg::Data(bytes) => {
+                        if child_stdin.write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                        let _ = child_stdin.flush().await;
+                    }
+                    StdinMsg::Close => break,
+                }
+            }
+        }
+        let _ = child_stdin.shutdown().await;
+    });
+}
+
+enum WaitOutcome {
+    Exited(std::io::Result<std::process::ExitStatus>),
+    TimedOut,
+    Cancelled,
+}
+
+async fn run_async_child(
+    spec: ExecSpec,
+    stdin_rx: Option<mpsc::UnboundedReceiver<StdinMsg>>,
+    handle: TaskHandle,
+    mut cancel: rgr_rt::CancelSignal,
+) {
+    let tid = handle.task_id();
+    let started = Instant::now();
+
+    let mut child = match build_command(&spec).spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            handle.finish_with(HostEvent::ExecError {
+                task_id: tid,
+                message: format!("failed to spawn `{}`: {err}", spec.cmd),
+            });
+            return;
+        }
+    };
+
+    if let Some(child_stdin) = child.stdin.take() {
+        spawn_stdin_feeder(child_stdin, spec.stdin, stdin_rx);
+    }
+
+    let budget = OutputBudget::new(spec.max_output_bytes);
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|out| spawn_event_pipe_reader(out, "stdout", handle.clone(), budget.clone()));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| spawn_event_pipe_reader(err, "stderr", handle.clone(), budget.clone()));
+
+    let wait_outcome = match spec.timeout_ms {
+        Some(ms) => {
+            let sleep = tokio::time::sleep(Duration::from_millis(ms));
+            tokio::pin!(sleep);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => WaitOutcome::Cancelled,
+                () = &mut sleep => WaitOutcome::TimedOut,
+                res = child.wait() => WaitOutcome::Exited(res),
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => WaitOutcome::Cancelled,
+                res = child.wait() => WaitOutcome::Exited(res),
+            }
+        }
+    };
+
+    let (exit_code, timed_out, cancelled) = match wait_outcome {
+        WaitOutcome::Exited(Ok(status)) => (status.code(), false, false),
+        WaitOutcome::Exited(Err(err)) => {
+            handle.finish_with(HostEvent::ExecError {
+                task_id: tid,
+                message: format!("failed waiting for process: {err}"),
+            });
+            return;
+        }
+        WaitOutcome::TimedOut => {
+            kill_child_tree(&mut child);
+            let _ = child.wait().await;
+            (None, true, false)
+        }
+        WaitOutcome::Cancelled => {
+            kill_child_tree(&mut child);
+            let _ = child.wait().await;
+            if let Some(t) = stdout_task {
+                t.abort();
+            }
+            if let Some(t) = stderr_task {
+                t.abort();
+            }
+            return;
+        }
+    };
+
+    if let Some(t) = stdout_task {
+        let _ = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, t).await;
+    }
+    if let Some(t) = stderr_task {
+        let _ = tokio::time::timeout(PIPE_DRAIN_TIMEOUT, t).await;
+    }
+
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    handle.finish_with(HostEvent::ExecExit {
+        task_id: tid,
+        exit_code,
+        timed_out,
+        cancelled,
+        truncated: budget.is_truncated(),
+        duration_ms,
+    });
 }
 
 /* ---------- Async Spawn (wired into rgr-rt EventLoop) ---------- */
@@ -205,185 +407,18 @@ fn spawn_async_impl(ctx: Context) -> Result<Value, String> {
     let spec_val = *call_args
         .first()
         .ok_or_else(|| "spawn_async expects a spec Hash".to_owned())?;
-    let interactive = call_args.get(1).map(|v| v.is_truthy()).unwrap_or(false);
+    let interactive = call_args.get(1).is_some_and(|v| v.is_truthy());
     let spec = parse_spec(ctx, spec_val, interactive)?;
 
-    let (stdin_tx, mut stdin_rx) = if interactive {
+    let (stdin_tx, stdin_rx) = if interactive {
         let (tx, rx) = mpsc::unbounded_channel::<StdinMsg>();
         (Some(tx), Some(rx))
     } else {
         (None, None)
     };
 
-    let task_id = event_loop.spawn_cancellable(move |handle, mut cancel| async move {
-        let tid = handle.task_id();
-        let started = Instant::now();
-        let mut command = build_command(&spec);
-
-        let mut child = match command.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                handle.finish_with(HostEvent::ExecError {
-                    task_id: tid,
-                    message: format!("failed to spawn `{}`: {err}", spec.cmd),
-                });
-                return;
-            }
-        };
-
-        // Feed stdin (either one-shot bytes or interactive channel)
-        if let Some(mut child_stdin) = child.stdin.take() {
-            let initial_stdin = spec.stdin;
-            tokio::spawn(async move {
-                if let Some(bytes) = initial_stdin {
-                    let _ = child_stdin.write_all(&bytes).await;
-                    let _ = child_stdin.flush().await;
-                }
-                if let Some(ref mut rx) = stdin_rx {
-                    while let Some(msg) = rx.recv().await {
-                        match msg {
-                            StdinMsg::Data(bytes) => {
-                                if child_stdin.write_all(&bytes).await.is_err() {
-                                    break;
-                                }
-                                let _ = child_stdin.flush().await;
-                            }
-                            StdinMsg::Close => break,
-                        }
-                    }
-                }
-                let _ = child_stdin.shutdown().await;
-            });
-        }
-
-        let max_bytes = spec.max_output_bytes;
-        let total_bytes = Arc::new(AtomicUsize::new(0));
-        let truncated = Arc::new(AtomicBool::new(false));
-
-        let stdout_task = child.stdout.take().map(|mut out| {
-            let h = handle.clone();
-            let total = Arc::clone(&total_bytes);
-            let trunc = Arc::clone(&truncated);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = out.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let prev = total.fetch_add(n, Ordering::Relaxed);
-                    if prev >= max_bytes {
-                        trunc.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    let keep = (max_bytes - prev).min(n);
-                    if keep < n {
-                        trunc.store(true, Ordering::Relaxed);
-                    }
-                    if !h.emit(HostEvent::ExecOutput {
-                        task_id: tid,
-                        stream: "stdout",
-                        data: buf[..keep].to_vec(),
-                    }) {
-                        break;
-                    }
-                }
-            })
-        });
-
-        let stderr_task = child.stderr.take().map(|mut err_pipe| {
-            let h = handle.clone();
-            let total = Arc::clone(&total_bytes);
-            let trunc = Arc::clone(&truncated);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = err_pipe.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let prev = total.fetch_add(n, Ordering::Relaxed);
-                    if prev >= max_bytes {
-                        trunc.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    let keep = (max_bytes - prev).min(n);
-                    if keep < n {
-                        trunc.store(true, Ordering::Relaxed);
-                    }
-                    if !h.emit(HostEvent::ExecOutput {
-                        task_id: tid,
-                        stream: "stderr",
-                        data: buf[..keep].to_vec(),
-                    }) {
-                        break;
-                    }
-                }
-            })
-        });
-
-        let wait_outcome = match spec.timeout_ms {
-            Some(ms) => {
-                let sleep = tokio::time::sleep(Duration::from_millis(ms));
-                tokio::pin!(sleep);
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => WaitOutcome::Cancelled,
-                    _ = &mut sleep => WaitOutcome::TimedOut,
-                    res = child.wait() => WaitOutcome::Exited(res),
-                }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => WaitOutcome::Cancelled,
-                    res = child.wait() => WaitOutcome::Exited(res),
-                }
-            }
-        };
-
-        let (exit_code, timed_out, cancelled) = match wait_outcome {
-            WaitOutcome::Exited(Ok(status)) => (status.code(), false, false),
-            WaitOutcome::Exited(Err(err)) => {
-                handle.finish_with(HostEvent::ExecError {
-                    task_id: tid,
-                    message: format!("failed waiting for process: {err}"),
-                });
-                return;
-            }
-            WaitOutcome::TimedOut => {
-                kill_child_tree(&mut child);
-                let _ = child.wait().await;
-                (None, true, false)
-            }
-            WaitOutcome::Cancelled => {
-                kill_child_tree(&mut child);
-                let _ = child.wait().await;
-                if let Some(t) = stdout_task {
-                    t.abort();
-                }
-                if let Some(t) = stderr_task {
-                    t.abort();
-                }
-                return;
-            }
-        };
-
-        // Drain output readers before emitting ExecExit so no trailing bytes are lost.
-        if let Some(t) = stdout_task {
-            let _ = tokio::time::timeout(Duration::from_millis(200), t).await;
-        }
-        if let Some(t) = stderr_task {
-            let _ = tokio::time::timeout(Duration::from_millis(200), t).await;
-        }
-
-        handle.finish_with(HostEvent::ExecExit {
-            task_id: tid,
-            exit_code,
-            timed_out,
-            cancelled,
-            truncated: truncated.load(Ordering::Relaxed),
-            duration_ms: started.elapsed().as_millis() as u64,
-        });
-    });
+    let task_id = event_loop
+        .spawn_cancellable(move |handle, cancel| run_async_child(spec, stdin_rx, handle, cancel));
 
     let stdin_obj = if let Some(tx) = stdin_tx {
         let rgr = ctx.module_get(c"Rgr");
@@ -396,18 +431,84 @@ fn spawn_async_impl(ctx: Context) -> Result<Value, String> {
     };
 
     let out = ctx.new_array(2);
-    ctx.array_push(out, ctx.int(task_id as i64));
+    ctx.array_push(out, ctx.int(i64::try_from(task_id).unwrap_or(i64::MAX)));
     ctx.array_push(out, stdin_obj);
     Ok(out)
 }
 
-enum WaitOutcome {
-    Exited(std::io::Result<std::process::ExitStatus>),
-    TimedOut,
-    Cancelled,
+/* ---------- Sync Fallback (for scripts outside `Rgr::Loop.run`) ---------- */
+
+struct SyncExecResult {
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+    truncated: bool,
+    duration_ms: u64,
 }
 
-/* ---------- Sync Fallback (for scripts outside `Rgr::Loop.run`) ---------- */
+async fn run_sync_child(spec: ExecSpec) -> Result<SyncExecResult, String> {
+    let started = Instant::now();
+    let mut child = build_command(&spec)
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{}`: {e}", spec.cmd))?;
+
+    if let (Some(child_stdin), Some(bytes)) = (child.stdin.take(), spec.stdin) {
+        spawn_stdin_feeder(child_stdin, Some(bytes), None);
+    }
+
+    let budget = OutputBudget::new(spec.max_output_bytes);
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|out| spawn_collect_pipe_reader(out, budget.clone()));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| spawn_collect_pipe_reader(err, budget.clone()));
+
+    let (exit_code, timed_out) = match spec.timeout_ms {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), child.wait()).await {
+            Ok(Ok(status)) => (status.code(), false),
+            Ok(Err(e)) => return Err(format!("failed waiting for process: {e}")),
+            Err(_) => {
+                kill_child_tree(&mut child);
+                let _ = child.wait().await;
+                (None, true)
+            }
+        },
+        None => match child.wait().await {
+            Ok(status) => (status.code(), false),
+            Err(e) => return Err(format!("failed waiting for process: {e}")),
+        },
+    };
+
+    let stdout = match stdout_task {
+        Some(t) => tokio::time::timeout(PIPE_DRAIN_TIMEOUT, t)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stderr = match stderr_task {
+        Some(t) => tokio::time::timeout(PIPE_DRAIN_TIMEOUT, t)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    Ok(SyncExecResult {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        truncated: budget.is_truncated(),
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
 
 fn run_sync_impl(ctx: Context) -> Result<Value, String> {
     let call_args = ctx.args();
@@ -416,130 +517,24 @@ fn run_sync_impl(ctx: Context) -> Result<Value, String> {
         .ok_or_else(|| "run_sync expects a spec Hash".to_owned())?;
     let spec = parse_spec(ctx, spec_val, false)?;
 
-    let res = shared_tokio().block_on(async move {
-        let started = Instant::now();
-        let mut command = build_command(&spec);
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("failed to spawn `{}`: {e}", spec.cmd))?;
-
-        if let (Some(mut child_stdin), Some(bytes)) = (child.stdin.take(), spec.stdin) {
-            tokio::spawn(async move {
-                let _ = child_stdin.write_all(&bytes).await;
-                let _ = child_stdin.shutdown().await;
-            });
-        }
-
-        let max_bytes = spec.max_output_bytes;
-        let total_bytes = Arc::new(AtomicUsize::new(0));
-        let truncated = Arc::new(AtomicBool::new(false));
-
-        let stdout_task = child.stdout.take().map(|mut out| {
-            let total = Arc::clone(&total_bytes);
-            let trunc = Arc::clone(&truncated);
-            tokio::spawn(async move {
-                let mut acc = Vec::new();
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = out.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let prev = total.fetch_add(n, Ordering::Relaxed);
-                    if prev >= max_bytes {
-                        trunc.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    let keep = (max_bytes - prev).min(n);
-                    if keep < n {
-                        trunc.store(true, Ordering::Relaxed);
-                    }
-                    acc.extend_from_slice(&buf[..keep]);
-                }
-                acc
-            })
-        });
-
-        let stderr_task = child.stderr.take().map(|mut err_pipe| {
-            let total = Arc::clone(&total_bytes);
-            let trunc = Arc::clone(&truncated);
-            tokio::spawn(async move {
-                let mut acc = Vec::new();
-                let mut buf = [0u8; 8192];
-                while let Ok(n) = err_pipe.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let prev = total.fetch_add(n, Ordering::Relaxed);
-                    if prev >= max_bytes {
-                        trunc.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    let keep = (max_bytes - prev).min(n);
-                    if keep < n {
-                        trunc.store(true, Ordering::Relaxed);
-                    }
-                    acc.extend_from_slice(&buf[..keep]);
-                }
-                acc
-            })
-        });
-
-        let (exit_code, timed_out) = match spec.timeout_ms {
-            Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), child.wait()).await {
-                Ok(Ok(status)) => (status.code(), false),
-                Ok(Err(e)) => return Err(format!("failed waiting for process: {e}")),
-                Err(_) => {
-                    kill_child_tree(&mut child);
-                    let _ = child.wait().await;
-                    (None, true)
-                }
-            },
-            None => match child.wait().await {
-                Ok(status) => (status.code(), false),
-                Err(e) => return Err(format!("failed waiting for process: {e}")),
-            },
-        };
-
-        let stdout = match stdout_task {
-            Some(t) => tokio::time::timeout(Duration::from_millis(200), t)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let stderr = match stderr_task {
-            Some(t) => tokio::time::timeout(Duration::from_millis(200), t)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
-
-        Ok::<_, String>((
-            exit_code,
-            stdout,
-            stderr,
-            timed_out,
-            truncated.load(Ordering::Relaxed),
-            started.elapsed().as_millis() as u64,
-        ))
-    })?;
-
-    let (exit_code, stdout, stderr, timed_out, truncated, duration_ms) = res;
+    let res = shared_tokio().block_on(run_sync_child(spec))?;
     let h = ctx.new_hash(7);
     ctx.hash_set(
         h,
         ctx.symbol(c"exit_code"),
-        exit_code.map(|c| ctx.int(c as i64)).unwrap_or_else(Value::nil),
+        res.exit_code
+            .map_or_else(Value::nil, |c| ctx.int(i64::from(c))),
     );
-    ctx.hash_set(h, ctx.symbol(c"stdout"), ctx.bytes(&stdout));
-    ctx.hash_set(h, ctx.symbol(c"stderr"), ctx.bytes(&stderr));
-    ctx.hash_set(h, ctx.symbol(c"timed_out"), Value::bool(timed_out));
+    ctx.hash_set(h, ctx.symbol(c"stdout"), ctx.bytes(&res.stdout));
+    ctx.hash_set(h, ctx.symbol(c"stderr"), ctx.bytes(&res.stderr));
+    ctx.hash_set(h, ctx.symbol(c"timed_out"), Value::bool(res.timed_out));
     ctx.hash_set(h, ctx.symbol(c"cancelled"), Value::bool(false));
-    ctx.hash_set(h, ctx.symbol(c"truncated"), Value::bool(truncated));
-    ctx.hash_set(h, ctx.symbol(c"duration_ms"), ctx.int(duration_ms as i64));
+    ctx.hash_set(h, ctx.symbol(c"truncated"), Value::bool(res.truncated));
+    ctx.hash_set(
+        h,
+        ctx.symbol(c"duration_ms"),
+        ctx.int(i64::try_from(res.duration_ms).unwrap_or(i64::MAX)),
+    );
     Ok(h)
 }
 
@@ -549,6 +544,7 @@ pub unsafe extern "C" fn native_spawn_async(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match spawn_async_impl(ctx) {
         Ok(val) => val.into_raw(),
@@ -560,6 +556,7 @@ pub unsafe extern "C" fn native_run_sync(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match run_sync_impl(ctx) {
         Ok(val) => val.into_raw(),
@@ -571,19 +568,20 @@ unsafe extern "C" fn stdin_write(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     let call_args = ctx.args();
-    let data = match call_args.first().copied() {
-        Some(v) => v
-            .as_bytes()
-            .unwrap_or_else(|| ctx.value_to_string(v).into_bytes()),
-        None => return Value::bool(false).into_raw(),
+    let Some(arg) = call_args.first().copied() else {
+        return Value::bool(false).into_raw();
     };
+    let data = arg
+        .as_bytes()
+        .unwrap_or_else(|| ctx.value_to_string(arg).into_bytes());
+    // SAFETY: `self_val` is an instance of `Stdin` wrapped with `STDIN_DATA_TYPE`.
     let ok = unsafe {
         ctx.data_mut::<NativeStdin>(Value::from_raw(self_val), &STDIN_DATA_TYPE)
             .and_then(|s| s.tx.as_ref())
-            .map(|tx| tx.send(StdinMsg::Data(data)).is_ok())
-            .unwrap_or(false)
+            .is_some_and(|tx| tx.send(StdinMsg::Data(data)).is_ok())
     };
     Value::bool(ok).into_raw()
 }
@@ -592,13 +590,14 @@ unsafe extern "C" fn stdin_close(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
+    // SAFETY: `self_val` is an instance of `Stdin` wrapped with `STDIN_DATA_TYPE`.
     if let Some(s) =
         unsafe { ctx.data_mut::<NativeStdin>(Value::from_raw(self_val), &STDIN_DATA_TYPE) }
+        && let Some(tx) = s.tx.take()
     {
-        if let Some(tx) = s.tx.take() {
-            let _ = tx.send(StdinMsg::Close);
-        }
+        let _ = tx.send(StdinMsg::Close);
     }
     Value::nil().into_raw()
 }
@@ -607,11 +606,12 @@ unsafe extern "C" fn stdin_is_closed(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
+    // SAFETY: `self_val` is an instance of `Stdin` wrapped with `STDIN_DATA_TYPE`.
     let closed = unsafe {
         ctx.data_mut::<NativeStdin>(Value::from_raw(self_val), &STDIN_DATA_TYPE)
-            .map(|s| s.tx.is_none())
-            .unwrap_or(true)
+            .is_none_or(|s| s.tx.is_none())
     };
     Value::bool(closed).into_raw()
 }

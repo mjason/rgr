@@ -7,11 +7,11 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use rgr_mruby::{Context, ModuleHandle, Value, args, drop_boxed_data, sys};
 use rgr_rt::{HostEvent, shared_tokio};
+use rgr_std::mrb_to_json;
 use wreq::header::{HeaderMap, HeaderName, HeaderValue};
 use wreq::{Client, Method, Proxy, RequestBuilder, Version, multipart, redirect};
 
 use crate::error::{HttpErrorKind, raise_http_error};
-use crate::json::mrb_to_json;
 use crate::stream::{NativeStream, STREAM_DATA_TYPE};
 
 static DEFAULT_CLIENT: OnceLock<Client> = OnceLock::new();
@@ -28,30 +28,62 @@ fn default_wreq_client() -> Result<Client, (HttpErrorKind, String)> {
     Ok(client)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectMode {
+    None,
+    Limited(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TlsVerification {
+    Strict,
+    Insecure,
+}
+
 #[derive(Debug, Default)]
+struct ProxyConfig {
+    url: String,
+    user: Option<String>,
+    pass: Option<String>,
+}
+
+#[derive(Debug)]
 struct ClientConfig {
     connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
     timeout: Option<Duration>,
-    follow: bool,
-    max_hops: usize,
-    proxy_url: Option<String>,
-    proxy_user: Option<String>,
-    proxy_pass: Option<String>,
-    verify_ssl: bool,
+    redirect: RedirectMode,
+    proxy: Option<ProxyConfig>,
+    tls: TlsVerification,
     auto_decompress: bool,
     cookie_store: bool,
     nodelay: bool,
 }
 
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: None,
+            read_timeout: None,
+            timeout: None,
+            redirect: RedirectMode::None,
+            proxy: None,
+            tls: TlsVerification::Strict,
+            auto_decompress: true,
+            cookie_store: false,
+            nodelay: false,
+        }
+    }
+}
+
 impl ClientConfig {
-    fn is_default(&self) -> bool {
+    const fn is_default(&self) -> bool {
         self.connect_timeout.is_none()
             && self.read_timeout.is_none()
             && self.timeout.is_none()
-            && !self.follow
-            && self.proxy_url.is_none()
-            && self.verify_ssl
+            && matches!(self.redirect, RedirectMode::None)
+            && self.proxy.is_none()
+            && matches!(self.tls, TlsVerification::Strict)
             && self.auto_decompress
             && !self.cookie_store
             && !self.nodelay
@@ -64,11 +96,12 @@ impl ClientConfig {
 
         let mut builder = Client::builder();
 
-        if self.follow {
-            builder = builder.redirect(redirect::Policy::limited(self.max_hops));
-        } else {
-            builder = builder.redirect(redirect::Policy::none());
-        }
+        builder = match self.redirect {
+            RedirectMode::Limited(max_hops) => {
+                builder.redirect(redirect::Policy::limited(max_hops))
+            }
+            RedirectMode::None => builder.redirect(redirect::Policy::none()),
+        };
 
         if let Some(d) = self.timeout {
             builder = builder.timeout(d);
@@ -79,29 +112,27 @@ impl ClientConfig {
         if let Some(d) = self.read_timeout {
             builder = builder.read_timeout(d);
         }
-
-        if !self.verify_ssl {
+        if self.tls == TlsVerification::Insecure {
             builder = builder.tls_cert_verification(false);
         }
-
         if !self.auto_decompress {
             builder = builder.no_gzip().no_deflate().no_brotli().no_zstd();
         }
-
         if self.cookie_store {
             builder = builder.cookie_store(true);
         }
-
         if self.nodelay {
             builder = builder.tcp_nodelay(true);
         }
 
-        if let Some(ref url) = self.proxy_url {
-            let mut proxy = Proxy::all(url)
-                .map_err(|e| (HttpErrorKind::Request, format!("invalid proxy `{url}`: {e}")))?;
-            if let (Some(user), Some(pass)) =
-                (self.proxy_user.as_deref(), self.proxy_pass.as_deref())
-            {
+        if let Some(ref p) = self.proxy {
+            let mut proxy = Proxy::all(&p.url).map_err(|e| {
+                (
+                    HttpErrorKind::Request,
+                    format!("invalid proxy `{}`: {e}", p.url),
+                )
+            })?;
+            if let (Some(user), Some(pass)) = (p.user.as_deref(), p.pass.as_deref()) {
                 proxy = proxy.basic_auth(user, pass);
             }
             builder = builder.proxy(proxy);
@@ -142,7 +173,14 @@ fn hash_get_str(ctx: Context, hash: Value, key: &str) -> Option<Value> {
 }
 
 fn value_as_f64(val: Value) -> Option<f64> {
-    val.as_f64().or_else(|| val.as_i64().map(|i| i as f64))
+    if let Some(f) = val.as_f64() {
+        return Some(f);
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Ruby timeout seconds represented as Integer convert to f64 seconds"
+    )]
+    val.as_i64().map(|i| i as f64)
 }
 
 fn parse_duration(val: Value, field: &str) -> Result<Duration, (HttpErrorKind, String)> {
@@ -162,12 +200,7 @@ fn parse_duration(val: Value, field: &str) -> Result<Duration, (HttpErrorKind, S
 }
 
 fn parse_client_config(ctx: Context, hash: Value) -> Result<ClientConfig, (HttpErrorKind, String)> {
-    let mut cfg = ClientConfig {
-        max_hops: 5,
-        verify_ssl: true,
-        auto_decompress: true,
-        ..ClientConfig::default()
-    };
+    let mut cfg = ClientConfig::default();
 
     if hash.is_nil() || !hash.is_hash() {
         return Ok(cfg);
@@ -182,16 +215,19 @@ fn parse_client_config(ctx: Context, hash: Value) -> Result<ClientConfig, (HttpE
     if let Some(v) = hash_get_str(ctx, hash, "read_timeout") {
         cfg.read_timeout = Some(parse_duration(v, "read_timeout")?);
     }
-    if let Some(v) = hash_get_str(ctx, hash, "follow") {
-        cfg.follow = v.is_truthy();
-    }
-    if let Some(v) = hash_get_str(ctx, hash, "max_hops") {
-        if let Some(n) = v.as_i64() {
-            cfg.max_hops = n.max(0) as usize;
-        }
+    if hash_get_str(ctx, hash, "follow").is_some_and(Value::is_truthy) {
+        let max_hops = hash_get_str(ctx, hash, "max_hops")
+            .and_then(Value::as_i64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(5);
+        cfg.redirect = RedirectMode::Limited(max_hops);
     }
     if let Some(v) = hash_get_str(ctx, hash, "verify_ssl") {
-        cfg.verify_ssl = v.is_truthy();
+        cfg.tls = if v.is_truthy() {
+            TlsVerification::Strict
+        } else {
+            TlsVerification::Insecure
+        };
     }
     if let Some(v) = hash_get_str(ctx, hash, "auto_decompress") {
         cfg.auto_decompress = v.is_truthy();
@@ -202,14 +238,12 @@ fn parse_client_config(ctx: Context, hash: Value) -> Result<ClientConfig, (HttpE
     if let Some(v) = hash_get_str(ctx, hash, "nodelay") {
         cfg.nodelay = v.is_truthy();
     }
-    if let Some(v) = hash_get_str(ctx, hash, "proxy_url") {
-        cfg.proxy_url = v.to_string_lossy();
-    }
-    if let Some(v) = hash_get_str(ctx, hash, "proxy_user") {
-        cfg.proxy_user = v.to_string_lossy();
-    }
-    if let Some(v) = hash_get_str(ctx, hash, "proxy_pass") {
-        cfg.proxy_pass = v.to_string_lossy();
+    if let Some(url) = hash_get_str(ctx, hash, "proxy_url").and_then(Value::to_string_lossy) {
+        cfg.proxy = Some(ProxyConfig {
+            url,
+            user: hash_get_str(ctx, hash, "proxy_user").and_then(Value::to_string_lossy),
+            pass: hash_get_str(ctx, hash, "proxy_pass").and_then(Value::to_string_lossy),
+        });
     }
 
     Ok(cfg)
@@ -232,15 +266,106 @@ fn parse_pairs(ctx: Context, val: Value) -> Vec<(String, String)> {
     pairs
 }
 
-fn version_str(v: Version) -> &'static str {
+const fn version_str(v: Version) -> &'static str {
     match v {
         Version::HTTP_09 => "0.9",
         Version::HTTP_10 => "1.0",
-        Version::HTTP_11 => "1.1",
         Version::HTTP_2 => "2.0",
         Version::HTTP_3 => "3.0",
         _ => "1.1",
     }
+}
+
+fn apply_body(
+    ctx: Context,
+    mut req: RequestBuilder,
+    spec: Value,
+) -> Result<RequestBuilder, (HttpErrorKind, String)> {
+    let body_kind = hash_get_str(ctx, spec, "body_kind")
+        .and_then(Value::to_string_lossy)
+        .unwrap_or_else(|| "none".to_owned());
+
+    match body_kind.as_str() {
+        "none" => {}
+        "raw" => {
+            if let Some(body_val) = hash_get_str(ctx, spec, "body") {
+                let bytes = body_val
+                    .as_bytes()
+                    .unwrap_or_else(|| ctx.value_to_string(body_val).into_bytes());
+                req = req.body(bytes);
+            }
+        }
+        "form" => {
+            if let Some(form_val) = hash_get_str(ctx, spec, "body") {
+                let pairs = parse_pairs(ctx, form_val);
+                req = req.form(&pairs);
+            }
+        }
+        "json" => {
+            if let Some(json_val) = hash_get_str(ctx, spec, "body") {
+                let parsed = mrb_to_json(ctx, json_val)
+                    .map_err(|e| (HttpErrorKind::Request, format!("JSON encode error: {e}")))?;
+                req = req.json(&parsed);
+            }
+        }
+        "multipart" => {
+            if let Some(parts_val) = hash_get_str(ctx, spec, "body") {
+                req = req.multipart(build_multipart_form(ctx, parts_val)?);
+            }
+        }
+        other => {
+            return Err((
+                HttpErrorKind::Request,
+                format!("unsupported body_kind `{other}`"),
+            ));
+        }
+    }
+
+    Ok(req)
+}
+
+fn build_multipart_form(
+    ctx: Context,
+    parts_val: Value,
+) -> Result<multipart::Form, (HttpErrorKind, String)> {
+    if !parts_val.is_array() {
+        return Err((
+            HttpErrorKind::Request,
+            "multipart body must be an Array of parts".to_owned(),
+        ));
+    }
+    let mut form = multipart::Form::new();
+    let len = ctx.array_len(parts_val);
+    for i in 0..len {
+        let part_hash = ctx.array_get(parts_val, i);
+        let name = hash_get_str(ctx, part_hash, "name")
+            .and_then(Value::to_string_lossy)
+            .unwrap_or_default();
+        let filename = hash_get_str(ctx, part_hash, "filename").and_then(Value::to_string_lossy);
+        let content_type =
+            hash_get_str(ctx, part_hash, "content_type").and_then(Value::to_string_lossy);
+        let data = hash_get_str(ctx, part_hash, "data")
+            .map(|v| {
+                v.as_bytes()
+                    .unwrap_or_else(|| ctx.value_to_string(v).into_bytes())
+            })
+            .unwrap_or_default();
+
+        let mut part = multipart::Part::bytes(data);
+        if let Some(fname) = filename {
+            part = part.file_name(fname);
+        }
+        if let Some(ct) = content_type {
+            part = part.mime_str(&ct).map_err(|e| {
+                (
+                    HttpErrorKind::Request,
+                    format!("invalid multipart content_type `{ct}`: {e}"),
+                )
+            })?;
+        }
+        form = form.part(name, part);
+    }
+    Ok(form)
 }
 
 fn build_request(
@@ -306,85 +431,7 @@ fn build_request(
         req = req.read_timeout(parse_duration(v, "read_timeout")?);
     }
 
-    let body_kind = hash_get_str(ctx, spec, "body_kind")
-        .and_then(Value::to_string_lossy)
-        .unwrap_or_else(|| "none".to_owned());
-
-    match body_kind.as_str() {
-        "none" => {}
-        "raw" => {
-            if let Some(body_val) = hash_get_str(ctx, spec, "body") {
-                let bytes = body_val
-                    .as_bytes()
-                    .unwrap_or_else(|| ctx.value_to_string(body_val).into_bytes());
-                req = req.body(bytes);
-            }
-        }
-        "form" => {
-            if let Some(form_val) = hash_get_str(ctx, spec, "body") {
-                let pairs = parse_pairs(ctx, form_val);
-                req = req.form(&pairs);
-            }
-        }
-        "json" => {
-            if let Some(json_val) = hash_get_str(ctx, spec, "body") {
-                let parsed = mrb_to_json(ctx, json_val)
-                    .map_err(|e| (HttpErrorKind::Request, format!("JSON encode error: {e}")))?;
-                req = req.json(&parsed);
-            }
-        }
-        "multipart" => {
-            if let Some(parts_val) = hash_get_str(ctx, spec, "body") {
-                if !parts_val.is_array() {
-                    return Err((
-                        HttpErrorKind::Request,
-                        "multipart body must be an Array of parts".to_owned(),
-                    ));
-                }
-                let mut form = multipart::Form::new();
-                let len = ctx.array_len(parts_val);
-                for i in 0..len {
-                    let part_hash = ctx.array_get(parts_val, i);
-                    let name = hash_get_str(ctx, part_hash, "name")
-                        .and_then(Value::to_string_lossy)
-                        .unwrap_or_default();
-                    let filename =
-                        hash_get_str(ctx, part_hash, "filename").and_then(Value::to_string_lossy);
-                    let content_type = hash_get_str(ctx, part_hash, "content_type")
-                        .and_then(Value::to_string_lossy);
-                    let data = hash_get_str(ctx, part_hash, "data")
-                        .map(|v| {
-                            v.as_bytes()
-                                .unwrap_or_else(|| ctx.value_to_string(v).into_bytes())
-                        })
-                        .unwrap_or_default();
-
-                    let mut part = multipart::Part::bytes(data);
-                    if let Some(fname) = filename {
-                        part = part.file_name(fname);
-                    }
-                    if let Some(ct) = content_type {
-                        part = part.mime_str(&ct).map_err(|e| {
-                            (
-                                HttpErrorKind::Request,
-                                format!("invalid multipart content_type `{ct}`: {e}"),
-                            )
-                        })?;
-                    }
-                    form = form.part(name, part);
-                }
-                req = req.multipart(form);
-            }
-        }
-        other => {
-            return Err((
-                HttpErrorKind::Request,
-                format!("unsupported body_kind `{other}`"),
-            ));
-        }
-    }
-
-    Ok(req)
+    apply_body(ctx, req, spec)
 }
 
 pub fn execute_request_with_client(
@@ -399,7 +446,7 @@ pub fn execute_request_with_client(
         .map_err(|e| (HttpErrorKind::from_wreq(&e), e.to_string()))?;
 
     let status = response.status();
-    let status_code = status.as_u16() as i64;
+    let status_code = i64::from(status.as_u16());
     let reason = status.canonical_reason().unwrap_or("");
     let version = version_str(response.version());
     let final_uri = response.uri().to_string();
@@ -448,7 +495,7 @@ pub fn spawn_request_with_client(
         let tid = handle.task_id();
         let send_res = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return,
+            () = cancel.cancelled() => return,
             res = req.send() => res,
         };
 
@@ -473,7 +520,7 @@ pub fn spawn_request_with_client(
 
         if !handle.emit(HostEvent::HttpHeaders {
             task_id: tid,
-            status: status.as_u16() as i64,
+            status: i64::from(status.as_u16()),
             reason: status.canonical_reason().unwrap_or("").to_owned(),
             version: version_str(response.version()).to_owned(),
             uri: response.uri().to_string(),
@@ -486,7 +533,7 @@ pub fn spawn_request_with_client(
         loop {
             let next_item = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return,
+                () = cancel.cancelled() => return,
                 item = stream.next() => item,
             };
 
@@ -517,7 +564,7 @@ pub fn spawn_request_with_client(
         }
     });
 
-    Ok(ctx.int(task_id as i64))
+    Ok(ctx.int(i64::try_from(task_id).unwrap_or(i64::MAX)))
 }
 
 /* ---------- Native callbacks ---------- */
@@ -539,6 +586,7 @@ pub unsafe extern "C" fn native_request(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match one_shot_request_impl(ctx) {
         Ok(val) => val.into_raw(),
@@ -563,6 +611,7 @@ pub unsafe extern "C" fn native_request_async(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match one_shot_request_async_impl(ctx) {
         Ok(val) => val.into_raw(),
@@ -594,6 +643,7 @@ unsafe extern "C" fn client_open(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match client_open_impl(ctx) {
         Ok(val) => val.into_raw(),
@@ -601,10 +651,7 @@ unsafe extern "C" fn client_open(
     }
 }
 
-fn client_request_impl(
-    ctx: Context,
-    self_val: Value,
-) -> Result<Value, (HttpErrorKind, String)> {
+fn client_request_impl(ctx: Context, self_val: Value) -> Result<Value, (HttpErrorKind, String)> {
     let call_args = ctx.args();
     let spec = *call_args.first().ok_or_else(|| {
         (
@@ -612,6 +659,7 @@ fn client_request_impl(
             "Client#request expects a spec Hash".to_owned(),
         )
     })?;
+    // SAFETY: `self_val` is an instance of `Client` wrapped with `CLIENT_DATA_TYPE`.
     let client = unsafe {
         ctx.data_mut::<NativeClient>(self_val, &CLIENT_DATA_TYPE)
             .and_then(|c| c.client.clone())
@@ -629,6 +677,7 @@ unsafe extern "C" fn client_request(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match client_request_impl(ctx, Value::from_raw(self_val)) {
         Ok(val) => val.into_raw(),
@@ -647,6 +696,7 @@ fn client_request_async_impl(
             "Client#request_async expects a spec Hash".to_owned(),
         )
     })?;
+    // SAFETY: `self_val` is an instance of `Client` wrapped with `CLIENT_DATA_TYPE`.
     let client = unsafe {
         ctx.data_mut::<NativeClient>(self_val, &CLIENT_DATA_TYPE)
             .and_then(|c| c.client.clone())
@@ -664,6 +714,7 @@ unsafe extern "C" fn client_request_async(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match client_request_async_impl(ctx, Value::from_raw(self_val)) {
         Ok(val) => val.into_raw(),
@@ -675,7 +726,9 @@ unsafe extern "C" fn client_close(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
+    // SAFETY: `self_val` is an instance of `Client` wrapped with `CLIENT_DATA_TYPE`.
     if let Some(c) =
         unsafe { ctx.data_mut::<NativeClient>(Value::from_raw(self_val), &CLIENT_DATA_TYPE) }
     {
@@ -688,11 +741,12 @@ unsafe extern "C" fn client_is_closed(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
+    // SAFETY: `self_val` is an instance of `Client` wrapped with `CLIENT_DATA_TYPE`.
     let closed = unsafe {
         ctx.data_mut::<NativeClient>(Value::from_raw(self_val), &CLIENT_DATA_TYPE)
-            .map(|c| c.client.is_none())
-            .unwrap_or(true)
+            .is_none_or(|c| c.client.is_none())
     };
     Value::bool(closed).into_raw()
 }

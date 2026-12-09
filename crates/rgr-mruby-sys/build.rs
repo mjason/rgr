@@ -44,20 +44,18 @@ fn main() {
     }));
 
     let archive = lib_dir.join("libmruby.a");
-    if !archive.exists() {
-        panic!(
-            "rgr-mruby-sys: {} does not exist. Run `make mruby` to build official mruby.",
-            archive.display()
-        );
-    }
+    assert!(
+        archive.exists(),
+        "rgr-mruby-sys: {} does not exist. Run `make mruby` to build official mruby.",
+        archive.display()
+    );
 
     let include_dir = lib_dir.join("..").join("include");
-    if !include_dir.exists() {
-        panic!(
-            "rgr-mruby-sys: {} does not exist. Run `make mruby` to stage headers.",
-            include_dir.display()
-        );
-    }
+    assert!(
+        include_dir.exists(),
+        "rgr-mruby-sys: {} does not exist. Run `make mruby` to stage headers.",
+        include_dir.display()
+    );
 
     let flags_mak = lib_dir.join("libmruby.flags.mak");
     println!("cargo:rerun-if-changed={}", flags_mak.display());

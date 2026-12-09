@@ -13,3 +13,6 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-t
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[lints]
+workspace = true

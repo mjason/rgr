@@ -31,6 +31,14 @@ module Rgr
       def await: () -> T
     end
 
+    class Promise[T]
+      def initialize: () -> void
+      def done?: () -> bool
+      def resolve: (?T val) -> bool
+      def reject: (Exception err) -> bool
+      def await: () -> T
+    end
+
     def self.running?: () -> bool
 
     # Boot the Fiber scheduler and execute the root block until completion.

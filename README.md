@@ -23,6 +23,7 @@ Rust owns the process and embeds mruby, mounting native capability crates (e.g. 
     ├── rgr-std/               # `JSON`, `require`/`load`, `Rgr::Docs` (RBS registry), `capture_output`, `Rgr::Host.reboot!`
     ├── rgr-http/              # `wreq`-backed full `http.rb` client (sync streaming + async `Rgr::Loop`)
     ├── rgr-exec/              # Async/sync subprocess execution (`Rgr::Exec.run`/`spawn`, process-group kill, streaming)
+    ├── rgr-acp/               # Agent Client Protocol (ACP, JSON-RPC 2.0) over in-process duplex or stdio (`--acp`)
     └── rgr/                   # Host CLI binary (`rgr`) with Supervisor hot-reboot loop & crash rollback
 ```
 

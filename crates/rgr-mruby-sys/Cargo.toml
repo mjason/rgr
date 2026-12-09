@@ -8,3 +8,6 @@ links = "mruby"
 
 [build-dependencies]
 cc = "1"
+
+[lints]
+workspace = true

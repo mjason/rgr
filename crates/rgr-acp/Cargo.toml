@@ -1,0 +1,19 @@
+[package]
+name = "rgr-acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rgr-core.workspace = true
+rgr-mruby.workspace = true
+rgr-rt.workspace = true
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+rgr-std.workspace = true
+serde_json = "1"
+
+[lints]
+workspace = true

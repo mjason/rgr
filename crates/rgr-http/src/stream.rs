@@ -8,9 +8,9 @@ use std::pin::Pin;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use rgr_mruby::{Context, ModuleHandle, Value, args, drop_boxed_data, sys};
+use rgr_rt::shared_tokio;
 
 use crate::error::{HttpErrorKind, raise_http_error};
-use rgr_rt::shared_tokio;
 
 type BoxedByteStream = Pin<Box<dyn Stream<Item = wreq::Result<Bytes>> + Send + 'static>>;
 
@@ -29,7 +29,7 @@ impl NativeStream {
         }
     }
 
-    pub fn is_closed(&self) -> bool {
+    pub const fn is_closed(&self) -> bool {
         self.closed
     }
 
@@ -41,14 +41,14 @@ impl NativeStream {
 
     /// Read at most `max_bytes` (or the next full network chunk if `None`).
     /// Returns `Ok(None)` at EOF.
-    pub fn read_chunk(&mut self, max_bytes: Option<usize>) -> Result<Option<Vec<u8>>, (HttpErrorKind, String)> {
-        if let Some(limit) = max_bytes {
-            if limit == 0 {
-                return Ok(Some(Vec::new()));
-            }
+    pub fn read_chunk(
+        &mut self,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<Vec<u8>>, (HttpErrorKind, String)> {
+        if max_bytes == Some(0) {
+            return Ok(Some(Vec::new()));
         }
 
-        // Serve buffered leftover bytes first.
         if !self.buffer.is_empty() {
             return Ok(Some(self.drain_buffer(max_bytes)));
         }
@@ -69,12 +69,12 @@ impl NativeStream {
                     if chunk.is_empty() {
                         continue;
                     }
-                    if let Some(limit) = max_bytes {
-                        if chunk.len() > limit {
-                            let head = chunk[..limit].to_vec();
-                            self.buffer.extend_from_slice(&chunk[limit..]);
-                            return Ok(Some(head));
-                        }
+                    if let Some(limit) = max_bytes
+                        && chunk.len() > limit
+                    {
+                        let head = chunk[..limit].to_vec();
+                        self.buffer.extend_from_slice(&chunk[limit..]);
+                        return Ok(Some(head));
                     }
                     return Ok(Some(chunk.to_vec()));
                 }
@@ -151,10 +151,7 @@ pub fn define_stream_class(native_mod: ModuleHandle) -> ModuleHandle {
     cls
 }
 
-fn stream_read_chunk_impl(
-    ctx: Context,
-    self_val: Value,
-) -> Result<Value, (HttpErrorKind, String)> {
+fn stream_read_chunk_impl(ctx: Context, self_val: Value) -> Result<Value, (HttpErrorKind, String)> {
     let call_args = ctx.args();
     let max_bytes = match call_args.first().copied() {
         None => None,
@@ -166,17 +163,19 @@ fn stream_read_chunk_impl(
                     "read_chunk size must be an Integer or nil".to_owned(),
                 )
             })?;
-            if n < 0 {
-                return Err((
+            let size = usize::try_from(n).map_err(|_| {
+                (
                     HttpErrorKind::Request,
                     "read_chunk size must be non-negative".to_owned(),
-                ));
-            }
-            Some(n as usize)
+                )
+            })?;
+            Some(size)
         }
     };
 
-    let Some(stream) = (unsafe { ctx.data_mut::<NativeStream>(self_val, &STREAM_DATA_TYPE) }) else {
+    // SAFETY: `self_val` is an instance of `Stream` wrapped with `STREAM_DATA_TYPE`.
+    let Some(stream) = (unsafe { ctx.data_mut::<NativeStream>(self_val, &STREAM_DATA_TYPE) })
+    else {
         return Ok(Value::nil());
     };
 
@@ -190,6 +189,7 @@ unsafe extern "C" fn stream_read_chunk(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match stream_read_chunk_impl(ctx, Value::from_raw(self_val)) {
         Ok(val) => val.into_raw(),
@@ -197,11 +197,10 @@ unsafe extern "C" fn stream_read_chunk(
     }
 }
 
-fn stream_read_all_impl(
-    ctx: Context,
-    self_val: Value,
-) -> Result<Value, (HttpErrorKind, String)> {
-    let Some(stream) = (unsafe { ctx.data_mut::<NativeStream>(self_val, &STREAM_DATA_TYPE) }) else {
+fn stream_read_all_impl(ctx: Context, self_val: Value) -> Result<Value, (HttpErrorKind, String)> {
+    // SAFETY: `self_val` is an instance of `Stream` wrapped with `STREAM_DATA_TYPE`.
+    let Some(stream) = (unsafe { ctx.data_mut::<NativeStream>(self_val, &STREAM_DATA_TYPE) })
+    else {
         return Ok(ctx.bytes(&[]));
     };
     let bytes = stream.read_all()?;
@@ -212,6 +211,7 @@ unsafe extern "C" fn stream_read_all(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match stream_read_all_impl(ctx, Value::from_raw(self_val)) {
         Ok(val) => val.into_raw(),
@@ -223,7 +223,9 @@ unsafe extern "C" fn stream_close(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
+    // SAFETY: `self_val` is an instance of `Stream` wrapped with `STREAM_DATA_TYPE`.
     if let Some(stream) =
         unsafe { ctx.data_mut::<NativeStream>(Value::from_raw(self_val), &STREAM_DATA_TYPE) }
     {
@@ -236,11 +238,12 @@ unsafe extern "C" fn stream_is_closed(
     mrb: *mut sys::mrb_state,
     self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
+    // SAFETY: `self_val` is an instance of `Stream` wrapped with `STREAM_DATA_TYPE`.
     let closed = unsafe {
         ctx.data_mut::<NativeStream>(Value::from_raw(self_val), &STREAM_DATA_TYPE)
-            .map(|s| s.is_closed())
-            .unwrap_or(true)
+            .is_none_or(|s| s.is_closed())
     };
     Value::bool(closed).into_raw()
 }

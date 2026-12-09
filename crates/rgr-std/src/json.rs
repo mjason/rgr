@@ -5,6 +5,10 @@ use std::ffi::CStr;
 use rgr_mruby::{Context, ModuleHandle, Value, args, sys};
 use serde_json::{Map, Number, Value as JsonValue};
 
+/// Convert an mruby [`Value`] into a [`serde_json::Value`].
+///
+/// # Errors
+/// Returns an error message if a non-finite float (`NaN` / `Infinity`) is encountered.
 pub fn mrb_to_json(ctx: Context, val: Value) -> Result<JsonValue, String> {
     if val.is_nil() {
         return Ok(JsonValue::Null);
@@ -52,6 +56,8 @@ pub fn mrb_to_json(ctx: Context, val: Value) -> Result<JsonValue, String> {
     Ok(JsonValue::String(ctx.value_to_string(val)))
 }
 
+/// Convert a [`serde_json::Value`] into an mruby [`Value`].
+#[must_use]
 pub fn json_to_mrb(ctx: Context, val: &JsonValue) -> Value {
     match val {
         JsonValue::Null => Value::nil(),
@@ -60,9 +66,13 @@ pub fn json_to_mrb(ctx: Context, val: &JsonValue) -> Value {
             if let Some(i) = n.as_i64() {
                 ctx.int(i)
             } else if let Some(u) = n.as_u64() {
-                if u <= i64::MAX as u64 {
-                    ctx.int(u as i64)
+                if let Ok(i) = i64::try_from(u) {
+                    ctx.int(i)
                 } else {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "JSON integers exceeding i64::MAX promote to Ruby Float"
+                    )]
                     ctx.float(u as f64)
                 }
             } else if let Some(f) = n.as_f64() {
@@ -95,28 +105,17 @@ pub fn json_to_mrb(ctx: Context, val: &JsonValue) -> Value {
 }
 
 fn raise_json_error(ctx: Context, class_name: &CStr, msg: String) -> ! {
-    let mut buf = [0u8; 1024];
-    let bytes = msg.as_bytes();
-    let mut n = 0;
-    for &b in bytes.iter().take(buf.len() - 1) {
-        buf[n] = if b == 0 { b' ' } else { b };
-        n += 1;
-    }
-    buf[n] = 0;
-    drop(msg);
-
     let json_mod = ctx.module_get(c"JSON");
     let err_cls = json_mod.class_get(class_name);
-    let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=n]) };
-    ctx.raise(err_cls, cstr)
+    ctx.raise_owned(err_cls, msg)
 }
 
 pub fn define_json_module(ctx: Context) -> ModuleHandle {
     let json_mod = ctx.define_module(c"JSON");
     let std_err = ctx.standard_error_class();
     let json_err = json_mod.define_class(c"JSONError", Some(std_err));
-    json_mod.define_class(c"ParserError", Some(json_err));
-    json_mod.define_class(c"GeneratorError", Some(json_err));
+    let _ = json_mod.define_class(c"ParserError", Some(json_err));
+    let _ = json_mod.define_class(c"GeneratorError", Some(json_err));
 
     json_mod.define_module_function(c"parse", json_parse, args::req(1));
     json_mod.define_module_function(c"generate", json_generate, args::req(1));
@@ -141,6 +140,7 @@ unsafe extern "C" fn json_parse(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match parse_impl(ctx) {
         Ok(val) => val.into_raw(),
@@ -167,6 +167,7 @@ unsafe extern "C" fn json_generate(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match generate_impl(ctx, false) {
         Ok(val) => val.into_raw(),
@@ -178,6 +179,7 @@ unsafe extern "C" fn json_pretty_generate(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match generate_impl(ctx, true) {
         Ok(val) => val.into_raw(),

@@ -1,11 +1,12 @@
 //! Lightweight embedded mruby runtime for the `rgr` Rust host.
 //!
-//! `Vm` owns the embedded C `mrb_state`. Rust capability crates implement
-//! [`HostModule`] to bind native functions/classes into the VM via [`Context`].
+//! [`Vm`] owns the embedded C `mrb_state`. Rust capability crates implement
+//! [`HostModule`] to bind native functions and classes into the VM via
+//! [`Context`].
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::ptr;
@@ -18,6 +19,7 @@ pub use rgr_mruby_sys::args;
 
 /// Errors returned by the embedded mruby runtime.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuntimeError {
     /// `mrb_open()` returned NULL.
     OpenFailed,
@@ -39,12 +41,13 @@ pub enum RuntimeError {
 
 impl RuntimeError {
     /// Format the error together with any captured Ruby backtrace frames.
+    #[must_use]
     pub fn format_with_backtrace(&self) -> String {
         match self {
             Self::Ruby { message, backtrace } if !backtrace.is_empty() => {
                 let mut out = format!("{message}\n");
                 for frame in backtrace {
-                    out.push_str(&format!("  from {frame}\n"));
+                    let _ = writeln!(out, "  from {frame}");
                 }
                 out
             }
@@ -79,9 +82,12 @@ impl std::error::Error for RuntimeError {
 }
 
 /// Trait implemented by Rust host capability crates (e.g. `rgr-std`, `rgr-http`,
-/// future `rgr-tui`) to bind native APIs into the embedded mruby VM.
+/// `rgr-exec`, `rgr-acp`) to bind native APIs into the embedded mruby VM.
 pub trait HostModule {
     /// Mount this module's Ruby classes, modules, constants, and functions.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if evaluating embedded Ruby definitions fails.
     fn mount(&self, ctx: Context) -> Result<(), RuntimeError>;
 }
 
@@ -90,34 +96,47 @@ pub trait HostModule {
 pub struct Value(sys::mrb_value);
 
 impl Value {
+    #[must_use]
     pub fn nil() -> Self {
+        // SAFETY: `rgr_mrb_nil_value` returns a pure immediate word-boxed nil.
         Self(unsafe { sys::rgr_mrb_nil_value() })
     }
 
+    #[must_use]
     pub fn bool(b: bool) -> Self {
+        // SAFETY: `rgr_mrb_bool_value` returns an immediate word-boxed boolean.
         Self(unsafe { sys::rgr_mrb_bool_value(u8::from(b)) })
     }
 
-    pub fn from_raw(raw: sys::mrb_value) -> Self {
+    #[must_use]
+    pub const fn from_raw(raw: sys::mrb_value) -> Self {
         Self(raw)
     }
 
-    pub fn into_raw(self) -> sys::mrb_value {
+    #[must_use]
+    pub const fn into_raw(self) -> sys::mrb_value {
         self.0
     }
 
+    #[must_use]
     pub fn is_nil(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_nil_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn is_true(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_true_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn is_false(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_false_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn as_bool(self) -> Option<bool> {
         if self.is_true() {
             Some(true)
@@ -128,64 +147,85 @@ impl Value {
         }
     }
 
+    #[must_use]
     pub fn is_truthy(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_test(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn is_integer(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_integer_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn is_float(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_float_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn is_symbol(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_symbol_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn is_string(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_string_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn is_array(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_array_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn is_hash(self) -> bool {
+        // SAFETY: Pure tag inspection on `mrb_value`.
         unsafe { sys::rgr_mrb_hash_p(self.0) != 0 }
     }
 
+    #[must_use]
     pub fn as_i64(self) -> Option<i64> {
         if self.is_integer() {
+            // SAFETY: Tag verified as integer above.
             Some(unsafe { sys::rgr_mrb_integer(self.0) })
         } else {
             None
         }
     }
 
+    #[must_use]
     pub fn as_f64(self) -> Option<f64> {
         if self.is_float() {
+            // SAFETY: Tag verified as float above.
             Some(unsafe { sys::rgr_mrb_float(self.0) })
         } else {
             None
         }
     }
 
+    #[must_use]
     pub fn as_bytes(self) -> Option<Vec<u8>> {
         if !self.is_string() {
             return None;
         }
+        // SAFETY: Tag verified as string; `RSTRING_PTR` is valid for `RSTRING_LEN` bytes.
         unsafe {
-            let ptr = sys::rgr_mrb_str_ptr(self.0) as *const u8;
-            let len = sys::rgr_mrb_str_len(self.0).max(0) as usize;
-            if len == 0 {
+            let ptr = sys::rgr_mrb_str_ptr(self.0).cast::<u8>();
+            let len = usize::try_from(sys::rgr_mrb_str_len(self.0)).unwrap_or(0);
+            if len == 0 || ptr.is_null() {
                 return Some(Vec::new());
             }
             Some(slice::from_raw_parts(ptr, len).to_vec())
         }
     }
 
+    #[must_use]
     pub fn to_string_lossy(self) -> Option<String> {
         self.as_bytes()
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
@@ -198,11 +238,13 @@ impl Value {
 /// `ptr` must be null or have been created via `Box::into_raw(Box::new(value))` for the same `T`.
 pub unsafe extern "C" fn drop_boxed_data<T>(_mrb: *mut sys::mrb_state, ptr: *mut c_void) {
     if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr as *mut T) });
+        // SAFETY: Caller guarantees `ptr` came from `Box::into_raw` for `T`.
+        drop(unsafe { Box::from_raw(ptr.cast::<T>()) });
     }
 }
 
 /// RAII guard restoring mruby's GC arena index on drop.
+#[derive(Debug)]
 pub struct ArenaGuard {
     raw: *mut sys::mrb_state,
     idx: c_int,
@@ -210,67 +252,84 @@ pub struct ArenaGuard {
 
 impl Drop for ArenaGuard {
     fn drop(&mut self) {
+        // SAFETY: `self.raw` is a live `mrb_state` borrowed by the scope that created the guard.
         unsafe { sys::rgr_mrb_gc_arena_restore(self.raw, self.idx) };
     }
 }
 
 /// Handle to a Ruby module or class inside an embedded mruby VM.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub struct ModuleHandle {
     ctx: Context,
     raw: *mut sys::RClass,
 }
 
 impl ModuleHandle {
-    pub fn raw(self) -> *mut sys::RClass {
+    #[must_use]
+    pub const fn raw(self) -> *mut sys::RClass {
         self.raw
     }
 
     /// Define a nested module under this module/class.
-    pub fn define_module(self, name: &CStr) -> ModuleHandle {
+    #[must_use]
+    pub fn define_module(self, name: &CStr) -> Self {
+        // SAFETY: `self.ctx.raw` and `self.raw` are valid VM pointers; `name` is NUL-terminated.
         let raw = unsafe { sys::mrb_define_module_under(self.ctx.raw, self.raw, name.as_ptr()) };
-        ModuleHandle { ctx: self.ctx, raw }
+        Self { ctx: self.ctx, raw }
     }
 
     /// Define a nested class under this module/class (defaulting to `Object` superclass).
-    pub fn define_class(self, name: &CStr, super_class: Option<ModuleHandle>) -> ModuleHandle {
-        let super_raw = super_class
-            .map(ModuleHandle::raw)
-            .unwrap_or_else(|| unsafe { sys::rgr_mrb_object_class(self.ctx.raw) });
+    #[must_use]
+    pub fn define_class(self, name: &CStr, super_class: Option<Self>) -> Self {
+        let super_raw = super_class.map_or_else(
+            // SAFETY: `self.ctx.raw` is a valid `mrb_state`.
+            || unsafe { sys::rgr_mrb_object_class(self.ctx.raw) },
+            Self::raw,
+        );
+        // SAFETY: All pointers are valid for this VM and `name` is NUL-terminated.
         let raw = unsafe {
             sys::mrb_define_class_under(self.ctx.raw, self.raw, name.as_ptr(), super_raw)
         };
-        ModuleHandle { ctx: self.ctx, raw }
+        Self { ctx: self.ctx, raw }
     }
 
     /// Define a nested class configured with `MRB_TT_CDATA` for wrapping Rust `Box<T>` userdata.
-    pub fn define_data_class(self, name: &CStr, super_class: Option<ModuleHandle>) -> ModuleHandle {
+    #[must_use]
+    pub fn define_data_class(self, name: &CStr, super_class: Option<Self>) -> Self {
         let cls = self.define_class(name, super_class);
+        // SAFETY: `cls.raw` was just defined on this VM.
         unsafe { sys::rgr_mrb_set_instance_tt_cdata(cls.raw) };
         cls
     }
 
     /// Look up an existing nested class under this module/class.
-    pub fn class_get(self, name: &CStr) -> ModuleHandle {
+    #[must_use]
+    pub fn class_get(self, name: &CStr) -> Self {
+        // SAFETY: Valid VM and outer `RClass` pointers; `name` is NUL-terminated.
         let raw = unsafe { sys::mrb_class_get_under(self.ctx.raw, self.raw, name.as_ptr()) };
-        ModuleHandle { ctx: self.ctx, raw }
+        Self { ctx: self.ctx, raw }
     }
 
     /// Look up an existing nested module under this module/class.
-    pub fn module_get(self, name: &CStr) -> ModuleHandle {
+    #[must_use]
+    pub fn module_get(self, name: &CStr) -> Self {
+        // SAFETY: Valid VM and outer `RClass` pointers; `name` is NUL-terminated.
         let raw = unsafe { sys::mrb_module_get_under(self.ctx.raw, self.raw, name.as_ptr()) };
-        ModuleHandle { ctx: self.ctx, raw }
+        Self { ctx: self.ctx, raw }
     }
 
     /// Define a constant on this module/class.
     pub fn define_const(self, name: &CStr, val: Value) {
+        // SAFETY: Valid VM and `RClass` pointers; `name` is NUL-terminated.
         unsafe { sys::mrb_define_const(self.ctx.raw, self.raw, name.as_ptr(), val.into_raw()) };
     }
 
     /// Fetch a constant defined directly on this module/class, if present.
+    #[must_use]
     pub fn const_get(self, name: &CStr) -> Option<Value> {
+        // SAFETY: Valid VM and `RClass` pointers; existence checked before reading.
         unsafe {
-            let mod_val = sys::rgr_mrb_obj_value(self.raw as *mut c_void);
+            let mod_val = sys::rgr_mrb_obj_value(self.raw.cast::<c_void>());
             let sym = sys::mrb_intern_cstr(self.ctx.raw, name.as_ptr());
             if sys::mrb_const_defined_at(self.ctx.raw, mod_val, sym) == 0 {
                 return None;
@@ -285,26 +344,24 @@ impl ModuleHandle {
 
     /// Define an instance method on this module/class.
     pub fn define_method(self, name: &CStr, func: sys::mrb_func_t, aspec: sys::mrb_aspec) {
+        // SAFETY: Valid VM and `RClass` pointers; `name` is NUL-terminated.
         unsafe { sys::mrb_define_method(self.ctx.raw, self.raw, name.as_ptr(), func, aspec) };
     }
 
     /// Define a class/singleton method on this module/class.
     pub fn define_class_method(self, name: &CStr, func: sys::mrb_func_t, aspec: sys::mrb_aspec) {
+        // SAFETY: Valid VM and `RClass` pointers; `name` is NUL-terminated.
         unsafe {
-            sys::mrb_define_class_method(self.ctx.raw, self.raw, name.as_ptr(), func, aspec)
-        };
+            sys::mrb_define_class_method(self.ctx.raw, self.raw, name.as_ptr(), func, aspec);
+        }
     }
 
     /// Define a module function (`Module.fn` and private instance method).
-    pub fn define_module_function(
-        self,
-        name: &CStr,
-        func: sys::mrb_func_t,
-        aspec: sys::mrb_aspec,
-    ) {
+    pub fn define_module_function(self, name: &CStr, func: sys::mrb_func_t, aspec: sys::mrb_aspec) {
+        // SAFETY: Valid VM and `RClass` pointers; `name` is NUL-terminated.
         unsafe {
-            sys::mrb_define_module_function(self.ctx.raw, self.raw, name.as_ptr(), func, aspec)
-        };
+            sys::mrb_define_module_function(self.ctx.raw, self.raw, name.as_ptr(), func, aspec);
+        }
     }
 }
 
@@ -312,7 +369,7 @@ impl ModuleHandle {
 ///
 /// Passed to [`HostModule::mount`] and constructible inside `extern "C"`
 /// native callbacks via [`Context::from_raw`].
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug)]
 pub struct Context {
     raw: *mut sys::mrb_state,
 }
@@ -322,146 +379,184 @@ impl Context {
     ///
     /// # Safety
     /// `raw` must be a valid, live `*mut mrb_state` pointer for the duration of use.
-    pub unsafe fn from_raw(raw: *mut sys::mrb_state) -> Self {
+    #[must_use]
+    pub const unsafe fn from_raw(raw: *mut sys::mrb_state) -> Self {
         Self { raw }
     }
 
     /// Return the underlying raw `*mut mrb_state` pointer.
-    pub fn raw(self) -> *mut sys::mrb_state {
+    #[must_use]
+    pub const fn raw(self) -> *mut sys::mrb_state {
         self.raw
     }
 
     /// Save the GC arena index; automatically restored when the returned guard drops.
+    #[must_use]
     pub fn arena_guard(self) -> ArenaGuard {
+        // SAFETY: `self.raw` is a live `mrb_state`.
         let idx = unsafe { sys::rgr_mrb_gc_arena_save(self.raw) };
         ArenaGuard { raw: self.raw, idx }
     }
 
     /// Handle to Ruby's `StandardError` class.
+    #[must_use]
     pub fn standard_error_class(self) -> ModuleHandle {
+        // SAFETY: `self.raw` is a live `mrb_state`.
         let raw = unsafe { sys::rgr_mrb_standard_error_class(self.raw) };
         ModuleHandle { ctx: self, raw }
     }
 
     /// Define (or reopen) a top-level Ruby module.
+    #[must_use]
     pub fn define_module(self, name: &CStr) -> ModuleHandle {
+        // SAFETY: `self.raw` is live and `name` is NUL-terminated.
         let raw = unsafe { sys::mrb_define_module(self.raw, name.as_ptr()) };
         ModuleHandle { ctx: self, raw }
     }
 
     /// Define (or reopen) a top-level Ruby class (defaulting to `Object` superclass).
+    #[must_use]
     pub fn define_class(self, name: &CStr, super_class: Option<ModuleHandle>) -> ModuleHandle {
-        let super_raw = super_class
-            .map(ModuleHandle::raw)
-            .unwrap_or_else(|| unsafe { sys::rgr_mrb_object_class(self.raw) });
+        let super_raw = super_class.map_or_else(
+            // SAFETY: `self.raw` is live.
+            || unsafe { sys::rgr_mrb_object_class(self.raw) },
+            ModuleHandle::raw,
+        );
+        // SAFETY: `self.raw` and `super_raw` are valid; `name` is NUL-terminated.
         let raw = unsafe { sys::mrb_define_class(self.raw, name.as_ptr(), super_raw) };
         ModuleHandle { ctx: self, raw }
     }
 
     /// Look up an existing top-level Ruby module.
+    #[must_use]
     pub fn module_get(self, name: &CStr) -> ModuleHandle {
+        // SAFETY: `self.raw` is live and `name` is NUL-terminated.
         let raw = unsafe { sys::mrb_module_get(self.raw, name.as_ptr()) };
         ModuleHandle { ctx: self, raw }
     }
 
     /// Look up an existing top-level Ruby class.
+    #[must_use]
     pub fn class_get(self, name: &CStr) -> ModuleHandle {
+        // SAFETY: `self.raw` is live and `name` is NUL-terminated.
         let raw = unsafe { sys::mrb_class_get(self.raw, name.as_ptr()) };
         ModuleHandle { ctx: self, raw }
     }
 
     /// Construct a Ruby `Integer` value.
+    #[must_use]
     pub fn int(self, v: i64) -> Value {
+        // SAFETY: `self.raw` is live.
         Value::from_raw(unsafe { sys::rgr_mrb_int_value(self.raw, v) })
     }
 
     /// Construct a Ruby `Float` value.
+    #[must_use]
     pub fn float(self, v: f64) -> Value {
+        // SAFETY: `self.raw` is live.
         Value::from_raw(unsafe { sys::rgr_mrb_float_value(self.raw, v) })
     }
 
     /// Construct a Ruby `String` value from a Rust `&str`.
+    #[must_use]
     pub fn str(self, s: &str) -> Value {
         self.bytes(s.as_bytes())
     }
 
     /// Construct a Ruby `String` value from arbitrary bytes (binary safe).
+    #[must_use]
     pub fn bytes(self, data: &[u8]) -> Value {
-        let raw = unsafe {
-            sys::mrb_str_new(self.raw, data.as_ptr() as *const c_char, data.len() as i64)
-        };
+        let len = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        // SAFETY: `self.raw` is live and `data` is valid for `len` bytes.
+        let raw = unsafe { sys::mrb_str_new(self.raw, data.as_ptr().cast::<c_char>(), len) };
         Value::from_raw(raw)
     }
 
     /// Construct a Ruby `Symbol` value from a C string name.
+    #[must_use]
     pub fn symbol(self, name: &CStr) -> Value {
+        // SAFETY: `self.raw` is live and `name` is NUL-terminated.
         let sym = unsafe { sys::mrb_intern_cstr(self.raw, name.as_ptr()) };
+        // SAFETY: `sym` is a valid interned symbol id.
         Value::from_raw(unsafe { sys::rgr_mrb_symbol_value(sym) })
     }
 
     /// Extract the string name of a Ruby `Symbol` value.
+    #[must_use]
     pub fn symbol_name(self, val: Value) -> Option<String> {
         if !val.is_symbol() {
             return None;
         }
+        // SAFETY: `val` was verified to be a Symbol; `mrb_sym_name_len` writes a valid byte length.
         unsafe {
             let sym = sys::rgr_mrb_symbol(val.into_raw());
             let mut len: sys::mrb_int = 0;
-            let ptr = sys::mrb_sym_name_len(self.raw, sym, &mut len);
+            let ptr = sys::mrb_sym_name_len(self.raw, sym, ptr::from_mut(&mut len));
             if ptr.is_null() {
                 return None;
             }
-            let bytes = slice::from_raw_parts(ptr as *const u8, len.max(0) as usize);
+            let byte_len = usize::try_from(len).unwrap_or(0);
+            let bytes = slice::from_raw_parts(ptr.cast::<u8>(), byte_len);
             Some(String::from_utf8_lossy(bytes).into_owned())
         }
     }
 
     /* ---------- Arrays & Hashes ---------- */
 
+    #[must_use]
     pub fn new_array(self, capacity: usize) -> Value {
-        Value::from_raw(unsafe { sys::mrb_ary_new_capa(self.raw, capacity as sys::mrb_int) })
+        let cap = sys::mrb_int::try_from(capacity).unwrap_or(sys::mrb_int::MAX);
+        // SAFETY: `self.raw` is live.
+        Value::from_raw(unsafe { sys::mrb_ary_new_capa(self.raw, cap) })
     }
 
     pub fn array_push(self, array: Value, elem: Value) {
+        // SAFETY: `self.raw` is live.
         unsafe { sys::mrb_ary_push(self.raw, array.into_raw(), elem.into_raw()) };
     }
 
+    #[must_use]
     pub fn array_len(self, array: Value) -> usize {
         if !array.is_array() {
             return 0;
         }
-        unsafe { sys::rgr_mrb_ary_len(array.into_raw()).max(0) as usize }
+        // SAFETY: `array` was verified to be an Array.
+        usize::try_from(unsafe { sys::rgr_mrb_ary_len(array.into_raw()) }).unwrap_or(0)
     }
 
+    #[must_use]
     pub fn array_get(self, array: Value, idx: usize) -> Value {
-        Value::from_raw(unsafe {
-            sys::rgr_mrb_ary_ref(self.raw, array.into_raw(), idx as sys::mrb_int)
-        })
+        let mrb_idx = sys::mrb_int::try_from(idx).unwrap_or(sys::mrb_int::MAX);
+        // SAFETY: `self.raw` is live.
+        Value::from_raw(unsafe { sys::rgr_mrb_ary_ref(self.raw, array.into_raw(), mrb_idx) })
     }
 
+    #[must_use]
     pub fn new_hash(self, capacity: usize) -> Value {
-        Value::from_raw(unsafe { sys::mrb_hash_new_capa(self.raw, capacity as sys::mrb_int) })
+        let cap = sys::mrb_int::try_from(capacity).unwrap_or(sys::mrb_int::MAX);
+        // SAFETY: `self.raw` is live.
+        Value::from_raw(unsafe { sys::mrb_hash_new_capa(self.raw, cap) })
     }
 
     pub fn hash_set(self, hash: Value, key: Value, val: Value) {
+        // SAFETY: `self.raw` is live.
         unsafe {
-            sys::mrb_hash_set(
-                self.raw,
-                hash.into_raw(),
-                key.into_raw(),
-                val.into_raw(),
-            )
-        };
+            sys::mrb_hash_set(self.raw, hash.into_raw(), key.into_raw(), val.into_raw());
+        }
     }
 
+    #[must_use]
     pub fn hash_get(self, hash: Value, key: Value) -> Value {
+        // SAFETY: `self.raw` is live.
         Value::from_raw(unsafe { sys::mrb_hash_get(self.raw, hash.into_raw(), key.into_raw()) })
     }
 
+    #[must_use]
     pub fn hash_entries(self, hash: Value) -> Vec<(Value, Value)> {
         if !hash.is_hash() {
             return Vec::new();
         }
+        // SAFETY: `self.raw` is live and `hash` was verified to be a Hash.
         let keys = Value::from_raw(unsafe { sys::mrb_hash_keys(self.raw, hash.into_raw()) });
         let len = self.array_len(keys);
         let mut entries = Vec::with_capacity(len);
@@ -479,13 +574,15 @@ impl Context {
     ///
     /// `class` must have been created with [`ModuleHandle::define_data_class`], and
     /// `data_type.dfree` should typically be `Some(drop_boxed_data::<T>)`.
+    #[must_use]
     pub fn wrap_data<T>(
         self,
         class: ModuleHandle,
         value: T,
         data_type: &'static sys::mrb_data_type,
     ) -> Value {
-        let ptr = Box::into_raw(Box::new(value)) as *mut c_void;
+        let ptr = Box::into_raw(Box::new(value)).cast::<c_void>();
+        // SAFETY: `ptr` is owned by the allocated `RData` and released by `data_type.dfree`.
         let raw = unsafe { sys::rgr_mrb_data_wrap(self.raw, class.raw(), ptr, data_type) };
         Value::from_raw(raw)
     }
@@ -495,16 +592,19 @@ impl Context {
     /// # Safety
     /// Caller must ensure no overlapping mutable references to the same `T` exist
     /// and that `T` matches the type stored under `data_type`.
+    #[must_use]
     pub unsafe fn data_mut<'a, T>(
         self,
         obj: Value,
         data_type: &'static sys::mrb_data_type,
     ) -> Option<&'a mut T> {
+        // SAFETY: `self.raw` is live; `mrb_data_check_get_ptr` verifies `data_type` matches.
         let ptr = unsafe { sys::mrb_data_check_get_ptr(self.raw, obj.into_raw(), data_type) };
         if ptr.is_null() {
             None
         } else {
-            Some(unsafe { &mut *(ptr as *mut T) })
+            // SAFETY: Non-null pointer verified against `data_type` by mruby; caller upholds aliasing.
+            Some(unsafe { &mut *ptr.cast::<T>() })
         }
     }
 
@@ -512,18 +612,21 @@ impl Context {
     ///
     /// # Safety
     /// `T` must match the type originally stored under `data_type`.
+    #[must_use]
     pub unsafe fn take_data<T>(
         self,
         obj: Value,
         data_type: &'static sys::mrb_data_type,
     ) -> Option<Box<T>> {
+        // SAFETY: `self.raw` is live; `mrb_data_check_get_ptr` verifies `data_type` matches.
         let ptr = unsafe { sys::mrb_data_check_get_ptr(self.raw, obj.into_raw(), data_type) };
         if ptr.is_null() {
             None
         } else {
+            // SAFETY: Clearing `DATA_PTR` prevents double-free when GC later runs `dfree`.
             unsafe {
                 sys::rgr_mrb_data_set_ptr(obj.into_raw(), ptr::null_mut());
-                Some(Box::from_raw(ptr as *mut T))
+                Some(Box::from_raw(ptr.cast::<T>()))
             }
         }
     }
@@ -531,14 +634,16 @@ impl Context {
     /* ---------- Callback helpers ---------- */
 
     /// Retrieve positional arguments passed to the current native callback.
+    #[must_use]
     pub fn args(self) -> Vec<Value> {
+        // SAFETY: Called inside an active mruby C callback frame on `self.raw`.
         unsafe {
-            let argc = sys::mrb_get_argc(self.raw).max(0) as usize;
-            if argc == 0 {
+            let count = usize::try_from(sys::mrb_get_argc(self.raw)).unwrap_or(0);
+            if count == 0 {
                 return Vec::new();
             }
-            let argv = sys::mrb_get_argv(self.raw);
-            slice::from_raw_parts(argv, argc)
+            let ptr = sys::mrb_get_argv(self.raw);
+            slice::from_raw_parts(ptr, count)
                 .iter()
                 .copied()
                 .map(Value::from_raw)
@@ -547,37 +652,63 @@ impl Context {
     }
 
     /// Convert a Ruby value to a Rust `String` via Ruby `to_s`.
+    #[must_use]
     pub fn value_to_string(self, val: Value) -> String {
         let _arena = self.arena_guard();
+        // SAFETY: `self.raw` is live.
         let s = Value::from_raw(unsafe { sys::mrb_obj_as_string(self.raw, val.into_raw()) });
         s.to_string_lossy().unwrap_or_default()
     }
 
     /// Raise an exception of `class` with `msg`.
     ///
-    /// Note: diverges via mruby `longjmp`! Make sure any Rust `Drop` values on the
+    /// Note: diverges via mruby `longjmp`! Ensure all Rust `Drop` locals on the
     /// current stack frame are dropped before calling this.
     pub fn raise(self, class: ModuleHandle, msg: &CStr) -> ! {
+        // SAFETY: `self.raw` and `class.raw()` are valid VM pointers; `msg` is NUL-terminated.
         unsafe { sys::mrb_raise(self.raw, class.raw(), msg.as_ptr()) }
+    }
+
+    /// Copy `msg` onto a stack buffer, drop the owned `String` BEFORE mruby's
+    /// `longjmp`, and raise `class`.
+    pub fn raise_owned(self, class: ModuleHandle, msg: String) -> ! {
+        let (buf, len) = sanitize_error_message(msg);
+        // SAFETY: `buf[..=len]` has no interior NUL bytes and ends with a NUL terminator.
+        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=len]) };
+        self.raise(class, cstr)
     }
 
     /// Raise a Ruby `RuntimeError` (diverges via mruby `longjmp`; drop Rust locals first!).
     pub fn raise_runtime_error(self, msg: &CStr) -> ! {
+        // SAFETY: `self.raw` is live and `msg` is NUL-terminated.
         unsafe { sys::rgr_mrb_raise_runtime_error(self.raw, msg.as_ptr()) }
+    }
+
+    /// Copy `msg` onto a stack buffer, drop the owned `String` BEFORE mruby's
+    /// `longjmp`, and raise `RuntimeError`.
+    pub fn raise_runtime_owned(self, msg: String) -> ! {
+        let (buf, len) = sanitize_error_message(msg);
+        // SAFETY: `buf[..=len]` has no interior NUL bytes and ends with a NUL terminator.
+        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=len]) };
+        self.raise_runtime_error(cstr)
     }
 
     /// Raise a Ruby `ArgumentError` (diverges via mruby `longjmp`; drop Rust locals first!).
     pub fn raise_argument_error(self, msg: &CStr) -> ! {
+        // SAFETY: `self.raw` is live and `msg` is NUL-terminated.
         unsafe { sys::rgr_mrb_raise_argument_error(self.raw, msg.as_ptr()) }
     }
 
     /// Raise a Ruby `TypeError` (diverges via mruby `longjmp`; drop Rust locals first!).
     pub fn raise_type_error(self, msg: &CStr) -> ! {
+        // SAFETY: `self.raw` is live and `msg` is NUL-terminated.
         unsafe { sys::rgr_mrb_raise_type_error(self.raw, msg.as_ptr()) }
     }
 
     /// Returns `true` if `libmruby.a` was compiled with `MRB_USE_DEBUG_HOOK`.
+    #[must_use]
     pub fn has_eval_guard_support() -> bool {
+        // SAFETY: Pure compile-time feature query in C shim.
         unsafe { sys::rgr_mrb_has_debug_hook_support() != 0 }
     }
 
@@ -587,36 +718,45 @@ impl Context {
     /// the hook disarms itself and raises `Rgr::EvalTimeoutError` or
     /// `Rgr::EvalStepLimitError` (falling back to `RuntimeError` if undefined).
     pub fn arm_eval_guard(self, timeout_ms: Option<u64>, max_steps: Option<u64>) {
-        let deadline_ns = timeout_ms
-            .map(|ms| monotonic_now_ns().saturating_add(ms.saturating_mul(1_000_000)))
-            .unwrap_or(0);
+        let deadline_ns = timeout_ms.map_or(0, |ms| {
+            monotonic_now_ns().saturating_add(ms.saturating_mul(1_000_000))
+        });
         let state = EvalGuardState {
             deadline_ns,
             max_steps: max_steps.unwrap_or(0),
             steps: 0,
         };
         EVAL_GUARD.with(|cell| cell.set(Some(state)));
+        // SAFETY: `self.raw` is live; `eval_guard_hook` is a valid C hook function.
         unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, Some(eval_guard_hook)) };
     }
 
     /// Disarm any active bytecode-level execution guard on this VM.
     pub fn disarm_eval_guard(self) {
         EVAL_GUARD.with(|cell| cell.set(None));
+        // SAFETY: `self.raw` is live.
         unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, None) };
     }
 
     /// Evaluate Ruby source bytes with a custom filename for backtraces.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::CompileContext`] if allocating `mrb_ccontext` fails,
+    /// or [`RuntimeError::Ruby`] if parsing or execution raises an exception.
     pub fn eval_named(self, source: &[u8], filename: &CStr) -> Result<Value, RuntimeError> {
+        // SAFETY: `self.raw` is live.
         let cxt = unsafe { sys::mrb_ccontext_new(self.raw) };
         if cxt.is_null() {
             return Err(RuntimeError::CompileContext);
         }
 
+        // SAFETY: `cxt` is non-null, `filename` is NUL-terminated, `source` is valid for its len,
+        // and `cxt` is freed immediately after execution.
         let val = unsafe {
             sys::mrb_ccontext_filename(self.raw, cxt, filename.as_ptr());
             let result = sys::mrb_load_nstring_cxt(
                 self.raw,
-                source.as_ptr() as *const c_char,
+                source.as_ptr().cast::<c_char>(),
                 source.len(),
                 cxt,
             );
@@ -632,6 +772,7 @@ impl Context {
     }
 
     fn take_exception_error(self) -> Option<RuntimeError> {
+        // SAFETY: `self.raw` is live; all temporary Ruby values are scoped by `_arena`.
         unsafe {
             if sys::rgr_mrb_has_exc(self.raw) == 0 {
                 return None;
@@ -664,14 +805,33 @@ impl Context {
     }
 }
 
+const RAISE_MSG_BUF_LEN: usize = 2048;
+
+fn sanitize_error_message(msg: String) -> ([u8; RAISE_MSG_BUF_LEN], usize) {
+    let mut buf = [0u8; RAISE_MSG_BUF_LEN];
+    let mut len = 0;
+    for &b in msg.as_bytes().iter().take(RAISE_MSG_BUF_LEN - 1) {
+        buf[len] = if b == 0 { b' ' } else { b };
+        len += 1;
+    }
+    buf[len] = 0;
+    drop(msg);
+    (buf, len)
+}
+
 /// Owned embedded official C mruby virtual machine.
+#[derive(Debug)]
 pub struct Vm {
     raw: *mut sys::mrb_state,
 }
 
 impl Vm {
     /// Boot a new embedded mruby VM instance.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::OpenFailed`] if `mrb_open()` returns NULL.
     pub fn new() -> Result<Self, RuntimeError> {
+        // SAFETY: `mrb_open` initializes a fresh, independent `mrb_state`.
         let raw = unsafe { sys::mrb_open() };
         if raw.is_null() {
             return Err(RuntimeError::OpenFailed);
@@ -680,22 +840,33 @@ impl Vm {
     }
 
     /// Borrow a [`Context`] handle to this VM.
-    pub fn ctx(&self) -> Context {
+    #[must_use]
+    pub const fn ctx(&self) -> Context {
         Context { raw: self.raw }
     }
 
     /// Mount a Rust host capability module into this VM.
+    ///
+    /// # Errors
+    /// Propagates any [`RuntimeError`] from [`HostModule::mount`].
     pub fn mount<M: HostModule>(&self, module: &M) -> Result<&Self, RuntimeError> {
         module.mount(self.ctx())?;
         Ok(self)
     }
 
     /// Evaluate an inline Ruby source string.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] on parse or runtime failure.
     pub fn eval(&self, source: &str) -> Result<Value, RuntimeError> {
         self.ctx().eval_named(source.as_bytes(), c"-e")
     }
 
     /// Load and evaluate a Ruby script file, stamping its path for backtraces.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if reading the file fails, the path contains a
+    /// NUL byte, or evaluating the script raises an exception.
     pub fn eval_file<P: AsRef<Path>>(&self, path: P) -> Result<Value, RuntimeError> {
         let path = path.as_ref();
         let display_path = path.display().to_string();
@@ -711,6 +882,7 @@ impl Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        // SAFETY: `self.raw` is uniquely owned by this `Vm` and closed exactly once.
         unsafe {
             sys::rgr_mrb_set_code_fetch_hook(self.raw, None);
             sys::mrb_close(self.raw);
@@ -729,7 +901,7 @@ static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 fn monotonic_now_ns() -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
-    epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 thread_local! {
@@ -747,9 +919,15 @@ unsafe extern "C" fn eval_guard_hook(
         st.steps = st.steps.saturating_add(1);
         if st.max_steps > 0 && st.steps >= st.max_steps {
             cell.set(None);
-            return Some((c"EvalStepLimitError", c"eval exceeded maximum bytecode steps"));
+            return Some((
+                c"EvalStepLimitError",
+                c"eval exceeded maximum bytecode steps",
+            ));
         }
-        if st.deadline_ns > 0 && (st.steps & 0x3ff) == 0 && monotonic_now_ns() >= st.deadline_ns {
+        if st.deadline_ns > 0
+            && st.steps.is_multiple_of(1024)
+            && monotonic_now_ns() >= st.deadline_ns
+        {
             cell.set(None);
             return Some((c"EvalTimeoutError", c"eval execution timed out"));
         }
@@ -758,6 +936,7 @@ unsafe extern "C" fn eval_guard_hook(
     });
 
     if let Some((err_name, msg)) = triggered {
+        // SAFETY: `mrb` is live inside its own VM dispatch loop; disarm hook before raising.
         unsafe { sys::rgr_mrb_set_code_fetch_hook(mrb, None) };
         let ctx = unsafe { Context::from_raw(mrb) };
         let obj_cls = unsafe { sys::rgr_mrb_object_class(mrb) };

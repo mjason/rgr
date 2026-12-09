@@ -9,3 +9,6 @@ publish.workspace = true
 rgr-core.workspace = true
 rgr-mruby.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

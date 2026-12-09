@@ -7,6 +7,141 @@ use rgr_rt::RtModule;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+async fn handle_mock_connection(mut socket: tokio::net::TcpStream) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut filled = 0usize;
+
+    let header_end = loop {
+        let Ok(n) = socket.read(&mut buf[filled..]).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        filled += n;
+        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if filled == buf.len() {
+            return;
+        }
+    };
+
+    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    let mut content_length = 0usize;
+    let mut headers_json = serde_json::Map::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vt = v.trim().to_string();
+            if kl == "content-length" {
+                content_length = vt.parse().unwrap_or(0);
+            }
+            headers_json.insert(kl, serde_json::Value::String(vt));
+        }
+    }
+
+    while filled < header_end + content_length {
+        let Ok(n) = socket.read(&mut buf[filled..]).await else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+
+    let body_bytes = &buf[header_end..(header_end + content_length).min(filled)];
+    let body_str = String::from_utf8_lossy(body_bytes).to_string();
+
+    dispatch_mock_route(&mut socket, &method, &target, headers_json, &body_str).await;
+}
+
+async fn dispatch_mock_route(
+    socket: &mut tokio::net::TcpStream,
+    method: &str,
+    target: &str,
+    headers_json: serde_json::Map<String, serde_json::Value>,
+    body_str: &str,
+) {
+    if target == "/redirect" {
+        let resp = "HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = socket.write_all(resp.as_bytes()).await;
+        return;
+    }
+    if target == "/redirect-loop" {
+        let resp = "HTTP/1.1 302 Found\r\nLocation: /redirect-loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = socket.write_all(resp.as_bytes()).await;
+        return;
+    }
+    if target == "/slow" {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow";
+        let _ = socket.write_all(resp.as_bytes()).await;
+        return;
+    }
+    if target == "/sse" {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        for chunk in ["data: hello\n\n", "data: world\n\n", "data: [DONE]\n\n"] {
+            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+            let _ = socket.write_all(frame.as_bytes()).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let _ = socket.write_all(b"0\r\n\r\n").await;
+        return;
+    }
+    if target == "/sse-long" {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = socket.write_all(head.as_bytes()).await;
+        for i in 1..=20 {
+            let chunk = format!("data: token-{i}\n\n");
+            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+            if socket.write_all(frame.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = socket.write_all(b"0\r\n\r\n").await;
+        return;
+    }
+    if let Some(raw_ms) = target.strip_prefix("/delay/") {
+        let ms: u64 = raw_ms.parse().unwrap_or(50);
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        let payload = serde_json::json!({ "delayed_ms": ms }).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let _ = socket.write_all(resp.as_bytes()).await;
+        return;
+    }
+
+    let payload = serde_json::json!({
+        "method": method,
+        "target": target,
+        "headers": headers_json,
+        "body": body_str,
+    })
+    .to_string();
+
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nSet-Cookie: sid=abc123; Path=/\r\nX-Multi: one\r\nX-Multi: two\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+}
+
 /// Spawn a lightweight local HTTP/1.1 test server covering echo, JSON, redirects,
 /// cookies, chunked SSE streaming, and slow endpoints.
 fn start_mock_server() -> (SocketAddr, tokio::runtime::Runtime) {
@@ -21,139 +156,10 @@ fn start_mock_server() -> (SocketAddr, tokio::runtime::Runtime) {
 
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
+                let Ok((socket, _)) = listener.accept().await else {
                     break;
                 };
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 64 * 1024];
-                    let mut filled = 0usize;
-
-                    // Read headers (and body if Content-Length is present)
-                    let header_end = loop {
-                        let Ok(n) = socket.read(&mut buf[filled..]).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            return;
-                        }
-                        filled += n;
-                        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos + 4;
-                        }
-                        if filled == buf.len() {
-                            return;
-                        }
-                    };
-
-                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                    let mut lines = header_str.split("\r\n");
-                    let request_line = lines.next().unwrap_or("");
-                    let mut parts = request_line.split_whitespace();
-                    let method = parts.next().unwrap_or("GET").to_string();
-                    let target = parts.next().unwrap_or("/").to_string();
-
-                    let mut content_length = 0usize;
-                    let mut headers_json = serde_json::Map::new();
-                    for line in lines {
-                        if let Some((k, v)) = line.split_once(':') {
-                            let kl = k.trim().to_ascii_lowercase();
-                            let vt = v.trim().to_string();
-                            if kl == "content-length" {
-                                content_length = vt.parse().unwrap_or(0);
-                            }
-                            headers_json.insert(kl, serde_json::Value::String(vt));
-                        }
-                    }
-
-                    while filled < header_end + content_length {
-                        let Ok(n) = socket.read(&mut buf[filled..]).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        filled += n;
-                    }
-
-                    let body_bytes = &buf[header_end..(header_end + content_length).min(filled)];
-                    let body_str = String::from_utf8_lossy(body_bytes).to_string();
-
-                    if target == "/redirect" {
-                        let resp = "HTTP/1.1 302 Found\r\nLocation: /echo\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-
-                    if target == "/redirect-loop" {
-                        let resp = "HTTP/1.1 302 Found\r\nLocation: /redirect-loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-
-                    if target == "/slow" {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow";
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-
-                    if target == "/sse" {
-                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        for chunk in ["data: hello\n\n", "data: world\n\n", "data: [DONE]\n\n"] {
-                            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
-                            let _ = socket.write_all(frame.as_bytes()).await;
-                            let _ = socket.flush().await;
-                            tokio::time::sleep(Duration::from_millis(15)).await;
-                        }
-                        let _ = socket.write_all(b"0\r\n\r\n").await;
-                        return;
-                    }
-
-                    if target == "/sse-long" {
-                        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        for i in 1..=20 {
-                            let chunk = format!("data: token-{i}\n\n");
-                            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
-                            if socket.write_all(frame.as_bytes()).await.is_err() {
-                                return;
-                            }
-                            let _ = socket.flush().await;
-                            tokio::time::sleep(Duration::from_millis(25)).await;
-                        }
-                        let _ = socket.write_all(b"0\r\n\r\n").await;
-                        return;
-                    }
-
-                    if target.starts_with("/delay/") {
-                        let ms: u64 = target["/delay/".len()..].parse().unwrap_or(50);
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
-                        let payload = serde_json::json!({ "delayed_ms": ms }).to_string();
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            payload.len(),
-                            payload
-                        );
-                        let _ = socket.write_all(resp.as_bytes()).await;
-                        return;
-                    }
-
-                    let payload = serde_json::json!({
-                        "method": method,
-                        "target": target,
-                        "headers": headers_json,
-                        "body": body_str,
-                    })
-                    .to_string();
-
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nSet-Cookie: sid=abc123; Path=/\r\nX-Multi: one\r\nX-Multi: two\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        payload.len(),
-                        payload
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                });
+                tokio::spawn(handle_mock_connection(socket));
             }
         });
 

@@ -61,7 +61,7 @@ module Rgr
     class TimeoutError < Error; end
     class CancelledError < Error; end
 
-    TERMINAL_KINDS = [:timer, :http_end, :http_error, :exec_exit, :exec_error, :cancelled].freeze
+    TERMINAL_KINDS = [:timer, :http_end, :http_error, :exec_exit, :exec_error, :acp_closed, :cancelled].freeze
 
     # Handle to a spawned Ruby Fiber task inside `Rgr::Loop.run`.
     class Task
@@ -104,6 +104,57 @@ module Rgr
         end
         raise @error if @error
         @value
+      end
+    end
+
+    # Single-value async promise resolved/rejected by another Fiber inside `Rgr::Loop.run`.
+    class Promise
+      def initialize
+        @done = false
+        @value = nil
+        @error = nil
+        @waiters = []
+      end
+
+      def done?
+        @done
+      end
+
+      def add_waiter(fiber)
+        @waiters << fiber
+      end
+
+      def resolve(val = nil)
+        return false if @done
+        @value = val
+        @done = true
+        wake_waiters
+        true
+      end
+
+      def reject(err)
+        return false if @done
+        @error = err
+        @done = true
+        wake_waiters
+        true
+      end
+
+      def await
+        unless @done
+          Rgr::Loop.current.wait_for_promise(self)
+        end
+        raise @error if @error
+        @value
+      end
+
+      private
+
+      def wake_waiters
+        sched = Rgr::Loop.current
+        ws = @waiters
+        @waiters = []
+        sched.wake_fibers(ws) if sched && !ws.empty?
       end
     end
 
@@ -156,6 +207,15 @@ module Rgr
         Fiber.yield([:wait_ruby_task, task])
       end
 
+      def wait_for_promise(promise)
+        return if promise.done?
+        Fiber.yield([:wait_promise, promise])
+      end
+
+      def wake_fibers(fibers)
+        fibers.each { |f| @ready << [f, nil] }
+      end
+
       def yield_now
         Fiber.yield([:yield])
       end
@@ -195,6 +255,13 @@ module Rgr
             @ready << [fiber, nil]
           else
             task.add_joiner(fiber)
+          end
+        when :wait_promise
+          promise = req[1]
+          if promise.done?
+            @ready << [fiber, nil]
+          else
+            promise.add_waiter(fiber)
           end
         when :yield
           @ready << [fiber, nil]
@@ -287,9 +354,9 @@ module Rgr
           result = block.call(token)
           raise TimeoutError, "operation timed out after #{ms}ms" if timed_out
           result
-        rescue CancelledError
+        rescue CancelledError => e
           raise TimeoutError, "operation timed out after #{ms}ms" if timed_out
-          raise
+          raise e
         ensure
           Native.cancel(timer_id) unless timed_out
         end

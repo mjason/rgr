@@ -6,14 +6,13 @@
 
 mod client;
 mod error;
-mod json;
 mod stream;
 
 use rgr_mruby::{Context, HostModule, RuntimeError, Value, args, sys};
+use rgr_std::{json_to_mrb, mrb_to_json};
 
 use crate::client::{define_client_class, native_request, native_request_async};
 use crate::error::{HttpErrorKind, raise_http_error};
-use crate::json::{json_to_mrb, mrb_to_json};
 use crate::stream::define_stream_class;
 
 const HTTP_RB_SOURCE: &str = include_str!("../mrblib/http.rb");
@@ -22,6 +21,7 @@ const HTTP_RB_SOURCE: &str = include_str!("../mrblib/http.rb");
 pub const HTTP_RBS: &str = include_str!("../sig/http.rbs");
 
 /// Rust host module mounting `wreq`-backed `http.rb` into an embedded mruby VM.
+#[derive(Debug, Default, Clone, Copy)]
 pub struct HttpModule;
 
 fn json_dump_impl(ctx: Context) -> Result<Value, (HttpErrorKind, String)> {
@@ -43,6 +43,7 @@ unsafe extern "C" fn native_json_dump(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match json_dump_impl(ctx) {
         Ok(val) => val.into_raw(),
@@ -70,6 +71,7 @@ unsafe extern "C" fn native_json_parse(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
     let ctx = unsafe { Context::from_raw(mrb) };
     match json_parse_impl(ctx) {
         Ok(val) => val.into_raw(),
@@ -85,8 +87,8 @@ impl HostModule for HttpModule {
 
         native.define_module_function(c"request", native_request, args::req(1));
         native.define_module_function(c"request_async", native_request_async, args::req(1));
-        define_client_class(native);
-        define_stream_class(native);
+        let _ = define_client_class(native);
+        let _ = define_stream_class(native);
 
         let json_mod = native.define_module(c"Json");
         json_mod.define_module_function(c"dump", native_json_dump, args::req(1));

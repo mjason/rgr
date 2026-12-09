@@ -7,6 +7,7 @@ pub type TaskId = u64;
 
 /// Events delivered from background Tokio tasks to the single-threaded mruby loop.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HostEvent {
     Timer {
         task_id: TaskId,
@@ -51,6 +52,13 @@ pub enum HostEvent {
         task_id: TaskId,
         message: String,
     },
+    AcpMessage {
+        task_id: TaskId,
+        message: String,
+    },
+    AcpClosed {
+        task_id: TaskId,
+    },
     Custom {
         kind: String,
         task_id: TaskId,
@@ -58,21 +66,18 @@ pub enum HostEvent {
     },
 }
 
+fn task_id_val(ctx: Context, task_id: TaskId) -> Value {
+    ctx.int(i64::try_from(task_id).unwrap_or(i64::MAX))
+}
+
 /// Convert a [`HostEvent`] into an mruby `Hash` with symbol keys.
+#[must_use]
 pub fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
     match event {
-        HostEvent::Timer { task_id } => {
-            let h = ctx.new_hash(2);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"timer"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
-            h
-        }
-        HostEvent::Cancelled { task_id } => {
-            let h = ctx.new_hash(2);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"cancelled"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
-            h
-        }
+        HostEvent::Timer { task_id } => simple_event(ctx, c"timer", task_id),
+        HostEvent::Cancelled { task_id } => simple_event(ctx, c"cancelled", task_id),
+        HostEvent::HttpEnd { task_id } => simple_event(ctx, c"http_end", task_id),
+        HostEvent::AcpClosed { task_id } => simple_event(ctx, c"acp_closed", task_id),
         HostEvent::HttpHeaders {
             task_id,
             status,
@@ -80,37 +85,12 @@ pub fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
             version,
             uri,
             headers,
-        } => {
-            let h = ctx.new_hash(7);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"http_headers"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
-            ctx.hash_set(h, ctx.symbol(c"status"), ctx.int(status));
-            ctx.hash_set(h, ctx.symbol(c"reason"), ctx.str(&reason));
-            ctx.hash_set(h, ctx.symbol(c"version"), ctx.str(&version));
-            ctx.hash_set(h, ctx.symbol(c"uri"), ctx.str(&uri));
-
-            let headers_ary = ctx.new_array(headers.len());
-            for (k, v) in headers {
-                let _arena = ctx.arena_guard();
-                let pair = ctx.new_array(2);
-                ctx.array_push(pair, ctx.str(&k));
-                ctx.array_push(pair, ctx.bytes(&v));
-                ctx.array_push(headers_ary, pair);
-            }
-            ctx.hash_set(h, ctx.symbol(c"headers"), headers_ary);
-            h
-        }
+        } => http_headers_event(ctx, task_id, status, &reason, &version, &uri, &headers),
         HostEvent::HttpChunk { task_id, data } => {
             let h = ctx.new_hash(3);
             ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"http_chunk"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
+            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
             ctx.hash_set(h, ctx.symbol(c"data"), ctx.bytes(&data));
-            h
-        }
-        HostEvent::HttpEnd { task_id } => {
-            let h = ctx.new_hash(2);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"http_end"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
             h
         }
         HostEvent::HttpError {
@@ -120,7 +100,7 @@ pub fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
         } => {
             let h = ctx.new_hash(4);
             ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"http_error"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
+            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
             ctx.hash_set(h, ctx.symbol(c"error_kind"), ctx.str(error_kind));
             ctx.hash_set(h, ctx.symbol(c"message"), ctx.str(&message));
             h
@@ -132,7 +112,7 @@ pub fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
         } => {
             let h = ctx.new_hash(4);
             ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"exec_output"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
+            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
             let stream_sym = if stream == "stderr" {
                 ctx.symbol(c"stderr")
             } else {
@@ -149,25 +129,26 @@ pub fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
             cancelled,
             truncated,
             duration_ms,
-        } => {
-            let h = ctx.new_hash(7);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"exec_exit"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
-            let code_val = match exit_code {
-                Some(code) => ctx.int(code as i64),
-                None => Value::nil(),
-            };
-            ctx.hash_set(h, ctx.symbol(c"exit_code"), code_val);
-            ctx.hash_set(h, ctx.symbol(c"timed_out"), Value::bool(timed_out));
-            ctx.hash_set(h, ctx.symbol(c"cancelled"), Value::bool(cancelled));
-            ctx.hash_set(h, ctx.symbol(c"truncated"), Value::bool(truncated));
-            ctx.hash_set(h, ctx.symbol(c"duration_ms"), ctx.int(duration_ms as i64));
-            h
-        }
+        } => exec_exit_event(
+            ctx,
+            task_id,
+            exit_code,
+            timed_out,
+            cancelled,
+            truncated,
+            duration_ms,
+        ),
         HostEvent::ExecError { task_id, message } => {
             let h = ctx.new_hash(3);
             ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"exec_error"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
+            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
+            ctx.hash_set(h, ctx.symbol(c"message"), ctx.str(&message));
+            h
+        }
+        HostEvent::AcpMessage { task_id, message } => {
+            let h = ctx.new_hash(3);
+            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"acp_message"));
+            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
             ctx.hash_set(h, ctx.symbol(c"message"), ctx.str(&message));
             h
         }
@@ -178,9 +159,67 @@ pub fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
         } => {
             let h = ctx.new_hash(3);
             ctx.hash_set(h, ctx.symbol(c"kind"), ctx.str(&kind));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), ctx.int(task_id as i64));
+            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
             ctx.hash_set(h, ctx.symbol(c"payload"), ctx.str(&payload));
             h
         }
     }
+}
+
+fn http_headers_event(
+    ctx: Context,
+    task_id: TaskId,
+    status: i64,
+    reason: &str,
+    version: &str,
+    uri: &str,
+    headers: &[(String, Vec<u8>)],
+) -> Value {
+    let h = ctx.new_hash(7);
+    ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"http_headers"));
+    ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
+    ctx.hash_set(h, ctx.symbol(c"status"), ctx.int(status));
+    ctx.hash_set(h, ctx.symbol(c"reason"), ctx.str(reason));
+    ctx.hash_set(h, ctx.symbol(c"version"), ctx.str(version));
+    ctx.hash_set(h, ctx.symbol(c"uri"), ctx.str(uri));
+
+    let headers_ary = ctx.new_array(headers.len());
+    for (k, v) in headers {
+        let _arena = ctx.arena_guard();
+        let pair = ctx.new_array(2);
+        ctx.array_push(pair, ctx.str(k));
+        ctx.array_push(pair, ctx.bytes(v));
+        ctx.array_push(headers_ary, pair);
+    }
+    ctx.hash_set(h, ctx.symbol(c"headers"), headers_ary);
+    h
+}
+
+fn exec_exit_event(
+    ctx: Context,
+    task_id: TaskId,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    cancelled: bool,
+    truncated: bool,
+    duration_ms: u64,
+) -> Value {
+    let h = ctx.new_hash(7);
+    ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"exec_exit"));
+    ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
+    let code_val = exit_code.map_or_else(Value::nil, |c| ctx.int(i64::from(c)));
+    ctx.hash_set(h, ctx.symbol(c"exit_code"), code_val);
+    ctx.hash_set(h, ctx.symbol(c"timed_out"), Value::bool(timed_out));
+    ctx.hash_set(h, ctx.symbol(c"cancelled"), Value::bool(cancelled));
+    ctx.hash_set(h, ctx.symbol(c"truncated"), Value::bool(truncated));
+    let dur_val = ctx.int(i64::try_from(duration_ms).unwrap_or(i64::MAX));
+    ctx.hash_set(h, ctx.symbol(c"duration_ms"), dur_val);
+    h
+}
+
+fn simple_event(ctx: Context, kind: &core::ffi::CStr, task_id: TaskId) -> Value {
+    let h = ctx.new_hash(2);
+    ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(kind));
+    ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
+    h
 }
