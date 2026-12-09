@@ -9,6 +9,7 @@ members = [
     "crates/rgr-http",
     "crates/rgr-exec",
     "crates/rgr-acp",
+    "crates/rgr-tui",
     "crates/rgr",
 ]
 default-members = ["crates/rgr"]
@@ -28,6 +29,7 @@ rgr-std = { path = "crates/rgr-std" }
 rgr-http = { path = "crates/rgr-http" }
 rgr-exec = { path = "crates/rgr-exec" }
 rgr-acp = { path = "crates/rgr-acp" }
+rgr-tui = { path = "crates/rgr-tui" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

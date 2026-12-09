@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use rgr_mruby::{Context, HostModule, RuntimeError, Value, args, drop_boxed_data, sys};
 
-pub use crate::event::{HostEvent, TaskId};
+pub use crate::event::{HostEvent, TaskId, TuiInput};
 pub use crate::loop_state::{CancelSignal, EventLoop, TaskHandle, shared_tokio};
 
 const LOOP_RB_SOURCE: &str = include_str!("../mrblib/loop.rb");

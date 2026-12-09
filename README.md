@@ -24,7 +24,8 @@ Rust owns the process and embeds mruby, mounting native capability crates (e.g. 
     ├── rgr-http/              # `wreq`-backed full `http.rb` client (sync streaming + async `Rgr::Loop`)
     ├── rgr-exec/              # Async/sync subprocess execution (`Rgr::Exec.run`/`spawn`, process-group kill, streaming)
     ├── rgr-acp/               # Agent Client Protocol (ACP, JSON-RPC 2.0) over in-process duplex or stdio (`--acp`)
-    └── rgr/                   # Host CLI binary (`rgr`) with Supervisor hot-reboot loop & crash rollback
+    ├── rgr-tui/               # Declarative `ratatui` Tree Renderer & async terminal events (`Rgr::Tui`)
+    └── rgr/                   # Host CLI binary (`rgr`) with Supervisor hot-reboot, `--acp`, and 2-thread `--tui` mode
 ```
 
 ## Quick Start
@@ -39,9 +40,11 @@ cargo test --workspace
 # 3. Run the default mruby entrypoint (scripts/main.rb)
 cargo run
 
-# 4. Run a specific script or inline code
+# 4. Run a specific script, inline code, ACP stdio server, or 2-thread TUI
 cargo run -- path/to/script.rb
 cargo run -- -e 'puts Rgr.version'
+cargo run -- --acp scripts/agent.rb
+cargo run -- --tui
 ```
 
 ## Adding a New Rust Host Capability Crate (e.g. `rgr-http`, `rgr-tui`)

@@ -61,7 +61,7 @@ module Rgr
     class TimeoutError < Error; end
     class CancelledError < Error; end
 
-    TERMINAL_KINDS = [:timer, :http_end, :http_error, :exec_exit, :exec_error, :acp_closed, :cancelled].freeze
+    TERMINAL_KINDS = [:timer, :http_end, :http_error, :exec_exit, :exec_error, :acp_closed, :tui_closed, :cancelled].freeze
 
     # Handle to a spawned Ruby Fiber task inside `Rgr::Loop.run`.
     class Task

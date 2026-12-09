@@ -1,0 +1,39 @@
+# RBS type signatures for `rgr-tui` (declarative Ratatui renderer & input events).
+
+module Rgr
+  # Declarative Ratatui renderer and terminal input event pump wired into `Rgr::Loop`.
+  #
+  # Supported node `:type` values in `Rgr::Tui.render(node)`:
+  # - `:vstack` / `:hstack`: `{ type: :vstack, children: [...], height:/width:/flex:/border:/title:/padding:/style: }`
+  # - `:overlay`: `{ type: :overlay, base: node, modal: node, modal_width_pct: 60, modal_height_pct: 40 }`
+  # - `:text` / `:paragraph` / `:scroll_text`: `{ type: :paragraph, content: "..." | lines: [...], wrap: true, scroll: 0, align: :left | :center | :right }`
+  # - `:list`: `{ type: :list, items: [...], selected: 0, highlight_style: {...}, highlight_symbol: "> " }`
+  # - `:input`: `{ type: :input, text: "...", placeholder: "...", cursor: 0, show_cursor: true }`
+  # - `:spacer`: `{ type: :spacer, flex: 1 }`
+  #
+  # Style hash keys: `fg:`, `bg:` (named color Symbol/String or `"#rrggbb"`),
+  # `bold:`, `italic:`, `dim:`, `underlined:`, `reversed:`.
+  module Tui
+    class Error < StandardError
+    end
+
+    # Render a declarative Hash UI tree onto the terminal.
+    def self.render: (Hash[Symbol | String, untyped] tree) -> nil
+
+    # Return current terminal dimensions `[cols, rows]`.
+    def self.size: () -> [Integer, Integer]
+
+    # Compute terminal display column width (CJK & emoji aware).
+    def self.display_width: (String str) -> Integer
+
+    # Start pumping terminal events into `Rgr::Loop` and return the host `task_id`.
+    def self.start_events: () -> Integer
+
+    # Iterate terminal events (`:tui_key`, `:tui_paste`, `:tui_resize`, `:tui_mouse`)
+    # inside `Rgr::Loop.run` until closed or cancelled.
+    def self.each_event: (?cancel: Rgr::CancelToken?) { (Hash[Symbol, untyped] event) -> void } -> nil
+
+    # Close and restore the terminal immediately.
+    def self.close: () -> nil
+  end
+end
