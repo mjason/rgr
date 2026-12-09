@@ -1,0 +1,80 @@
+# RBS type signatures for `rgr-std` (`JSON`, `Kernel` loader, `Rgr::Docs`,
+# `Rgr::Host`, `Rgr.capture_output`, `Rgr.with_eval_guard`).
+
+$LOAD_PATH: Array[String]
+$LOADED_FEATURES: Array[String]
+
+module JSON
+  class JSONError < StandardError
+  end
+
+  class ParserError < JSONError
+  end
+
+  class GeneratorError < JSONError
+  end
+
+  def self.parse: (String json) -> untyped
+  def self.generate: (untyped obj) -> String
+  def self.dump: (untyped obj) -> String
+  def self.pretty_generate: (untyped obj) -> String
+end
+
+module Kernel
+  # Load a Ruby file once using `$LOAD_PATH` (appends `.rb` if omitted).
+  def require: (String feature) -> bool
+
+  # Load a Ruby file once relative to the currently executing script file.
+  def require_relative: (String relative_path) -> bool
+
+  # Always load and re-evaluate a Ruby file (for hot-reloading edited code).
+  def load: (String path) -> true
+end
+
+module Rgr
+  VERSION: String
+
+  class EvalError < StandardError
+  end
+
+  class EvalTimeoutError < EvalError
+  end
+
+  class EvalStepLimitError < EvalError
+  end
+
+  def self.version: () -> String
+  def self.log: (String message) -> nil
+
+  # Run a block under a bytecode instruction/time guard (stops infinite loops).
+  def self.with_eval_guard: [T] (?timeout_ms: Integer?, ?max_steps: Integer?) { () -> T } -> T
+
+  # Capture `puts`/`print`/`p` output inside the block; returns `[value, stdout]`.
+  def self.capture_output: [T] () { () -> T } -> [T, String]
+
+  # In-memory RBS API documentation registry for all mounted Rust host crates.
+  module Docs
+    def self.list: () -> Array[String]
+    def self.read: (String name) -> String?
+    def self.search: (String | Regexp query) -> Array[{ name: String, line: Integer, text: String }]
+    def self.export_to: (String dir) -> Array[String]
+  end
+
+  # Host supervisor bridge for context-preserving VM hot-reboots.
+  module Host
+    class RebootSignal < Exception
+    end
+
+    # Request a clean VM reboot preserving JSON-serializable `state`.
+    def self.reboot!: (?entry: String?, ?state: untyped) -> bot
+
+    # Restored state snapshot from the previous VM boot (`nil` on cold boot).
+    def self.restored_state: () -> untyped
+
+    # Current VM boot generation inside this Rust host process (starts at 1).
+    def self.boot_count: () -> Integer
+
+    # Crash info if the previous reboot failed and was rolled back.
+    def self.last_boot_error: () -> { entry: String, error: String, backtrace: Array[String] }?
+  end
+end

@@ -3,12 +3,15 @@
 //! `Vm` owns the embedded C `mrb_state`. Rust capability crates implement
 //! [`HostModule`] to bind native functions/classes into the VM via [`Context`].
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::ptr;
 use std::slice;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 pub use rgr_mruby_sys as sys;
 pub use rgr_mruby_sys::args;
@@ -573,6 +576,35 @@ impl Context {
         unsafe { sys::rgr_mrb_raise_type_error(self.raw, msg.as_ptr()) }
     }
 
+    /// Returns `true` if `libmruby.a` was compiled with `MRB_USE_DEBUG_HOOK`.
+    pub fn has_eval_guard_support() -> bool {
+        unsafe { sys::rgr_mrb_has_debug_hook_support() != 0 }
+    }
+
+    /// Arm a bytecode-level execution guard on this VM (`timeout_ms` and/or `max_steps`).
+    ///
+    /// When the limit is hit (e.g. a pure-Ruby `while true; end` infinite loop),
+    /// the hook disarms itself and raises `Rgr::EvalTimeoutError` or
+    /// `Rgr::EvalStepLimitError` (falling back to `RuntimeError` if undefined).
+    pub fn arm_eval_guard(self, timeout_ms: Option<u64>, max_steps: Option<u64>) {
+        let deadline_ns = timeout_ms
+            .map(|ms| monotonic_now_ns().saturating_add(ms.saturating_mul(1_000_000)))
+            .unwrap_or(0);
+        let state = EvalGuardState {
+            deadline_ns,
+            max_steps: max_steps.unwrap_or(0),
+            steps: 0,
+        };
+        EVAL_GUARD.with(|cell| cell.set(Some(state)));
+        unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, Some(eval_guard_hook)) };
+    }
+
+    /// Disarm any active bytecode-level execution guard on this VM.
+    pub fn disarm_eval_guard(self) {
+        EVAL_GUARD.with(|cell| cell.set(None));
+        unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, None) };
+    }
+
     /// Evaluate Ruby source bytes with a custom filename for backtraces.
     pub fn eval_named(self, source: &[u8], filename: &CStr) -> Result<Value, RuntimeError> {
         let cxt = unsafe { sys::mrb_ccontext_new(self.raw) };
@@ -679,7 +711,65 @@ impl Vm {
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        unsafe { sys::mrb_close(self.raw) };
+        unsafe {
+            sys::rgr_mrb_set_code_fetch_hook(self.raw, None);
+            sys::mrb_close(self.raw);
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct EvalGuardState {
+    deadline_ns: u64,
+    max_steps: u64,
+    steps: u64,
+}
+
+static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_now_ns() -> u64 {
+    let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
+
+thread_local! {
+    static EVAL_GUARD: Cell<Option<EvalGuardState>> = const { Cell::new(None) };
+}
+
+unsafe extern "C" fn eval_guard_hook(
+    mrb: *mut sys::mrb_state,
+    _irep: *const c_void,
+    _pc: *const c_void,
+    _regs: *mut sys::mrb_value,
+) {
+    let triggered: Option<(&CStr, &CStr)> = EVAL_GUARD.with(|cell| {
+        let mut st = cell.get()?;
+        st.steps = st.steps.saturating_add(1);
+        if st.max_steps > 0 && st.steps >= st.max_steps {
+            cell.set(None);
+            return Some((c"EvalStepLimitError", c"eval exceeded maximum bytecode steps"));
+        }
+        if st.deadline_ns > 0 && (st.steps & 0x3ff) == 0 && monotonic_now_ns() >= st.deadline_ns {
+            cell.set(None);
+            return Some((c"EvalTimeoutError", c"eval execution timed out"));
+        }
+        cell.set(Some(st));
+        None
+    });
+
+    if let Some((err_name, msg)) = triggered {
+        unsafe { sys::rgr_mrb_set_code_fetch_hook(mrb, None) };
+        let ctx = unsafe { Context::from_raw(mrb) };
+        let obj_cls = unsafe { sys::rgr_mrb_object_class(mrb) };
+        let obj_handle = ModuleHandle { ctx, raw: obj_cls };
+        if obj_handle.const_get(c"Rgr").is_some() {
+            let rgr_mod = ctx.module_get(c"Rgr");
+            if rgr_mod.const_get(err_name).is_some() {
+                let err_cls = rgr_mod.class_get(err_name);
+                ctx.raise(err_cls, msg);
+            }
+        }
+        ctx.raise_runtime_error(msg);
     }
 }
 

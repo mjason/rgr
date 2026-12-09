@@ -18,11 +18,12 @@ Rust owns the process and embeds mruby, mounting native capability crates (e.g. 
 └── crates/
     ├── rgr-core/              # Pure Rust kernel types, config, errors
     ├── rgr-mruby-sys/         # Minimal self-owned C FFI + thin C shim (`c/shim.c`) linking `libmruby.a`
-    ├── rgr-mruby/             # Safe embedded mruby VM wrapper (`Vm`, `Context`, `Value`, `HostModule`)
+    ├── rgr-mruby/             # Safe embedded mruby VM wrapper (`Vm`, `Context`, `Value`, `HostModule`, eval guard)
     ├── rgr-rt/                # Shared Tokio runtime + `Rgr::Loop` event loop & Fiber scheduler + `CancelToken`
-    ├── rgr-std/               # Starter host module template (`Rgr` Ruby module)
+    ├── rgr-std/               # `JSON`, `require`/`load`, `Rgr::Docs` (RBS registry), `capture_output`, `Rgr::Host.reboot!`
     ├── rgr-http/              # `wreq`-backed full `http.rb` client (sync streaming + async `Rgr::Loop`)
-    └── rgr/                   # Host CLI binary (`rgr`) mounting modules and running scripts
+    ├── rgr-exec/              # Async/sync subprocess execution (`Rgr::Exec.run`/`spawn`, process-group kill, streaming)
+    └── rgr/                   # Host CLI binary (`rgr`) with Supervisor hot-reboot loop & crash rollback
 ```
 
 ## Quick Start

@@ -48,6 +48,12 @@ pub type mrb_float = f64;
 pub type mrb_sym = u32;
 pub type mrb_aspec = u32;
 pub type mrb_func_t = unsafe extern "C" fn(mrb: *mut mrb_state, self_val: mrb_value) -> mrb_value;
+pub type rgr_mrb_code_fetch_hook_t = unsafe extern "C" fn(
+    mrb: *mut mrb_state,
+    irep: *const c_void,
+    pc: *const c_void,
+    regs: *mut mrb_value,
+);
 
 /// Method arity specification helpers (matching `MRB_ARGS_*` macros in `mruby.h`).
 pub mod args {
@@ -195,6 +201,7 @@ unsafe extern "C" {
     ) -> *mut c_void;
 
     pub fn mrb_raise(mrb: *mut mrb_state, c: *mut RClass, msg: *const c_char) -> !;
+    pub fn mrb_exc_raise(mrb: *mut mrb_state, exc: mrb_value) -> !;
 
     pub fn mrb_ccontext_new(mrb: *mut mrb_state) -> *mut mrb_ccontext;
     pub fn mrb_ccontext_free(mrb: *mut mrb_state, cxt: *mut mrb_ccontext);
@@ -264,4 +271,9 @@ unsafe extern "C" {
     pub fn rgr_mrb_raise_argument_error(mrb: *mut mrb_state, msg: *const c_char) -> !;
 
     pub fn rgr_mrb_ccontext_set_capture_errors(cxt: *mut mrb_ccontext, enable: u8);
+    pub fn rgr_mrb_set_code_fetch_hook(
+        mrb: *mut mrb_state,
+        hook: Option<rgr_mrb_code_fetch_hook_t>,
+    );
+    pub fn rgr_mrb_has_debug_hook_support() -> u8;
 }

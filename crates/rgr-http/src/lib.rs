@@ -18,6 +18,9 @@ use crate::stream::define_stream_class;
 
 const HTTP_RB_SOURCE: &str = include_str!("../mrblib/http.rb");
 
+/// RBS signature text for `rgr-http`.
+pub const HTTP_RBS: &str = include_str!("../sig/http.rbs");
+
 /// Rust host module mounting `wreq`-backed `http.rb` into an embedded mruby VM.
 pub struct HttpModule;
 

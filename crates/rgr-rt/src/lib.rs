@@ -17,6 +17,9 @@ pub use crate::loop_state::{CancelSignal, EventLoop, TaskHandle, shared_tokio};
 
 const LOOP_RB_SOURCE: &str = include_str!("../mrblib/loop.rb");
 
+/// RBS signature text for `rgr-rt`.
+pub const LOOP_RBS: &str = include_str!("../sig/loop.rbs");
+
 struct LoopHolder {
     event_loop: Arc<EventLoop>,
 }

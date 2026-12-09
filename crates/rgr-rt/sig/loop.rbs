@@ -1,0 +1,64 @@
+# RBS type signatures for `rgr-rt` (`Rgr::Loop` and `Rgr::CancelToken`).
+
+module Rgr
+  # Cooperative cancellation token shared across one or more async host tasks
+  # (HTTP streams, subprocesses, timers).
+  class CancelToken
+    def initialize: () -> void
+    def cancelled?: () -> bool
+    def watch: (Integer? task_id) -> self
+    def unwatch: (Integer? task_id) -> self
+    def on_cancel: () { () -> void } -> self
+    def cancel!: () -> bool
+  end
+
+  # Single-threaded Fiber event loop driven by the Rust Tokio host runtime.
+  module Loop
+    class Error < StandardError
+    end
+
+    class TimeoutError < Error
+    end
+
+    class CancelledError < Error
+    end
+
+    class Task[T]
+      attr_reader value: T?
+      attr_reader error: Exception?
+
+      def done?: () -> bool
+      def await: () -> T
+    end
+
+    def self.running?: () -> bool
+
+    # Boot the Fiber scheduler and execute the root block until completion.
+    def self.run: [T] () { () -> T } -> T
+
+    # Spawn a concurrent Ruby Fiber inside an active `Rgr::Loop.run`.
+    def self.spawn: [T] () { () -> T } -> Task[T]
+
+    # Non-blocking sleep for the current Fiber (milliseconds).
+    def self.sleep: (Integer ms) -> nil
+
+    # Yield control back to the scheduler so other ready Fibers can progress.
+    def self.pass: () -> nil
+
+    # Suspend the current Fiber until the next HostEvent for `task_id` arrives.
+    def self.next_event: (Integer task_id) -> Hash[Symbol, untyped]?
+
+    # Await multiple Tasks concurrently and return their results in input order.
+    def self.await_all: (Array[Task[untyped]] tasks) -> Array[untyped]
+
+    # Execute a block with a millisecond deadline; triggers `cancel` token and
+    # raises `Rgr::Loop::TimeoutError` if exceeded.
+    def self.with_timeout: [T] (Integer ms, ?cancel: CancelToken?) { (CancelToken) -> T } -> T
+
+    # Cancel a background Rust task by its `task_id`.
+    def self.cancel: (Integer task_id) -> bool
+
+    # Number of active background Rust tasks on this VM's EventLoop.
+    def self.active_tasks: () -> Integer
+  end
+end

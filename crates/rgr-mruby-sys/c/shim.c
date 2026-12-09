@@ -189,3 +189,32 @@ mrb_noreturn void rgr_mrb_raise_argument_error(mrb_state *mrb, const char *msg) 
 void rgr_mrb_ccontext_set_capture_errors(mrb_ccontext *cxt, uint8_t enable) {
     cxt->capture_errors = enable ? 1 : 0;
 }
+
+typedef void (*rgr_mrb_code_fetch_hook_t)(
+    mrb_state *mrb,
+    const void *irep,
+    const void *pc,
+    mrb_value *regs
+);
+
+void rgr_mrb_set_code_fetch_hook(mrb_state *mrb, rgr_mrb_code_fetch_hook_t hook) {
+#ifdef MRB_USE_DEBUG_HOOK
+    mrb->code_fetch_hook = (void (*)(
+        mrb_state *,
+        const struct mrb_irep *,
+        const mrb_code *,
+        mrb_value *
+    ))hook;
+#else
+    (void)mrb;
+    (void)hook;
+#endif
+}
+
+uint8_t rgr_mrb_has_debug_hook_support(void) {
+#ifdef MRB_USE_DEBUG_HOOK
+    return 1;
+#else
+    return 0;
+#endif
+}

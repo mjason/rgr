@@ -1,0 +1,67 @@
+# RBS type signatures for `rgr-exec` (`Rgr::Exec`).
+
+module Rgr
+  # Subprocess execution with Unix process-group kill, streaming stdout/stderr,
+  # timeouts, output byte caps, and `Rgr::CancelToken` support.
+  module Exec
+    class Error < StandardError
+    end
+
+    class Result
+      attr_reader exit_code: Integer?
+      attr_reader stdout: String
+      attr_reader stderr: String
+      attr_reader duration_ms: Integer
+
+      def timed_out?: () -> bool
+      def cancelled?: () -> bool
+      def truncated?: () -> bool
+      def success?: () -> bool
+      def to_h: () -> Hash[Symbol, untyped]
+    end
+
+    class Process
+      attr_reader task_id: Integer
+
+      def write_stdin: (String data) -> bool
+      def close_stdin: () -> nil
+      def done?: () -> bool
+      def kill!: () -> bool
+
+      # Stream `:stdout` / `:stderr` chunks live until exit or cancellation.
+      def each_output: () ?{ (Symbol stream, String chunk) -> void } -> Result
+
+      # Wait for completion and return the final `Result`.
+      def wait: () -> Result
+    end
+
+    # Run a command to completion.
+    # - When `args:` is omitted, runs via `/bin/sh -c <cmd>` (unless `shell: false`).
+    # - When `args:` is provided, spawns `<cmd>` directly without a shell.
+    # - Automatically non-blocking inside `Rgr::Loop.run`; sync outside.
+    def self.run: (
+      String cmd,
+      ?args: Array[String]?,
+      ?shell: bool?,
+      ?cwd: String?,
+      ?env: Hash[String | Symbol, String]?,
+      ?stdin: String?,
+      ?timeout_ms: Integer?,
+      ?max_output_bytes: Integer?,
+      ?cancel: Rgr::CancelToken?
+    ) ?{ (Symbol stream, String chunk) -> void } -> Result
+
+    # Spawn an interactive/streaming subprocess inside `Rgr::Loop.run`.
+    def self.spawn: (
+      String cmd,
+      ?args: Array[String]?,
+      ?shell: bool?,
+      ?cwd: String?,
+      ?env: Hash[String | Symbol, String]?,
+      ?stdin: String?,
+      ?timeout_ms: Integer?,
+      ?max_output_bytes: Integer?,
+      ?cancel: Rgr::CancelToken?
+    ) -> Process
+  end
+end

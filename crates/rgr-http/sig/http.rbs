@@ -1,0 +1,228 @@
+# RBS type signatures for `rgr-http` (`HTTP` — full http.rb client backed by Rust `wreq`).
+
+module HTTP
+  VERSION: String
+
+  class Error < StandardError
+  end
+  class RequestError < Error
+  end
+  class ResponseError < Error
+  end
+  class ConnectionError < Error
+  end
+  class TimeoutError < Error
+  end
+  class ConnectTimeoutError < TimeoutError
+  end
+  class ReadTimeoutError < TimeoutError
+  end
+  class StateError < Error
+  end
+
+  class Redirector
+    class TooManyRedirectsError < HTTP::Error
+    end
+  end
+
+  class Headers
+    include Enumerable[[String, String]]
+
+    def []: (String | Symbol name) -> (String | Array[String] | nil)
+    def []=: (String | Symbol name, String | Array[String] value) -> self
+    def get: (String | Symbol name) -> Array[String]
+    def set: (String | Symbol name, String | Array[String] value) -> self
+    def add: (String | Symbol name, String | Array[String] value) -> self
+    def delete: (String | Symbol name) -> self
+    def include?: (String | Symbol name) -> bool
+    def to_h: () -> Hash[String, String | Array[String]]
+    def to_a: () -> Array[[String, String]]
+    def merge: (Headers | Hash[untyped, untyped] other) -> Headers
+  end
+
+  class Cookie
+    attr_reader name: String
+    attr_reader value: String
+    attr_reader attrs: Hash[String, String | bool]
+  end
+
+  class CookieJar
+    include Enumerable[Cookie]
+
+    def []: (String | Symbol name) -> Cookie?
+    def empty?: () -> bool
+  end
+
+  module FormData
+    class Part
+      attr_reader data: String
+      attr_reader content_type: String?
+      attr_reader filename: String?
+
+      def initialize: (String body, ?content_type: String?, ?filename: String?) -> void
+    end
+
+    class File < Part
+      def initialize: (String | _Reader path_or_io, ?content_type: String, ?filename: String?) -> void
+    end
+  end
+
+  class Response
+    class Status
+      attr_reader code: Integer
+      attr_reader reason: String
+
+      def to_i: () -> Integer
+      def to_s: () -> String
+      def informational?: () -> bool
+      def success?: () -> bool
+      def redirect?: () -> bool
+      def client_error?: () -> bool
+      def server_error?: () -> bool
+      def ok?: () -> bool
+      def not_found?: () -> bool
+      def too_many_requests?: () -> bool
+      def ==: (Status | Integer | Symbol other) -> bool
+    end
+
+    class Body
+      include Enumerable[String]
+
+      def readpartial: (?Integer? size) -> String?
+      def each: () { (String chunk) -> void } -> self
+      def each_line: (?String sep) ?{ (String line) -> void } -> (self | Array[String])
+      def to_s: () -> String
+      def empty?: () -> bool
+      def clear!: () -> self
+      def connection_closed?: () -> bool
+    end
+
+    attr_reader status: Status
+    attr_reader version: String
+    attr_reader headers: Headers
+    attr_reader uri: String
+    attr_reader body: Body
+
+    def code: () -> Integer
+    def reason: () -> String
+    def mime_type: () -> String?
+    def charset: () -> String?
+    def content_length: () -> Integer?
+    def chunked?: () -> bool
+    def cookies: () -> CookieJar
+    def to_s: () -> String
+    def parse: (?Symbol | String | nil type) -> untyped
+    def flush: () -> self
+  end
+
+  # Non-blocking streaming response returned by `HTTP.*_async` inside `Rgr::Loop.run`.
+  class AsyncResponse
+    class Body
+      include Enumerable[String]
+
+      def cancelled?: () -> bool
+      def closed?: () -> bool
+      def each: () { (String chunk) -> void } -> self
+      def each_line: (?String sep) ?{ (String line) -> void } -> (self | Array[String])
+      def to_s: () -> String
+      def empty?: () -> bool
+      def cancel!: () -> self
+      def clear!: () -> self
+    end
+
+    attr_reader task_id: Integer
+    attr_reader status: Response::Status
+    attr_reader version: String
+    attr_reader headers: Headers
+    attr_reader uri: String
+    attr_reader body: Body
+
+    def code: () -> Integer
+    def reason: () -> String
+    def mime_type: () -> String?
+    def charset: () -> String?
+    def content_length: () -> Integer?
+    def cookies: () -> CookieJar
+    def cancelled?: () -> bool
+    def closed?: () -> bool
+    def to_s: () -> String
+    def parse: (?Symbol | String | nil type) -> untyped
+    def cancel!: () -> self
+    def flush: () -> self
+  end
+
+  class Client
+    def headers: (Hash[String | Symbol, String | Array[String]] hash) -> Client
+    def accept: (Symbol | String type) -> Client
+    def auth: (String value) -> Client
+    def basic_auth: ({ user: String, pass: String } opts) -> Client
+    def bearer_auth: (String token) -> Client
+    def cookies: (Hash[String | Symbol, String] | CookieJar cookies_hash) -> Client
+    def follow: (?bool | Hash[Symbol, untyped] options) -> Client
+    def timeout: (Numeric | Hash[Symbol, Numeric] options) -> Client
+    def via: (String host, ?Integer port, ?String? user, ?String? pass) -> Client
+    def proxy: (String url, ?user: String?, ?pass: String?) -> Client
+    def verify_ssl: (bool enabled) -> Client
+    def nodelay: () -> Client
+    def use: (*Symbol features) -> Client
+    def persistent: (String origin, ?timeout: Numeric?) -> Client
+                  | [T] (String origin, ?timeout: Numeric?) { (Client) -> T } -> T
+    def close: () -> nil
+
+    # Synchronous streaming requests (also work outside `Rgr::Loop.run`).
+    def get: (String uri, ?Hash[Symbol, untyped] options) -> Response
+    def post: (String uri, ?Hash[Symbol, untyped] options) -> Response
+    def put: (String uri, ?Hash[Symbol, untyped] options) -> Response
+    def patch: (String uri, ?Hash[Symbol, untyped] options) -> Response
+    def delete: (String uri, ?Hash[Symbol, untyped] options) -> Response
+    def head: (String uri, ?Hash[Symbol, untyped] options) -> Response
+    def options: (String uri, ?Hash[Symbol, untyped] options) -> Response
+    def trace: (String uri, ?Hash[Symbol, untyped] options) -> Response
+    def request: (Symbol | String verb, String uri, ?Hash[Symbol, untyped] options) -> Response
+
+    # Non-blocking Fiber-friendly requests inside `Rgr::Loop.run` (supports `cancel: Rgr::CancelToken`).
+    def get_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+    def post_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+    def put_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+    def patch_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+    def delete_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+    def head_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+    def options_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+    def trace_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+    def request_async: (Symbol | String verb, String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  end
+
+  def self.headers: (Hash[String | Symbol, String | Array[String]] hash) -> Client
+  def self.accept: (Symbol | String type) -> Client
+  def self.auth: (String value) -> Client
+  def self.basic_auth: ({ user: String, pass: String } opts) -> Client
+  def self.bearer_auth: (String token) -> Client
+  def self.cookies: (Hash[String | Symbol, String] | CookieJar cookies_hash) -> Client
+  def self.follow: (?bool | Hash[Symbol, untyped] options) -> Client
+  def self.timeout: (Numeric | Hash[Symbol, Numeric] options) -> Client
+  def self.via: (String host, ?Integer port, ?String? user, ?String? pass) -> Client
+  def self.proxy: (String url, ?user: String?, ?pass: String?) -> Client
+  def self.verify_ssl: (bool enabled) -> Client
+  def self.persistent: (String origin, ?timeout: Numeric?) -> Client
+                     | [T] (String origin, ?timeout: Numeric?) { (Client) -> T } -> T
+
+  def self.get: (String uri, ?Hash[Symbol, untyped] options) -> Response
+  def self.post: (String uri, ?Hash[Symbol, untyped] options) -> Response
+  def self.put: (String uri, ?Hash[Symbol, untyped] options) -> Response
+  def self.patch: (String uri, ?Hash[Symbol, untyped] options) -> Response
+  def self.delete: (String uri, ?Hash[Symbol, untyped] options) -> Response
+  def self.head: (String uri, ?Hash[Symbol, untyped] options) -> Response
+  def self.options: (String uri, ?Hash[Symbol, untyped] options) -> Response
+  def self.trace: (String uri, ?Hash[Symbol, untyped] options) -> Response
+  def self.request: (Symbol | String verb, String uri, ?Hash[Symbol, untyped] options) -> Response
+
+  def self.get_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  def self.post_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  def self.put_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  def self.patch_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  def self.delete_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  def self.head_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  def self.options_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  def self.trace_async: (String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+  def self.request_async: (Symbol | String verb, String uri, ?Hash[Symbol, untyped] options) -> AsyncResponse
+end

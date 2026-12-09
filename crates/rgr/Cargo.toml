@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 rgr-core.workspace = true
+rgr-exec.workspace = true
 rgr-http.workspace = true
 rgr-mruby.workspace = true
 rgr-rt.workspace = true
