@@ -47,7 +47,7 @@ module RgrAgent
 
   class Config
     attr_reader :provider, :api_key, :base_url, :model, :max_tokens, :temperature,
-                :max_tool_rounds, :eval_timeout_ms
+                :max_tool_rounds, :eval_timeout_ms, :deepseek_thinking, :deepseek_reasoning_effort
 
     def initialize
       Dotenv.load(ENV_FILE)
@@ -67,8 +67,8 @@ module RgrAgent
       case @provider
       when "deepseek"
         @api_key = first_non_empty("DEEPSEEK_API_KEY", "LLM_API_KEY")
-        @base_url = first_non_empty("DEEPSEEK_BASE_URL", "LLM_BASE_URL", default: "https://api.deepseek.com/v1")
-        @model = first_non_empty("DEEPSEEK_MODEL", "LLM_MODEL", default: "deepseek-chat")
+        @base_url = first_non_empty("DEEPSEEK_BASE_URL", "LLM_BASE_URL", default: "https://api.deepseek.com")
+        @model = first_non_empty("DEEPSEEK_MODEL", "LLM_MODEL", default: "deepseek-flash")
       when "anthropic"
         @api_key = first_non_empty("ANTHROPIC_API_KEY", "LLM_API_KEY")
         @base_url = first_non_empty("ANTHROPIC_BASE_URL", "LLM_BASE_URL", default: "https://api.anthropic.com")
@@ -85,6 +85,11 @@ module RgrAgent
       @temperature = temp.empty? ? nil : temp.to_f
       @max_tool_rounds = env_int("RGR_MAX_TOOL_ROUNDS", 20)
       @eval_timeout_ms = env_int("RGR_EVAL_TIMEOUT_MS", 15_000)
+
+      thinking = env_str("DEEPSEEK_THINKING").downcase
+      @deepseek_thinking = thinking.empty? ? nil : thinking
+      effort = env_str("DEEPSEEK_REASONING_EFFORT").downcase
+      @deepseek_reasoning_effort = effort.empty? ? nil : effort
     end
 
     def configured?
@@ -115,11 +120,12 @@ module RgrAgent
 
   CODE_EVAL_TOOL = {
     name: "code_eval",
-    description:
-      "Evaluate Ruby code inside the persistent embedded mruby 4.1.0 runtime. " \
-      "Use this for all file I/O, search, shell execution (`Rgr::Exec.run`), HTTP (`HTTP`), " \
-      "inspecting API docs (`Rgr::Docs.list`/`read`/`search`), creating reusable libs under `.rgr/lib/`, " \
-      "and evolving `.rgr/agent.rb` itself followed by `self_reboot!`.",
+    description: <<~TEXT.strip,
+      Evaluate Ruby code inside the persistent embedded mruby 4.1.0 runtime.
+      Use this for all file I/O, search, shell execution (`Rgr::Exec.run`), HTTP (`HTTP`),
+      inspecting API docs (`Rgr::Docs.list`/`read`/`search`), creating reusable libs under `.rgr/lib/`,
+      and evolving `.rgr/agent.rb` itself followed by `self_reboot!`.
+    TEXT
     parameters: {
       type: "object",
       properties: {
@@ -137,42 +143,47 @@ module RgrAgent
   }.freeze
 
   def self.build_system_prompt(cwd:, boot_count:, last_boot_error:)
-    lines = [
-      "You are the rgr RSI (Recursive Self-Improvement) CodeAct Agent.",
-      "You run inside embedded mruby 4.1.0 hosted by Rust (rgr #{Rgr::VERSION}, boot ##{boot_count}).",
-      "",
-      "Workspace:",
-      "- Project cwd: #{cwd}",
-      "- Your agent home: #{RGR_DIR}",
-      "- Your entrypoint: #{ENTRY_FILE}",
-      "- Credentials file: #{ENV_FILE} (NEVER print or expose secret values from .env)",
-      "",
-      "Tooling:",
-      "- You have one primary tool: `code_eval(code, timeout_ms:)` executing in a persistent Ruby Binding.",
-      "- Built-in Ruby & stdlib: Regexp, File.read/write/binread/binwrite/readlines, Dir.glob, FileUtils, Pathname, " \
-        "JSON, Base64, Digest::SHA256/MD5/SHA1, SecureRandom, Shellwords, URI, StringScanner, Time#strftime/iso8601, Encoding, Benchmark.",
-      "- Native Rust host APIs: `HTTP` (wreq sync & async), `Rgr::Exec` (async/sync subprocesses), `Rgr::Loop` (Fiber concurrency), `Rgr::Acp`, `Rgr::Host`.",
-      "- Query exact signatures on demand via `Rgr::Docs.list`, `Rgr::Docs.read(name)`, or `Rgr::Docs.search(query)`.",
-      "",
-      "RSI (Self-Improvement) Guidelines:",
-      "- Accumulate reusable helpers/tools under `#{File.join(RGR_DIR, 'lib')}` and load them with `require_relative`.",
-      "- You may improve `#{ENTRY_FILE}` directly (or create `#{File.join(RGR_DIR, 'tui.rb')}` for custom TUI).",
-      "- After modifying `#{ENTRY_FILE}`, call `self_reboot!(note: \"...\")` to hot-reload after your reply while preserving session history.",
-      "- If a self-edit crashes on boot, the Rust supervisor automatically saves the broken file as `.failed`, restores the last working version, and reports `Rgr::Host.last_boot_error`.",
-      "",
-      "mruby 4.1.0 notes:",
-      "- Inside `rescue SomeError => e`, always re-raise explicitly as `raise e` (never bare `raise`).",
-      "- Prefer `Rgr::Exec.run([\"cmd\", ...], timeout_ms: ...)` for external commands (non-blocking, timeout & cancel safe)."
-    ]
+    prompt = <<~MD
+      You are the rgr RSI (Recursive Self-Improvement) CodeAct Agent.
+      You run inside embedded mruby 4.1.0 hosted by Rust (rgr #{Rgr::VERSION}, boot ##{boot_count}).
+
+      ## Workspace
+      - Project cwd: #{cwd}
+      - Your agent home: #{RGR_DIR}
+      - Your entrypoint: #{ENTRY_FILE}
+      - Credentials file: #{ENV_FILE} (NEVER print or expose secret values from .env)
+
+      ## Tooling
+      - You have one primary tool: `code_eval(code, timeout_ms:)` executing in a persistent Ruby Binding.
+      - Built-in Ruby & stdlib: `Regexp`, `File.read`/`write`/`binread`/`binwrite`/`readlines`, `Dir.glob`, `FileUtils`, `Pathname`, `JSON`, `Base64`, `Digest::SHA256`/`MD5`/`SHA1`, `SecureRandom`, `Shellwords`, `URI`, `StringScanner`, `Time#strftime`/`iso8601`, `Encoding`, `Benchmark`.
+      - `HTTP`: implements Ruby's `http.rb` (`httprb/http`) gem API (backed by Rust `wreq`):
+        - Sync: `HTTP.headers(...).bearer_auth(...).follow.timeout(...).get/post/put/delete(url, json:/form:/params:/body:)`, `resp.status.success?`, `resp.code`, `resp.parse(:json)`, `resp.to_s`, streaming `resp.body.each` / `each_line` / `readpartial`, `HTTP.persistent(origin) { |c| ... }`.
+        - Async (Fiber non-blocking inside `Rgr::Loop.run`): `HTTP.get_async` / `post_async` / `request_async(..., cancel: token)` -> `resp.body.each` / `each_line`.
+      - `Rgr::Exec`: async/sync subprocesses with process-group kill & output cap: `Rgr::Exec.run(["cmd", ...], cwd:, env:, timeout_ms:, cancel:)` -> `{ exit_code:, stdout:, stderr:, timed_out:, truncated: }` (or `Rgr::Exec.spawn` for streaming).
+      - Other native host APIs: `Rgr::Loop` (Fiber concurrency: `spawn`, `sleep`, `await_all`, `with_timeout`, `CancelToken`), `Rgr::Acp`, `Rgr::Tui` (declarative Ratatui Hash-tree), `Rgr::Host`.
+      - Query full RBS signatures on demand via `Rgr::Docs.list`, `Rgr::Docs.read(name)`, or `Rgr::Docs.search(query)`.
+
+      ## RSI (Self-Improvement) Guidelines
+      - Accumulate reusable helpers/tools under `#{File.join(RGR_DIR, 'lib')}` and load them with `require_relative`.
+      - You may improve `#{ENTRY_FILE}` directly (or create `#{File.join(RGR_DIR, 'tui.rb')}` for custom TUI).
+      - After modifying `#{ENTRY_FILE}`, call `self_reboot!(note: "...")` to hot-reload after your reply while preserving session history.
+      - If a self-edit crashes on boot, the Rust supervisor automatically saves the broken file as `.failed`, restores the last working version, and reports `Rgr::Host.last_boot_error`.
+
+      ## mruby 4.1.0 Notes
+      - Inside `rescue SomeError => e`, always re-raise explicitly as `raise e` (never bare `raise`).
+      - Prefer `Rgr::Exec.run(["cmd", ...], timeout_ms: ...)` for external commands (non-blocking, timeout & cancel safe).
+    MD
 
     if last_boot_error
-      lines << ""
-      lines << "Notice: Previous self-reboot failed and was rolled back:"
-      lines << "- entry: #{last_boot_error[:entry]}"
-      lines << "- error: #{last_boot_error[:error]}"
+      prompt += <<~MD
+
+        ## Previous Boot Rollback Notice
+        - entry: #{last_boot_error[:entry]}
+        - error: #{last_boot_error[:error]}
+      MD
     end
 
-    lines.join("\n")
+    prompt.strip
   end
 
   def self.truncate_output(str)
@@ -223,6 +234,14 @@ module RgrAgent
         max_tokens: @config.max_tokens
       }
       payload[:temperature] = @config.temperature unless @config.temperature.nil?
+      if @config.provider == "deepseek"
+        if @config.deepseek_thinking
+          payload[:thinking] = { type: @config.deepseek_thinking }
+        end
+        if @config.deepseek_reasoning_effort
+          payload[:reasoning_effort] = @config.deepseek_reasoning_effort
+        end
+      end
 
       url = "#{@config.base_url}/chat/completions"
       resp = HTTP

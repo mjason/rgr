@@ -83,6 +83,12 @@ fn spawn_mock_openai_sse_server() -> (String, Arc<AtomicUsize>, thread::JoinHand
             let turn = counter_bg.fetch_add(1, Ordering::SeqCst);
 
             let sse_body = if turn == 0 {
+                assert!(
+                    req.contains("\"model\":\"deepseek-flash\"")
+                        && req.contains("\"thinking\":{\"type\":\"enabled\"}")
+                        && req.contains("\"reasoning_effort\":\"high\""),
+                    "first request missing DeepSeek V4 thinking params:\n{req}"
+                );
                 let eval_code = "FileUtils.mkdir_p(File.join(rgr_dir, 'lib')); \
                                  File.write(File.join(rgr_dir, 'lib', 'greet.rb'), 'GREET = :hello'); \
                                  Digest::SHA256.hexdigest('rgr-rsi')[0, 12]";
@@ -297,6 +303,8 @@ fn spawn_acp_child(tmp: &std::path::Path) -> std::process::Child {
         "DEEPSEEK_API_KEY",
         "DEEPSEEK_BASE_URL",
         "DEEPSEEK_MODEL",
+        "DEEPSEEK_THINKING",
+        "DEEPSEEK_REASONING_EFFORT",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "LLM_API_KEY",
@@ -324,7 +332,7 @@ fn rsi_agent_streams_deepseek_sse_runs_code_eval_and_rolls_back_broken_self_edit
     fs::write(
         tmp.join(".rgr/.env"),
         format!(
-            "DEEPSEEK_API_KEY=test-deepseek-key\nDEEPSEEK_BASE_URL={base_url}\nDEEPSEEK_MODEL=deepseek-reasoner\n"
+            "DEEPSEEK_API_KEY=test-deepseek-key\nDEEPSEEK_BASE_URL={base_url}\nDEEPSEEK_MODEL=deepseek-flash\nDEEPSEEK_THINKING=enabled\nDEEPSEEK_REASONING_EFFORT=high\n"
         ),
     )
     .expect("write mock .env");
@@ -342,10 +350,7 @@ fn rsi_agent_streams_deepseek_sse_runs_code_eval_and_rolls_back_broken_self_edit
     let (init_resp, _) = read_until_response(&mut stdout, 1);
     assert_eq!(init_resp["result"]["agentInfo"]["name"], "rgr-rsi-agent");
     assert_eq!(init_resp["result"]["agentInfo"]["provider"], "deepseek");
-    assert_eq!(
-        init_resp["result"]["agentInfo"]["model"],
-        "deepseek-reasoner"
-    );
+    assert_eq!(init_resp["result"]["agentInfo"]["model"], "deepseek-flash");
 
     send_rpc(
         &mut stdin,
