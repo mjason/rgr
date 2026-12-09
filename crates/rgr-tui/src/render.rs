@@ -132,6 +132,7 @@ pub fn render_node(frame: &mut Frame<'_>, area: Rect, node: &UiNode) {
             placeholder,
             cursor_col,
             cursor_row,
+            scroll,
             show_cursor,
             props,
         } => render_input(
@@ -141,6 +142,7 @@ pub fn render_node(frame: &mut Frame<'_>, area: Rect, node: &UiNode) {
             placeholder.as_deref(),
             *cursor_col,
             *cursor_row,
+            *scroll,
             *show_cursor,
             props,
         ),
@@ -163,37 +165,47 @@ fn render_input(
     placeholder: Option<&str>,
     cursor_col: Option<u16>,
     cursor_row: Option<u16>,
+    scroll: u16,
     show_cursor: bool,
     props: &NodeProps,
 ) {
     let block = has_chrome(props).then(|| build_block(props));
     let inner = block.as_ref().map_or(area, |b| b.inner(area));
 
-    let content_line = if text.is_empty()
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let content_lines: Vec<Line<'_>> = if text.is_empty()
         && let Some(ph) = placeholder
     {
-        Line::from(Span::styled(
+        vec![Line::from(Span::styled(
             ph,
             Style::default()
                 .fg(Color::DarkGray)
                 .add_modifier(Modifier::ITALIC),
-        ))
+        ))]
     } else {
-        Line::from(text)
+        raw_lines.iter().map(|l| Line::from(*l)).collect()
     };
 
-    let mut para = Paragraph::new(content_line).style(props.style);
+    let mut para = Paragraph::new(content_lines)
+        .style(props.style)
+        .scroll((scroll, 0));
     if let Some(b) = block {
         para = para.block(b);
     }
     frame.render_widget(para, area);
 
     if show_cursor && inner.width > 0 && inner.height > 0 {
-        let default_col = u16::try_from(text.width()).unwrap_or(u16::MAX);
+        let default_row = u16::try_from(raw_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+        let default_col = raw_lines
+            .last()
+            .map_or(0, |l| u16::try_from(l.width()).unwrap_or(u16::MAX));
+        let abs_row = cursor_row.unwrap_or(default_row);
+        let row_offset = abs_row
+            .saturating_sub(scroll)
+            .min(inner.height.saturating_sub(1));
         let col_offset = cursor_col
             .unwrap_or(default_col)
             .min(inner.width.saturating_sub(1));
-        let row_offset = cursor_row.unwrap_or(0).min(inner.height.saturating_sub(1));
         frame.set_cursor_position(Position::new(
             inner.x.saturating_add(col_offset),
             inner.y.saturating_add(row_offset),

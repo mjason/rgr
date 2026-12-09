@@ -100,6 +100,7 @@ pub enum UiNode {
         placeholder: Option<String>,
         cursor_col: Option<u16>,
         cursor_row: Option<u16>,
+        scroll: u16,
         show_cursor: bool,
         props: NodeProps,
     },
@@ -500,12 +501,17 @@ fn parse_input_node(ctx: Context, val: Value, props: NodeProps) -> UiNode {
         .or_else(|| hash_get(ctx, val, c"cursor_col"))
         .and_then(value_as_u16);
     let cursor_row = hash_get(ctx, val, c"cursor_row").and_then(value_as_u16);
+    let scroll = hash_get(ctx, val, c"scroll")
+        .or_else(|| hash_get(ctx, val, c"scroll_y"))
+        .and_then(value_as_u16)
+        .unwrap_or(0);
     let show_cursor = hash_get(ctx, val, c"show_cursor").is_none_or(Value::is_truthy);
     UiNode::Input {
         text,
         placeholder,
         cursor_col,
         cursor_row,
+        scroll,
         show_cursor,
         props,
     }

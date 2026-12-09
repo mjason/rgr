@@ -38,7 +38,15 @@ fn renders_declarative_tree_overlay_and_cjk_display_width() {
                     highlight_symbol: "> ",
                     flex: 1
                   },
-                  { type: :input, title: "Prompt", text: "你好", height: 3 }
+                  {
+                    type: :input,
+                    title: "Prompt",
+                    text: "第一行\n你好",
+                    cursor_row: 1,
+                    cursor: 4,
+                    scroll: 0,
+                    height: 4
+                  }
                 ]
               },
               modal: {
@@ -64,8 +72,8 @@ fn renders_declarative_tree_overlay_and_cjk_display_width() {
         "missing overlay modal in screen:\n{screen}"
     );
     assert!(
-        screen.contains("你好"),
-        "missing CJK input text in screen:\n{screen}"
+        screen.contains("第一行") && screen.contains("你好"),
+        "missing multiline CJK input text in screen:\n{screen}"
     );
 }
 

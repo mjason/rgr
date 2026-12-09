@@ -8,7 +8,7 @@ module Rgr
   # - `:overlay`: `{ type: :overlay, base: node, modal: node, modal_width_pct: 60, modal_height_pct: 40 }`
   # - `:text` / `:paragraph` / `:scroll_text`: `{ type: :paragraph, content: "..." | lines: [...], wrap: true, scroll: 0, align: :left | :center | :right }`
   # - `:list`: `{ type: :list, items: [...], selected: 0, highlight_style: {...}, highlight_symbol: "> " }`
-  # - `:input`: `{ type: :input, text: "...", placeholder: "...", cursor: 0, show_cursor: true }`
+  # - `:input`: `{ type: :input, text: "...", placeholder: "...", cursor: 0, cursor_row: 0, scroll: 0, show_cursor: true }`
   # - `:spacer`: `{ type: :spacer, flex: 1 }`
   #
   # Style hash keys: `fg:`, `bg:` (named color Symbol/String or `"#rrggbb"`),

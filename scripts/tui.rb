@@ -2,19 +2,31 @@
 #
 # Starter declarative Ratatui TUI entrypoint (Thread 1 in `rgr --tui`).
 # Communicates with Thread 2 Agent VM strictly over ACP JSON-RPC 2.0.
+# Supports multi-line prompts (Shift+Enter / Alt+Enter / Ctrl+J for newline, Enter to send).
 
 Rgr::Loop.run do
   client = Rgr::Acp::Client.new
   messages = [
-    [{ text: "rgr ", style: { fg: :cyan, bold: true } }, { text: "TUI ready. Type a prompt, `/eval 1+2`, `/docs`, Esc to cancel, Ctrl-C to quit.", style: { fg: :dark_gray } }]
+    [
+      { text: "rgr ", style: { fg: :cyan, bold: true } },
+      { text: "TUI ready. Enter: send | Shift+Enter / Alt+Enter / Ctrl+J: newline | Esc: cancel | Ctrl-C: quit", style: { fg: :dark_gray } }
+    ]
   ]
   input_buf = +""
   status_text = "Connecting..."
   busy = false
   scroll = 0
   session_id = nil
+  max_input_lines = 6
 
   redraw = lambda do
+    input_lines = input_buf.split("\n", -1)
+    line_count = input_lines.size
+    visible_lines = [[line_count, 1].max, max_input_lines].min
+    input_scroll = line_count > visible_lines ? (line_count - visible_lines) : 0
+    cursor_row = line_count - 1
+    cursor_col = Rgr::Tui.display_width(input_lines.last.to_s)
+
     Rgr::Tui.render({
       type: :vstack,
       children: [
@@ -29,12 +41,14 @@ Rgr::Loop.run do
         },
         {
           type: :input,
-          title: busy ? "Prompt (busy - Esc to cancel)" : "Prompt (Enter to send)",
+          title: busy ? "Prompt (busy - Esc to cancel)" : "Prompt (Enter: send | Shift+Enter / Ctrl+J: newline)",
           border: :rounded,
           text: input_buf,
           placeholder: "Ask the agent or run `/eval ...`",
-          cursor: Rgr::Tui.display_width(input_buf),
-          height: 3
+          cursor: cursor_col,
+          cursor_row: cursor_row,
+          scroll: input_scroll,
+          height: visible_lines + 2
         },
         {
           type: :text,
@@ -52,7 +66,7 @@ Rgr::Loop.run do
     when "agent_message_chunk"
       chunk = upd["content"] ? upd["content"]["text"].to_s : ""
       chunk.split("\n", -1).each_with_index do |part, idx|
-        if idx == 0 && !messages.empty?
+        if idx == 0
           messages << [{ text: "Agent: ", style: { fg: :green, bold: true } }, part]
         else
           messages << part
@@ -93,11 +107,19 @@ Rgr::Loop.run do
         scroll += 1
       elsif code == "backspace"
         input_buf = input_buf[0...-1].to_s unless input_buf.empty?
+      elsif (code == "enter" && (mods.include?(:shift) || mods.include?(:alt))) || (code == "j" && mods.include?(:ctrl))
+        input_buf << "\n"
       elsif code == "enter"
         prompt_text = input_buf.strip
         unless prompt_text.empty? || busy
           input_buf = +""
-          messages << [{ text: "You: ", style: { fg: :cyan, bold: true } }, prompt_text]
+          prompt_text.split("\n", -1).each_with_index do |line, idx|
+            if idx == 0
+              messages << [{ text: "You: ", style: { fg: :cyan, bold: true } }, line]
+            else
+              messages << [{ text: "     ", style: { fg: :dark_gray } }, line]
+            end
+          end
           busy = true
           status_text = "Thinking..."
           redraw.call
@@ -120,7 +142,7 @@ Rgr::Loop.run do
       end
       redraw.call
     when :tui_paste
-      input_buf << ev[:text].to_s.gsub("\r\n", "\n").tr("\n", " ")
+      input_buf << ev[:text].to_s.gsub("\r\n", "\n").tr("\r", "\n")
       redraw.call
     when :tui_resize
       redraw.call

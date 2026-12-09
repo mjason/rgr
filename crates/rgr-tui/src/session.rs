@@ -8,11 +8,13 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use futures_util::StreamExt;
 use ratatui::Terminal;
@@ -23,6 +25,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::render::render_node;
 use crate::tree::UiNode;
+
+static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 
 enum TerminalBackend {
     Live(Terminal<CrosstermBackend<Stdout>>),
@@ -86,6 +90,16 @@ impl TuiSession {
         ) {
             let _ = disable_raw_mode();
             return Err(format!("failed to enter alternate screen: {e}"));
+        }
+
+        if matches!(supports_keyboard_enhancement(), Ok(true))
+            && execute!(
+                out,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )
+            .is_ok()
+        {
+            KEYBOARD_ENHANCED.store(true, Ordering::Release);
         }
 
         install_panic_restore_hook();
@@ -283,9 +297,13 @@ impl Drop for SessionInner {
 }
 
 fn restore_live_terminal() {
+    let mut out = stdout();
+    if KEYBOARD_ENHANCED.swap(false, Ordering::AcqRel) {
+        let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
     let _ = disable_raw_mode();
     let _ = execute!(
-        stdout(),
+        out,
         DisableMouseCapture,
         DisableBracketedPaste,
         LeaveAlternateScreen
