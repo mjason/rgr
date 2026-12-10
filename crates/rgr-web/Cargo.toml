@@ -1,0 +1,24 @@
+[package]
+name = "rgr-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+getrandom = "0.4"
+rgr-acp.workspace = true
+rgr-mruby.workspace = true
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+rgr-rt.workspace = true
+rgr-std.workspace = true
+tokio-tungstenite = "0.29"
+
+[lints]
+workspace = true

@@ -1,0 +1,353 @@
+//! Integration tests for `rgr-web`: Ruby `Rgr::UI::Helper` DSL, token-to-cookie
+//! auth, `Origin` enforcement, and multi-client WebSocket <-> ACP multiplexing.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+
+use futures_util::{SinkExt, StreamExt};
+use rgr_acp::{AcpEndpoint, AcpModule};
+use rgr_mruby::Vm;
+use rgr_rt::RtModule;
+use rgr_std::{HostBridge, StdModule};
+use rgr_web::{BrowserOpen, WebModule, WebServerConfig, start_web_server};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+#[test]
+fn ruby_ui_helper_builds_safe_semantic_web_components_and_dispatches_actions() {
+    let (_client_ep, agent_ep) = AcpEndpoint::in_process_pair();
+    let vm = Vm::new().expect("open mruby VM");
+    vm.mount(&StdModule::new(HostBridge::new()))
+        .expect("mount StdModule");
+    vm.mount(&RtModule).expect("mount RtModule");
+    vm.mount(&AcpModule::new(agent_ep))
+        .expect("mount AcpModule");
+    vm.mount(&WebModule).expect("mount WebModule");
+
+    let out = vm
+        .eval(
+            r#"
+            class DemoView
+              include Rgr::UI::Helper
+
+              def render
+                card(title: "Memory <Safe>", badge: "3d") do
+                  stack(gap: :sm) do
+                    progress(value: 25, max: 100, label: "Ctx")
+                    row(btn("Compact", action: "mem:compact", params: { force: true }, variant: :primary),
+                        btn("Inspect", action: "mem:open", variant: :ghost))
+                    kv_list("Model" => "deepseek-flash", "XSS" => "<script>alert(1)</script>")
+                  end
+                end.to_s
+              end
+            end
+
+            html = DemoView.new.render
+            raise "missing escaped title: #{html}" unless html.include?("Memory &lt;Safe&gt;")
+            raise "unescaped script tag: #{html}" if html.include?("<script>")
+            raise "missing escaped xss: #{html}" unless html.include?("&lt;script&gt;alert(1)&lt;/script&gt;")
+            raise "missing action attr: #{html}" unless html.include?('data-rgr-action="mem:compact"')
+            # Ensure positional children inside row(...) were not duplicated into stack
+            raise "duplicate Compact button: #{html}" unless html.scan("Compact").length == 1
+
+            agent = Rgr::Acp::Agent.new
+            surface = Rgr::UI::Surface.new(agent)
+            called = nil
+            surface.on_action("mem:compact") do |params, sid|
+              called = [params["force"], sid]
+              "done"
+            end
+            surface.render_slot(:sidebar, id: "memory", title: "Memory", order: 10) do |u|
+              u.badge("ready", tone: :success)
+            end
+            snap = surface.snapshot
+            raise "missing sidebar slot: #{snap.inspect}" unless snap["sidebar"].length == 1
+            res = surface.dispatch_action("mem:compact", { "force" => true }, session_id: "s1")
+            raise "bad dispatch: #{res.inspect}" unless res[:ok] && called == [true, "s1"]
+            "ui_dsl_ok"
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("ui_helper test failed:\n{}", e.format_with_backtrace()));
+
+    assert_eq!(out.to_string_lossy().as_deref(), Some("ui_dsl_ok"));
+}
+
+async fn raw_http_request(port: u16, request: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect to local server");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write HTTP request");
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .await
+        .expect("read HTTP response");
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn spawn_fake_agent(agent_ep: AcpEndpoint) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(line) = agent_ep.recv_line().await {
+            let msg: serde_json::Value = serde_json::from_str(&line).expect("valid json");
+            if let Some(id) = msg.get("id") {
+                let method = msg
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "echoMethod": method, "params": msg.get("params") }
+                });
+                let _ = agent_ep.send_line(&resp.to_string());
+                if method == "broadcast/test" {
+                    let notif = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "rgr/ui/toast",
+                        "params": { "message": "hello-all" }
+                    });
+                    let _ = agent_ep.send_line(&notif.to_string());
+                }
+            }
+        }
+    })
+}
+
+fn ws_request(
+    port: u16,
+    token: &str,
+    origin: &str,
+) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    let mut req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    req.headers_mut().insert(
+        "Cookie",
+        format!("rgr_session={token}").parse().expect("header"),
+    );
+    req.headers_mut()
+        .insert("Origin", origin.parse().expect("header"));
+    req
+}
+
+#[tokio::test]
+async fn web_server_enforces_token_cookie_and_origin() {
+    let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
+    let agent_task = spawn_fake_agent(agent_ep);
+    let server = start_web_server(
+        WebServerConfig {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: PathBuf::from("/nonexistent-rgr-web-test-dir"),
+            token_file: None,
+            rotate_token: false,
+            browser_open: BrowserOpen::Never,
+        },
+        client_ep,
+    )
+    .await
+    .expect("start web server");
+    let port = server.addr().port();
+    let token = server.token().as_str().to_owned();
+
+    let unauth = raw_http_request(
+        port,
+        &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(unauth.starts_with("HTTP/1.1 401"), "expected 401: {unauth}");
+
+    let exchange = raw_http_request(
+        port,
+        &format!(
+            "GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        exchange.starts_with("HTTP/1.1 303"),
+        "expected 303: {exchange}"
+    );
+    assert!(exchange.contains("rgr_session=") && exchange.contains("HttpOnly"));
+
+    let page = raw_http_request(
+        port,
+        &format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: rgr_session={token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("<rgr-app"));
+
+    assert!(
+        tokio_tungstenite::connect_async(ws_request(port, &token, "https://evil.example"))
+            .await
+            .is_err(),
+        "cross-origin WS should be rejected"
+    );
+
+    server.shutdown().await.expect("clean shutdown");
+    agent_task.await.expect("agent task exited");
+}
+
+#[tokio::test]
+async fn web_server_multiplexes_concurrent_ws_clients_and_broadcasts() {
+    let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
+    let agent_task = spawn_fake_agent(agent_ep);
+    let server = start_web_server(
+        WebServerConfig {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: PathBuf::from("/nonexistent-rgr-web-test-dir"),
+            token_file: None,
+            rotate_token: false,
+            browser_open: BrowserOpen::Never,
+        },
+        client_ep,
+    )
+    .await
+    .expect("start web server");
+    let port = server.addr().port();
+    let token = server.token().as_str().to_owned();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let (mut ws1, _) = tokio_tungstenite::connect_async(ws_request(port, &token, &origin))
+        .await
+        .expect("connect ws1");
+    let (mut ws2, _) = tokio_tungstenite::connect_async(ws_request(port, &token, &origin))
+        .await
+        .expect("connect ws2");
+
+    ws1.send(Message::Text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"client/one","params":{"n":1}}"#.into(),
+    ))
+    .await
+    .expect("send ws1");
+    ws2.send(Message::Text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"broadcast/test","params":{"n":2}}"#.into(),
+    ))
+    .await
+    .expect("send ws2");
+
+    let mut ws1_frames = Vec::new();
+    let mut ws2_frames = Vec::new();
+    for _ in 0..2 {
+        let t1 = ws1
+            .next()
+            .await
+            .expect("ws1")
+            .expect("ok")
+            .into_text()
+            .expect("txt");
+        ws1_frames.push(serde_json::from_str::<serde_json::Value>(&t1).expect("json"));
+
+        let t2 = ws2
+            .next()
+            .await
+            .expect("ws2")
+            .expect("ok")
+            .into_text()
+            .expect("txt");
+        ws2_frames.push(serde_json::from_str::<serde_json::Value>(&t2).expect("json"));
+    }
+
+    assert!(
+        ws1_frames
+            .iter()
+            .any(|m| m["id"] == 1 && m["result"]["echoMethod"] == "client/one"),
+        "ws1 frames: {ws1_frames:?}"
+    );
+    assert!(
+        ws1_frames
+            .iter()
+            .any(|m| m["method"] == "rgr/ui/toast" && m["params"]["message"] == "hello-all"),
+        "ws1 frames: {ws1_frames:?}"
+    );
+    assert!(
+        ws2_frames
+            .iter()
+            .any(|m| m["id"] == 1 && m["result"]["echoMethod"] == "broadcast/test"),
+        "ws2 frames: {ws2_frames:?}"
+    );
+    assert!(
+        ws2_frames
+            .iter()
+            .any(|m| m["method"] == "rgr/ui/toast" && m["params"]["message"] == "hello-all"),
+        "ws2 frames: {ws2_frames:?}"
+    );
+
+    server.shutdown().await.expect("clean shutdown");
+    agent_task.await.expect("agent task exited");
+}
+
+#[tokio::test]
+async fn web_server_lan_mode_allows_same_host_origin_and_blocks_cross_site() {
+    let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
+    let agent_task = spawn_fake_agent(agent_ep);
+    let server = start_web_server(
+        WebServerConfig {
+            host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+            web_dir: PathBuf::from("/nonexistent-rgr-web-test-dir"),
+            token_file: None,
+            rotate_token: false,
+            browser_open: BrowserOpen::Never,
+        },
+        client_ep,
+    )
+    .await
+    .expect("start LAN web server");
+    let port = server.addr().port();
+    let token = server.token().as_str().to_owned();
+
+    // Same-host LAN Origin (matching Host header) must succeed
+    let mut lan_req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    lan_req.headers_mut().insert(
+        "Host",
+        format!("192.168.1.50:{port}").parse().expect("host"),
+    );
+    lan_req.headers_mut().insert(
+        "Origin",
+        format!("http://192.168.1.50:{port}")
+            .parse()
+            .expect("origin"),
+    );
+    lan_req.headers_mut().insert(
+        "Cookie",
+        format!("rgr_session={token}").parse().expect("cookie"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(lan_req)
+        .await
+        .expect("same-host LAN WS should succeed");
+    ws.send(Message::Text(
+        r#"{"jsonrpc":"2.0","id":7,"method":"lan/ping","params":{}}"#.into(),
+    ))
+    .await
+    .expect("send ping");
+    let reply = ws
+        .next()
+        .await
+        .expect("reply")
+        .expect("ok")
+        .into_text()
+        .expect("text");
+    assert!(reply.contains("lan/ping"), "unexpected reply: {reply}");
+
+    // Cross-site Origin must still be rejected even in LAN mode
+    assert!(
+        tokio_tungstenite::connect_async(ws_request(port, &token, "https://evil.example"))
+            .await
+            .is_err(),
+        "cross-site WS must remain blocked in LAN mode"
+    );
+
+    server.shutdown().await.expect("clean shutdown");
+    agent_task.await.expect("agent task exited");
+}

@@ -1,0 +1,79 @@
+//! Embedded Rails-style `Rgr::Agent::Base` RSI kernel mounted into the mruby VM
+//! and registered into `Rgr::Source` + `Rgr::Docs`.
+
+use std::ffi::CStr;
+
+use rgr_mruby::{Context, HostModule, RuntimeError};
+use rgr_std::{register_doc, register_source};
+
+/// RBS API signatures for `Rgr::Agent` and `Rgr::Agent::Base`.
+pub(crate) const AGENT_RBS: &str = include_str!("../sig/agent.rbs");
+
+/// Minimal fallback entry used if a project's `.rgr/agent.rb` fails on cold boot
+/// with no previous working backup to roll back to.
+pub(crate) const FALLBACK_ENTRY: &str = "Rgr::Agent.load_patches!\nRgr::Agent::Base.run!\n";
+
+struct EmbeddedModule {
+    source_name: &'static str,
+    eval_name: &'static CStr,
+    source: &'static str,
+}
+
+const AGENT_MODULES: &[EmbeddedModule] = &[
+    EmbeddedModule {
+        source_name: "agent/config",
+        eval_name: c"<rgr-agent>/config.rb",
+        source: include_str!("../mrblib/agent/config.rb"),
+    },
+    EmbeddedModule {
+        source_name: "agent/shell_env",
+        eval_name: c"<rgr-agent>/shell_env.rb",
+        source: include_str!("../mrblib/agent/shell_env.rb"),
+    },
+    EmbeddedModule {
+        source_name: "agent/memory",
+        eval_name: c"<rgr-agent>/memory.rb",
+        source: include_str!("../mrblib/agent/memory.rb"),
+    },
+    EmbeddedModule {
+        source_name: "agent/deepseek",
+        eval_name: c"<rgr-agent>/deepseek.rb",
+        source: include_str!("../mrblib/agent/deepseek.rb"),
+    },
+    EmbeddedModule {
+        source_name: "agent/prompt",
+        eval_name: c"<rgr-agent>/prompt.rb",
+        source: include_str!("../mrblib/agent/prompt.rb"),
+    },
+    EmbeddedModule {
+        source_name: "agent/session",
+        eval_name: c"<rgr-agent>/session.rb",
+        source: include_str!("../mrblib/agent/session.rb"),
+    },
+    EmbeddedModule {
+        source_name: "agent/ui",
+        eval_name: c"<rgr-agent>/ui.rb",
+        source: include_str!("../mrblib/agent/ui.rb"),
+    },
+    EmbeddedModule {
+        source_name: "agent/base",
+        eval_name: c"<rgr-agent>/base.rb",
+        source: include_str!("../mrblib/agent/base.rb"),
+    },
+];
+
+/// Rust host module mounting the built-in `Rgr::Agent` kernel into an embedded
+/// mruby VM and exposing every kernel file via `Rgr::Source`.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct AgentKernelModule;
+
+impl HostModule for AgentKernelModule {
+    fn mount(&self, ctx: Context) -> Result<(), RuntimeError> {
+        for module in AGENT_MODULES {
+            ctx.eval_named(module.source.as_bytes(), module.eval_name)?;
+            register_source(ctx, module.source_name, module.source)?;
+        }
+        register_doc(ctx, "agent", AGENT_RBS)?;
+        Ok(())
+    }
+}

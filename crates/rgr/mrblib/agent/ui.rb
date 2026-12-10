@@ -1,0 +1,328 @@
+# frozen_string_literal: true
+#
+# Default Rails-style Ruby UI panels (`Rgr::UI::Helper`) for `Rgr::Agent::Base`.
+# Subclasses can override any method with `super` or register additional panels
+# declaratively via `slot`, `action`, and `every` macros on `Rgr::Agent::Base`.
+
+module Rgr
+  module Agent
+    module DefaultUI
+      def inspector_tabs(active)
+        row(gap: :xs) do
+          btn("Memory", action: "memory:inspect", variant: active == :memory ? :primary : :ghost, size: :xs)
+          btn("Shell Env", action: "env:inspect", variant: active == :env ? :primary : :ghost, size: :xs)
+          btn("RSI Libs", action: "libs:inspect", variant: active == :libs ? :primary : :ghost, size: :xs)
+          btn("Kernel", action: "source:inspect", variant: active == :source ? :primary : :ghost, size: :xs)
+        end
+      end
+
+      def setup_ui
+        @ui.on_emit_card do |sid, html, title|
+          @sessions[sid]&.record_event("ui_card", html: html, title: title)
+        end
+        refresh_workspace_slot(nil, notify: false)
+
+        @ui.on_action("memory:inspect") { |_params, sid| render_memory_inspector(sid) }
+        @ui.on_action("memory:compact") { |_params, sid| handle_ui_compact(sid) }
+        @ui.on_action("env:inspect") { |_params, sid| render_env_inspector(sid) }
+        @ui.on_action("libs:inspect") { |_params, _sid| render_libs_inspector }
+        @ui.on_action("libs:view") { |params, _sid| render_lib_file_inspector(params) }
+        @ui.on_action("patches:view") { |params, _sid| render_patch_file_inspector(params) }
+        @ui.on_action("source:inspect") { |_params, _sid| render_source_inspector }
+        @ui.on_action("source:view") { |params, _sid| render_source_module_inspector(params) }
+
+        @ui.on_action("agent:reboot") do |_params, _sid|
+          msg = schedule_reboot(note: "UI reboot button")
+          @ui.toast(msg, level: :info)
+          trigger_deferred_reboot_if_pending
+          "rebooting"
+        end
+
+        # Register declarative `action` handlers declared on the subclass
+        self.class.registered_actions.each do |act_name, blk|
+          @ui.on_action(act_name) { |params, sid| instance_exec(params, sid, &blk) }
+        end
+      end
+
+      def refresh_workspace_slot(session = nil, notify: true)
+        sess = session || current_session
+        st = build_status_hash(sess)
+        used = st["promptTokens"].to_i > 0 ? st["promptTokens"].to_i : st["estimatedTokens"].to_i
+        pct = st["usagePercent"].to_f
+        cache_hit = st["cacheHitTokens"].to_i
+        branch = st["gitBranch"]
+        daily_count = @memory.list_daily_files.length
+        lib_dir = Rgr::Agent.lib_dir
+        patches_dir = Rgr::Agent.patches_dir
+        libs_count = File.directory?(lib_dir) ? Dir.glob("**/*.rb", base: lib_dir).length : 0
+        patches_count = File.directory?(patches_dir) ? Dir.glob("*.rb", base: patches_dir).length : 0
+        rsi_total = libs_count + patches_count
+
+        @ui.render_slot(:sidebar, id: "workspace_nav", title: "Workspace", order: 10, notify: notify) do
+          section(title: "Workspace") do
+            nav_item("Memory", action: "memory:inspect", icon: :layers, badge: daily_count > 0 ? "#{daily_count}d" : nil)
+            nav_item("Shell Env", action: "env:inspect", icon: :terminal, badge: branch)
+            nav_item("RSI Extensions", action: "libs:inspect", icon: :package, badge: rsi_total > 0 ? rsi_total.to_s : nil)
+            nav_item("Compact Context", action: "memory:compact", icon: :sparkles)
+          end
+        end
+
+        @ui.render_slot(:sidebar_footer, id: "runtime_footer", title: "Runtime", order: 10, notify: notify) do
+          card(compact: true) do
+            stack(gap: :xs) do
+              progress(
+                value: used,
+                max: st["contextWindow"].to_i,
+                label: "Context",
+                tone: pct >= 60 ? :warn : :info
+              )
+              kv_list(
+                "Model" => st["model"],
+                "Cache" => cache_hit > 0 ? "#{cache_hit} tok" : "0",
+                "Boot" => "##{st['bootCount']}"
+              )
+            end
+          end
+        end
+
+        # Render declarative `slot` blocks registered on the subclass
+        self.class.registered_slots.each do |spec|
+          @ui.render_slot(
+            spec[:slot],
+            id: spec[:id],
+            title: spec[:title],
+            order: spec[:order],
+            notify: notify
+          ) do
+            instance_exec(sess, &spec[:block])
+          end
+        end
+      end
+
+      def render_memory_inspector(sid)
+        sess = current_session(sid)
+        mem = @memory.status(sess ? sess.messages : [], last_usage: sess&.last_usage)
+        ltm = @memory.read_long_term
+        daily = @memory.list_daily_files
+
+        @ui.open_inspector(title: "RSI Memory") do
+          stack(gap: :md) do
+            inspector_tabs(:memory)
+            card(title: "Context Budget", badge: "#{mem[:usage_percent]}%", badge_tone: mem[:usage_percent] >= 60 ? :warn : :info) do
+              stack(gap: :sm) do
+                progress(
+                  value: mem[:last_prompt_tokens] || mem[:estimated_tokens],
+                  max: mem[:context_window],
+                  label: "1M Window Usage",
+                  tone: mem[:usage_percent] >= 60 ? :warn : :info
+                )
+                kv_list(
+                  "Messages" => mem[:messages_count],
+                  "Estimated" => mem[:estimated_tokens],
+                  "Last Prompt" => mem[:last_prompt_tokens] || "-",
+                  "Cache Hit" => mem[:cache_hit_tokens] || 0,
+                  "Auto-Compact" => "#{(mem[:compact_ratio] * 100).round}% (#{mem[:compact_threshold]})"
+                )
+                row(gap: :xs) do
+                  btn("Compact Now", action: "memory:compact", variant: :primary)
+                  btn("Refresh", action: "memory:inspect", variant: :ghost)
+                end
+              end
+            end
+
+            card(title: "MEMORY.md", subtitle: "Durable project & user facts", badge: mem[:long_term_exists] ? "active" : "empty") do
+              if ltm.empty?
+                markdown_block("No durable memory yet. Call `remember!(fact)` or click **Compact Now** to distill key context.")
+              else
+                markdown_block(ltm)
+              end
+            end
+
+            card(title: "Daily Logs", subtitle: "Auto-pruned after #{mem[:retention_days]} days", badge: daily.length.to_s) do
+              if daily.empty?
+                text("No daily logs yet.", muted: true)
+              else
+                stack(gap: :xs) do
+                  daily.reverse.each do |fname|
+                    content = File.read(File.join(Rgr::Agent.daily_dir, fname)).to_s
+                    details(fname, id: "daily-#{fname}") do
+                      markdown_block(content)
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+        "ok"
+      end
+
+      def handle_ui_compact(sid)
+        sess = current_session(sid)
+        unless sess
+          @ui.toast("No active session to compact", level: :warn)
+          return "no_session"
+        end
+        res = @memory.compact!(sess.messages, reason: "UI compact button", async: true)
+        if res[:compacted]
+          sess.last_usage = nil
+          summary = "Memory compacted: #{res[:before_messages]} -> #{res[:after_messages]} msgs (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
+          sess.record_event("compaction", summary: summary)
+          @agent.send_update(sess.id, { sessionUpdate: "compaction", summary: summary })
+          @ui.toast(summary, level: :success)
+          refresh_workspace_slot(sess)
+          @agent.notify("rgr/status/update", build_status_hash(sess))
+        else
+          @ui.toast("Compaction skipped: #{res[:reason]}", level: :warn)
+        end
+        res
+      end
+
+      def render_env_inspector(sid)
+        sess = current_session(sid)
+        info = ShellEnv.snapshot(sess ? sess.cwd : Dir.pwd, refresh: true)
+        @ui.open_inspector(title: "Shell Environment") do
+          stack(gap: :md) do
+            inspector_tabs(:env)
+            card(title: "Host Runtime", badge: info[:git] ? info[:git][:branch] : nil) do
+              kv_list(
+                "OS / Arch" => info[:os],
+                "Shell" => info[:shell],
+                "User" => info[:user],
+                "CWD" => info[:cwd],
+                "Git Changes" => info[:git] ? "#{info[:git][:dirty_count]} files" : "n/a"
+              )
+            end
+            card(title: "Detected CLI Tools", badge: info[:tools].length.to_s) do
+              row(gap: :xs) do
+                info[:tools].each { |t| badge(t, tone: :neutral) }
+              end
+            end
+            unless info[:project_markers].empty?
+              card(title: "Project Markers") do
+                row(gap: :xs) do
+                  info[:project_markers].each { |m| badge(m, tone: :info) }
+                end
+              end
+            end
+          end
+        end
+        "ok"
+      end
+
+      def render_libs_inspector
+        lib_dir = Rgr::Agent.lib_dir
+        patches_dir = Rgr::Agent.patches_dir
+        lib_files = File.directory?(lib_dir) ? Dir.glob("**/*.rb", base: lib_dir).sort : []
+        patch_files = File.directory?(patches_dir) ? Dir.glob("*.rb", base: patches_dir).sort : []
+        err_map = {}
+        Rgr::Agent.patch_errors.each { |pe| err_map[pe[:file]] = pe[:error] }
+
+        @ui.open_inspector(title: "RSI Extensions (.rgr)") do
+          stack(gap: :md) do
+            inspector_tabs(:libs)
+
+            card(title: "Auto-Loaded Patches (.rgr/patches)", badge: patch_files.length.to_s, compact: true) do
+              if patch_files.empty?
+                text("Drop Ruby patches reopening `Agent` under `.rgr/patches/*.rb` to evolve behavior on every boot.", muted: true)
+              else
+                stack(gap: :xs) do
+                  patch_files.each do |rel|
+                    full = File.join(patches_dir, rel)
+                    lines_n = File.file?(full) ? File.readlines(full).length : 0
+                    label_badge = err_map[rel] ? "ERR" : "#{lines_n}L"
+                    nav_item(rel, action: "patches:view", params: { file: rel }, icon: :file, badge: label_badge)
+                  end
+                end
+              end
+            end
+
+            card(title: "Libraries (.rgr/lib)", badge: lib_files.length.to_s, compact: true) do
+              if lib_files.empty?
+                text("Reusable Ruby tools saved under `.rgr/lib/*.rb` will appear here automatically.", muted: true)
+              else
+                stack(gap: :xs) do
+                  lib_files.each do |rel|
+                    full = File.join(lib_dir, rel)
+                    lines_n = File.file?(full) ? File.readlines(full).length : 0
+                    nav_item(rel, action: "libs:view", params: { file: rel }, icon: :file, badge: "#{lines_n}L")
+                  end
+                end
+              end
+            end
+          end
+        end
+        "ok"
+      end
+
+      def render_lib_file_inspector(params)
+        render_project_ruby_file(Rgr::Agent.lib_dir, ".rgr/lib", params["file"].to_s)
+      end
+
+      def render_patch_file_inspector(params)
+        render_project_ruby_file(Rgr::Agent.patches_dir, ".rgr/patches", params["file"].to_s)
+      end
+
+      def render_project_ruby_file(base_dir, display_prefix, rel)
+        if rel.empty? || rel.include?("..") || rel.start_with?("/")
+          @ui.toast("Invalid file path", level: :danger)
+          return "invalid"
+        end
+        full = File.join(base_dir, rel)
+        unless File.file?(full)
+          @ui.toast("File not found: #{rel}", level: :warn)
+          return "missing"
+        end
+        src = File.read(full)
+        @ui.open_inspector(title: "#{display_prefix}/#{rel}") do
+          stack(gap: :sm) do
+            inspector_tabs(:libs)
+            row(justify: :between) do
+              btn("← All Extensions", action: "libs:inspect", variant: :ghost, size: :xs)
+              badge("#{src.lines.length} lines", tone: :neutral)
+            end
+            code_block(src, lang: "ruby")
+          end
+        end
+        "ok"
+      end
+
+      def render_source_inspector
+        mods = Rgr::Source.summary
+        @ui.open_inspector(title: "Built-in Kernel Source") do
+          stack(gap: :md) do
+            inspector_tabs(:source)
+            card(title: "Embedded Ruby Modules", badge: mods.length.to_s, compact: true) do
+              stack(gap: :xs) do
+                mods.each do |m|
+                  nav_item(m[:name], action: "source:view", params: { name: m[:name] }, icon: :file, badge: "#{m[:lines]}L")
+                end
+              end
+            end
+          end
+        end
+        "ok"
+      end
+
+      def render_source_module_inspector(params)
+        name = params["name"].to_s
+        src = Rgr::Source.read(name)
+        unless src
+          @ui.toast("Unknown module: #{name}", level: :warn)
+          return "missing"
+        end
+        @ui.open_inspector(title: "kernel://#{name}.rb") do
+          stack(gap: :sm) do
+            inspector_tabs(:source)
+            row(justify: :between) do
+              btn("← All Modules", action: "source:inspect", variant: :ghost, size: :xs)
+              badge("#{src.lines.length} lines", tone: :neutral)
+            end
+            code_block(src, lang: "ruby")
+          end
+        end
+        "ok"
+      end
+    end
+  end
+end

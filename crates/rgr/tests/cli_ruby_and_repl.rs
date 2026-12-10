@@ -145,7 +145,7 @@ fn cli_irb_repl_evaluates_multiline_persists_locals_and_underscore() {
 }
 
 #[test]
-fn cli_rejects_conflicting_acp_eval_and_supports_tui_help() {
+fn cli_rejects_conflicting_acp_eval_and_supports_web_help() {
     let conflict = Command::new(rgr_bin())
         .args(["--acp", "-e", "puts 1"])
         .output()
@@ -158,9 +158,9 @@ fn cli_rejects_conflicting_acp_eval_and_supports_tui_help() {
     );
 
     let help = Command::new(rgr_bin())
-        .args(["--tui", "--help"])
+        .args(["web", "--help"])
         .output()
-        .expect("run rgr --tui --help");
+        .expect("run rgr web --help");
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
 }

@@ -4,5 +4,7 @@
 *.swp
 .DS_Store
 .rgr/.env
+.rgr/.web_token
 .rgr/*.failed
 .rgr/memory/daily/
+.rgr/sessions/

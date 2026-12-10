@@ -3,8 +3,8 @@
 //!
 //! Mount [`AcpModule`] onto either:
 //! - an Agent VM (backed by [`AcpEndpoint::stdio`] for `rgr --acp`, or the
-//!   agent side of [`AcpEndpoint::in_process_pair`]), or
-//! - a TUI Client VM (backed by the client side of [`AcpEndpoint::in_process_pair`]).
+//!   agent side of [`AcpEndpoint::in_process_pair`] for `rgr web`), or
+//! - an in-process ACP client (backed by the client side of [`AcpEndpoint::in_process_pair`]).
 
 mod transport;
 
@@ -12,7 +12,8 @@ use rgr_mruby::{Context, HostModule, RuntimeError, Value, args, drop_boxed_data,
 
 pub use crate::transport::AcpEndpoint;
 
-const ACP_RB_SOURCE: &str = include_str!("../mrblib/acp.rb");
+/// Embedded Ruby source for `Rgr::Acp`.
+pub const ACP_RB_SOURCE: &str = include_str!("../mrblib/acp.rb");
 
 /// RBS signature text for `rgr-acp`.
 pub const ACP_RBS: &str = include_str!("../sig/acp.rbs");
@@ -40,9 +41,10 @@ impl AcpModule {
 }
 
 fn get_endpoint(ctx: Context) -> Option<AcpEndpoint> {
-    let rgr = ctx.module_get(c"Rgr");
-    let acp = rgr.module_get(c"Acp");
-    let native = acp.module_get(c"Native");
+    let native = ctx
+        .module_get(c"Rgr")?
+        .module_get(c"Acp")?
+        .module_get(c"Native")?;
     let inst = native.const_get(c"ENDPOINT")?;
     // SAFETY: `ENDPOINT` is always allocated with `EndpointHolder` and `ENDPOINT_DATA_TYPE`.
     unsafe {
@@ -52,9 +54,11 @@ fn get_endpoint(ctx: Context) -> Option<AcpEndpoint> {
 }
 
 fn raise_acp_error(ctx: Context, msg: String) -> ! {
-    let rgr = ctx.module_get(c"Rgr");
-    let acp = rgr.module_get(c"Acp");
-    let err_cls = acp.class_get(c"Error");
+    let err_cls = ctx
+        .module_get(c"Rgr")
+        .and_then(|rgr| rgr.module_get(c"Acp"))
+        .and_then(|acp| acp.class_get(c"Error"))
+        .unwrap_or_else(|| ctx.standard_error_class());
     ctx.raise_owned(err_cls, msg)
 }
 

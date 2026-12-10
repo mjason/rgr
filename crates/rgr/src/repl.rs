@@ -65,7 +65,7 @@ fn process_line(repl: &mut ReplSession<'_>, buffer: &mut String, line: &str) -> 
 /// # Errors
 /// Returns an error string if initializing the REPL compile context or line
 /// editor fails.
-pub fn run_repl(vm: &mut Vm) -> Result<(), String> {
+pub(crate) fn run_repl(vm: &mut Vm) -> Result<(), String> {
     if io::stdin().is_terminal() {
         run_interactive(vm)
     } else {

@@ -1,0 +1,67 @@
+# RBS signatures for the built-in Rails-style `Rgr::Agent::Base` RSI kernel.
+
+module Rgr
+  module Agent
+    MAX_TOOL_OUTPUT_BYTES: Integer
+    CODE_EVAL_TOOL: Hash[Symbol, untyped]
+
+    def self.entry_file: () -> String
+    def self.rgr_dir: () -> String
+    def self.env_file: () -> String
+    def self.memory_dir: () -> String
+    def self.daily_dir: () -> String
+    def self.long_term_memory_file: () -> String
+    def self.sessions_dir: () -> String
+    def self.lib_dir: () -> String
+    def self.patches_dir: () -> String
+    def self.loaded_patches: () -> Array[{ file: String, path: String }]
+    def self.patch_errors: () -> Array[{ file: String, path: String, error: String, backtrace: Array[String] }]
+    def self.load_patches!: (?String dir) -> Array[{ file: String, path: String }]
+    def self.truncate_output: (String str) -> String
+    def self.build_system_prompt: (cwd: String, boot_count: Integer, last_boot_error: untyped, memory: Memory) -> String
+
+    # Rails-style base class inherited by `.rgr/agent.rb` (`class Agent < Rgr::Agent::Base`).
+    class Base
+      include Rgr::UI::Helper
+
+      attr_reader config: Config
+      attr_reader llm: DeepSeekClient
+      attr_reader memory: Memory
+      attr_reader acp_agent: Rgr::Acp::Agent
+      attr_reader ui: Rgr::UI::Surface
+      attr_reader sessions: Hash[String, Session]
+
+      # --- Class-level declarative metaprogramming DSL ---
+      def self.command: (String name, ?desc: String?) { (String args, String sid, Session session) -> untyped } -> untyped
+      def self.action: (String name) { (Hash[String, untyped] params, String? sid) -> untyped } -> untyped
+      def self.slot: (Symbol slot_name, id: String, ?title: String?, ?order: Integer) { (Session? session) -> untyped } -> untyped
+      def self.every: (Integer interval_ms, ?name: String?, ?immediate: bool) { (Rgr::Loop::TimerHandle timer) -> untyped } -> untyped
+      def self.before_turn: (?Symbol? method_name) ?{ (String sid, Session session, String text) -> untyped } -> untyped
+      def self.after_turn: (?Symbol? method_name) ?{ (String sid, Session session, String text, String stop_reason) -> untyped } -> untyped
+      def self.before_tool_eval: (?Symbol? method_name) ?{ (String sid, Session session, String code) -> untyped } -> untyped
+      def self.after_tool_eval: (?Symbol? method_name) ?{ (String sid, Session session, String code, String output, bool ok) -> untyped } -> untyped
+      def self.eval_helper: (Symbol name) { (*untyped args) -> untyped } -> untyped
+      def self.prompt_section: (?String? title) { (Session session) -> String? } -> untyped
+      def self.run!: () -> void
+
+      # --- Overridable lifecycle hooks (call `super` in subclass) ---
+      def build_config: () -> Config
+      def build_llm: (Config config) -> DeepSeekClient
+      def build_memory: (config: Config, llm: DeepSeekClient) -> Memory
+      def setup_ui: () -> void
+      def setup_timers: () -> void
+      def setup_eval_scope: (Object scope, Session session) -> void
+      def extra_system_prompt: (session: Session) -> String?
+      def build_system_prompt: (session: Session) -> String
+      def refresh_workspace_slot: (?Session? session, ?notify: bool) -> void
+      def handle_slash_command: (String sid, Session session, String text, Rgr::CancelToken? cancel) -> String
+      def handle_llm_turn: (String sid, Session session, String text, Rgr::CancelToken cancel) -> String
+      def run_code_eval: (String sid, Session session, String call_id, String code, Integer timeout_ms, ?cancel: Rgr::CancelToken?) -> [String, bool]
+      def emit_text: (String sid, Session session, String chunk) -> nil
+      def emit_thought: (String sid, Session session, String chunk) -> nil
+      def current_session: (?String? sid) -> Session?
+      def schedule_reboot: (?note: String?, ?entry: String?) -> String
+      def serve: () -> void
+    end
+  end
+end

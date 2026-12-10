@@ -140,6 +140,7 @@ module Rgr
       def spawn(cmd, args: nil, shell: nil, cwd: nil, env: nil, stdin: nil,
                 timeout_ms: nil, max_output_bytes: nil, cancel: nil)
         raise Rgr::Exec::Error, "Rgr::Exec.spawn must be called inside Rgr::Loop.run { ... }" unless Rgr::Loop.running?
+        cancel ||= Rgr::Loop.current_cancel
         raise Rgr::Loop::CancelledError, "exec cancelled before start" if cancel && cancel.cancelled?
 
         spec = build_spec(cmd, args: args, shell: shell, cwd: cwd, env: env,
@@ -160,6 +161,7 @@ module Rgr
                           stdin: stdin, timeout_ms: timeout_ms, max_output_bytes: max_output_bytes)
 
         if defined?(Rgr::Loop) && Rgr::Loop.running?
+          cancel ||= Rgr::Loop.current_cancel
           raise Rgr::Loop::CancelledError, "exec cancelled before start" if cancel && cancel.cancelled?
           pair = Native.spawn_async(spec, false)
           task_id = pair[0]

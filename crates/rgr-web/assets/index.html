@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>rgr — RSI Agent</title>
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('rgr-theme');
+        var dark = saved === 'dark' || (!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        if (dark) document.documentElement.setAttribute('data-theme', 'dark');
+      } catch (_) {}
+    })();
+  </script>
+  <script type="importmap">
+  {
+    "imports": {
+      "rgr/store": "/assets/js/store.js",
+      "rgr/element": "/assets/js/element.js",
+      "rgr/markdown": "/assets/js/markdown.js",
+      "rgr/syntax": "/assets/js/syntax.js",
+      "rgr/acp": "/assets/js/acp.js",
+      "rgr/ui": "/assets/js/ui.js",
+      "rgr/components": "/assets/js/components.js"
+    }
+  }
+  </script>
+  <link rel="stylesheet" href="/assets/tokens.css">
+  <link rel="stylesheet" href="/assets/layout.css">
+  <link rel="stylesheet" href="/assets/components.css">
+  <link rel="stylesheet" href="/custom.css">
+</head>
+<body>
+  <rgr-app id="app"></rgr-app>
+  <div id="rgr-toast-layer" class="rgr-toast-layer" aria-live="polite"></div>
+  <script type="module" src="/assets/js/app.js"></script>
+</body>
+</html>

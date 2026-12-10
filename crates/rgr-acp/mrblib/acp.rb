@@ -410,7 +410,7 @@ module Rgr
         @connection.start
       end
 
-      def initialize_agent(client_info: { name: "rgr-tui", version: Rgr::VERSION }, capabilities: {})
+      def initialize_agent(client_info: { name: "rgr-client", version: Rgr::VERSION }, capabilities: {})
         @connection.request("initialize", {
           protocolVersion: PROTOCOL_VERSION,
           clientInfo: client_info,

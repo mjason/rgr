@@ -1,0 +1,62 @@
+# RBS type signatures for `rgr-web` (`Rgr::UI`, `Rgr::UI::Helper`, `Rgr::UI::Surface`).
+
+module Rgr
+  module UI
+    def self.escape_html: (untyped str) -> String
+    def self.html_safe: (String | SafeHtml str) -> SafeHtml
+
+    class SafeHtml
+      attr_reader raw: String
+      def initialize: (untyped raw) -> void
+      def to_s: () -> String
+      def html_safe?: () -> true
+      def empty?: () -> bool
+      def +: (String | SafeHtml other) -> SafeHtml
+    end
+
+    # Rails-style declarative HTML & Web Components builder helpers.
+    module Helper
+      def h: (untyped str) -> String
+      def raw: (String | SafeHtml str) -> SafeHtml
+      def capture: () { () -> untyped } -> SafeHtml
+      def fragment: () { () -> untyped } -> SafeHtml
+      def tag: (Symbol | String name, *untyped children, **untyped attrs) ?{ () -> untyped } -> SafeHtml
+      def stack: (*untyped children, ?gap: Symbol | String, **untyped attrs) ?{ () -> untyped } -> SafeHtml
+      def row: (*untyped children, ?gap: Symbol | String, ?align: Symbol | String, ?justify: Symbol | String | nil, ?wrap: bool, **untyped attrs) ?{ () -> untyped } -> SafeHtml
+      def card: (?title: String?, ?subtitle: String?, ?badge: String?, ?compact: bool, **untyped attrs) ?{ () -> untyped } -> SafeHtml
+      def badge: (untyped text, ?tone: Symbol | String, **untyped attrs) -> SafeHtml
+      def btn: (untyped label, ?action: String?, ?params: Hash[untyped, untyped]?, ?variant: Symbol | String, ?size: Symbol | String, ?type: Symbol | String, ?disabled: bool, **untyped attrs) -> SafeHtml
+      def kv_list: (Hash[untyped, untyped] pairs) -> SafeHtml
+      def progress: (value: Numeric, ?max: Numeric, ?label: String?, ?tone: Symbol | String, **untyped attrs) -> SafeHtml
+      def table: (headers: Array[untyped]?, rows: Array[Array[untyped]], **untyped attrs) -> SafeHtml
+      def details: (untyped summary, ?open: bool, **untyped attrs) ?{ () -> untyped } -> SafeHtml
+      def code_block: (untyped source, ?lang: String, **untyped attrs) -> SafeHtml
+      def markdown_block: (untyped md_text, **untyped attrs) -> SafeHtml
+      def form: (action: String, **untyped attrs) { () -> untyped } -> SafeHtml
+      def text_field: (String | Symbol name, ?value: String, ?label: String?, ?placeholder: String, **untyped attrs) -> SafeHtml
+      def select_field: (String | Symbol name, options: Array[untyped], ?selected: untyped, ?label: String?, **untyped attrs) -> SafeHtml
+      def section: (title: String, **untyped attrs) { () -> untyped } -> SafeHtml
+      def nav_item: (untyped label, action: String, ?icon: Symbol | String | nil, ?badge: untyped, ?tone: Symbol | String, ?params: Hash[untyped, untyped]?, **untyped attrs) -> SafeHtml
+      def text: (untyped str, ?muted: bool, ?mono: bool, **untyped attrs) -> SafeHtml
+      def divider: () -> SafeHtml
+    end
+
+    # Server-side UI controller bridging Ruby DSL slot updates & action callbacks over ACP WebSocket.
+    class Surface
+      include Helper
+
+      attr_reader slots: Hash[String, Hash[String, Hash[String, untyped]]]
+
+      def initialize: (Rgr::Acp::Agent agent) -> void
+      def on_action: (String | Symbol name) { (Hash[String, untyped] params, String? session_id) -> untyped } -> self
+      def dispatch_action: (String | Symbol action_name, ?Hash[String, untyped] params, ?session_id: String?) -> Hash[Symbol, untyped]
+      def render_slot: (Symbol | String area, id: String | Symbol, ?html: SafeHtml | String | nil, ?title: String?, ?order: Integer, ?notify: bool) ?{ () -> untyped } -> Hash[String, untyped]
+      def clear_slot: (Symbol | String area, id: String | Symbol) -> nil
+      def open_inspector: (title: String, ?html: SafeHtml | String | nil) ?{ () -> untyped } -> nil
+      def close_inspector: () -> nil
+      def toast: (untyped message, ?level: Symbol | String) -> nil
+      def emit_card: (String session_id, ?SafeHtml | String | nil html, ?title: String?) ?{ () -> untyped } -> nil
+      def snapshot: () -> Hash[String, Array[Hash[String, untyped]]]
+    end
+  end
+end

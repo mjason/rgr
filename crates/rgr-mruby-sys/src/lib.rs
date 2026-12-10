@@ -276,6 +276,16 @@ unsafe extern "C" {
 
     pub fn rgr_mrb_object_class(mrb: *mut mrb_state) -> *mut RClass;
     pub fn rgr_mrb_standard_error_class(mrb: *mut mrb_state) -> *mut RClass;
+    pub fn rgr_mrb_try_class_get_under(
+        mrb: *mut mrb_state,
+        outer: *mut RClass,
+        name: *const c_char,
+    ) -> *mut RClass;
+    pub fn rgr_mrb_try_module_get_under(
+        mrb: *mut mrb_state,
+        outer: *mut RClass,
+        name: *const c_char,
+    ) -> *mut RClass;
     pub fn rgr_mrb_gc_arena_save(mrb: *mut mrb_state) -> c_int;
     pub fn rgr_mrb_gc_arena_restore(mrb: *mut mrb_state, idx: c_int);
 

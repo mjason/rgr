@@ -4,7 +4,7 @@
 //! [`HostModule`] to bind native functions and classes into the VM via
 //! [`Context`].
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -313,20 +313,22 @@ impl ModuleHandle {
         cls
     }
 
-    /// Look up an existing nested class under this module/class.
+    /// Look up an existing nested class under this module/class without risking a C `longjmp`.
     #[must_use]
-    pub fn class_get(self, name: &CStr) -> Self {
+    pub fn class_get(self, name: &CStr) -> Option<Self> {
         // SAFETY: Valid VM and outer `RClass` pointers; `name` is NUL-terminated.
-        let raw = unsafe { sys::mrb_class_get_under(self.ctx.raw, self.raw, name.as_ptr()) };
-        Self { ctx: self.ctx, raw }
+        let raw =
+            unsafe { sys::rgr_mrb_try_class_get_under(self.ctx.raw, self.raw, name.as_ptr()) };
+        (!raw.is_null()).then_some(Self { ctx: self.ctx, raw })
     }
 
-    /// Look up an existing nested module under this module/class.
+    /// Look up an existing nested module (or class) under this module/class without risking a C `longjmp`.
     #[must_use]
-    pub fn module_get(self, name: &CStr) -> Self {
+    pub fn module_get(self, name: &CStr) -> Option<Self> {
         // SAFETY: Valid VM and outer `RClass` pointers; `name` is NUL-terminated.
-        let raw = unsafe { sys::mrb_module_get_under(self.ctx.raw, self.raw, name.as_ptr()) };
-        Self { ctx: self.ctx, raw }
+        let raw =
+            unsafe { sys::rgr_mrb_try_module_get_under(self.ctx.raw, self.raw, name.as_ptr()) };
+        (!raw.is_null()).then_some(Self { ctx: self.ctx, raw })
     }
 
     /// Define a constant on this module/class.
@@ -438,20 +440,22 @@ impl Context {
         ModuleHandle { ctx: self, raw }
     }
 
-    /// Look up an existing top-level Ruby module.
+    /// Look up an existing top-level Ruby module (or class) without risking a C `longjmp`.
     #[must_use]
-    pub fn module_get(self, name: &CStr) -> ModuleHandle {
+    pub fn module_get(self, name: &CStr) -> Option<ModuleHandle> {
         // SAFETY: `self.raw` is live and `name` is NUL-terminated.
-        let raw = unsafe { sys::mrb_module_get(self.raw, name.as_ptr()) };
-        ModuleHandle { ctx: self, raw }
+        let raw =
+            unsafe { sys::rgr_mrb_try_module_get_under(self.raw, ptr::null_mut(), name.as_ptr()) };
+        (!raw.is_null()).then_some(ModuleHandle { ctx: self, raw })
     }
 
-    /// Look up an existing top-level Ruby class.
+    /// Look up an existing top-level Ruby class without risking a C `longjmp`.
     #[must_use]
-    pub fn class_get(self, name: &CStr) -> ModuleHandle {
+    pub fn class_get(self, name: &CStr) -> Option<ModuleHandle> {
         // SAFETY: `self.raw` is live and `name` is NUL-terminated.
-        let raw = unsafe { sys::mrb_class_get(self.raw, name.as_ptr()) };
-        ModuleHandle { ctx: self, raw }
+        let raw =
+            unsafe { sys::rgr_mrb_try_class_get_under(self.raw, ptr::null_mut(), name.as_ptr()) };
+        (!raw.is_null()).then_some(ModuleHandle { ctx: self, raw })
     }
 
     /// Construct a Ruby `Integer` value.
@@ -732,28 +736,90 @@ impl Context {
 
     /// Arm a bytecode-level execution guard on this VM (`timeout_ms` and/or `max_steps`).
     ///
-    /// When the limit is hit (e.g. a pure-Ruby `while true; end` infinite loop),
-    /// the hook disarms itself and raises `Rgr::EvalTimeoutError` or
+    /// Nested calls push onto a per-VM guard stack so inner guards never clobber
+    /// outer guards or other VMs on the same thread. When the limit is hit (e.g.
+    /// a pure-Ruby `while true; end` infinite loop), the hook disarms the
+    /// triggered guard and raises `Rgr::EvalTimeoutError` or
     /// `Rgr::EvalStepLimitError` (falling back to `RuntimeError` if undefined).
     pub fn arm_eval_guard(self, timeout_ms: Option<u64>, max_steps: Option<u64>) {
         let deadline_ns = timeout_ms.map_or(0, |ms| {
             monotonic_now_ns().saturating_add(ms.saturating_mul(1_000_000))
         });
         let state = EvalGuardState {
+            mrb_addr: self.raw as usize,
             deadline_ns,
             max_steps: max_steps.unwrap_or(0),
             steps: 0,
+            paused: false,
         };
-        EVAL_GUARD.with(|cell| cell.set(Some(state)));
+        EVAL_GUARDS.with(|stack| stack.borrow_mut().push(state));
         // SAFETY: `self.raw` is live; `eval_guard_hook` is a valid C hook function.
         unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, Some(eval_guard_hook)) };
     }
 
-    /// Disarm any active bytecode-level execution guard on this VM.
+    /// Temporarily pause the active execution guard for this VM (e.g. while
+    /// yielding out of a guarded Fiber into the event-loop scheduler). Returns
+    /// `true` if a guard was active and paused, so the caller knows to call
+    /// [`Self::resume_eval_guard`].
+    #[must_use]
+    pub fn pause_eval_guard(self) -> bool {
+        let addr = self.raw as usize;
+        let did_pause = EVAL_GUARDS.with(|stack| {
+            let mut guards = stack.borrow_mut();
+            let Some(st) = guards.iter_mut().rev().find(|g| g.mrb_addr == addr) else {
+                return false;
+            };
+            if st.paused {
+                return false;
+            }
+            st.paused = true;
+            true
+        });
+        if did_pause {
+            // SAFETY: `self.raw` is live.
+            unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, None) };
+        }
+        did_pause
+    }
+
+    /// Resume a previously paused execution guard for this VM.
+    pub fn resume_eval_guard(self) {
+        let addr = self.raw as usize;
+        let should_resume = EVAL_GUARDS.with(|stack| {
+            let mut guards = stack.borrow_mut();
+            let Some(st) = guards.iter_mut().rev().find(|g| g.mrb_addr == addr) else {
+                return false;
+            };
+            if !st.paused {
+                return false;
+            }
+            st.paused = false;
+            true
+        });
+        if should_resume {
+            // SAFETY: `self.raw` is live; `eval_guard_hook` is a valid C hook function.
+            unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, Some(eval_guard_hook)) };
+        }
+    }
+
+    /// Disarm the topmost bytecode-level execution guard for this VM, restoring
+    /// the hook state of any enclosing outer guard on the same VM.
     pub fn disarm_eval_guard(self) {
-        EVAL_GUARD.with(|cell| cell.set(None));
-        // SAFETY: `self.raw` is live.
-        unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, None) };
+        let addr = self.raw as usize;
+        let outer_active = EVAL_GUARDS.with(|stack| {
+            let mut guards = stack.borrow_mut();
+            if let Some(pos) = guards.iter().rposition(|g| g.mrb_addr == addr) {
+                guards.remove(pos);
+            }
+            guards
+                .iter()
+                .rev()
+                .find(|g| g.mrb_addr == addr)
+                .is_some_and(|g| !g.paused)
+        });
+        let hook = outer_active.then_some(eval_guard_hook as _);
+        // SAFETY: `self.raw` is live; `hook` is either `None` or a valid C hook function.
+        unsafe { sys::rgr_mrb_set_code_fetch_hook(self.raw, hook) };
     }
 
     /// Define a global constant (e.g. `ARGV`).
@@ -1105,6 +1171,8 @@ impl Drop for ReplSession<'_> {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        let addr = self.raw as usize;
+        EVAL_GUARDS.with(|stack| stack.borrow_mut().retain(|g| g.mrb_addr != addr));
         // SAFETY: `self.raw` is uniquely owned by this `Vm` and closed exactly once.
         unsafe {
             sys::rgr_mrb_set_code_fetch_hook(self.raw, None);
@@ -1115,9 +1183,11 @@ impl Drop for Vm {
 
 #[derive(Copy, Clone)]
 struct EvalGuardState {
+    mrb_addr: usize,
     deadline_ns: u64,
     max_steps: u64,
     steps: u64,
+    paused: bool,
 }
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -1128,7 +1198,7 @@ fn monotonic_now_ns() -> u64 {
 }
 
 thread_local! {
-    static EVAL_GUARD: Cell<Option<EvalGuardState>> = const { Cell::new(None) };
+    static EVAL_GUARDS: RefCell<Vec<EvalGuardState>> = const { RefCell::new(Vec::new()) };
 }
 
 unsafe extern "C" fn eval_guard_hook(
@@ -1137,11 +1207,17 @@ unsafe extern "C" fn eval_guard_hook(
     _pc: *const c_void,
     _regs: *mut sys::mrb_value,
 ) {
-    let triggered: Option<(&CStr, &CStr)> = EVAL_GUARD.with(|cell| {
-        let mut st = cell.get()?;
+    let addr = mrb as usize;
+    let triggered: Option<(&CStr, &CStr)> = EVAL_GUARDS.with(|stack| {
+        let mut guards = stack.borrow_mut();
+        let pos = guards.iter().rposition(|g| g.mrb_addr == addr)?;
+        let st = &mut guards[pos];
+        if st.paused {
+            return None;
+        }
         st.steps = st.steps.saturating_add(1);
         if st.max_steps > 0 && st.steps >= st.max_steps {
-            cell.set(None);
+            st.paused = true;
             return Some((
                 c"EvalStepLimitError",
                 c"eval exceeded maximum bytecode steps",
@@ -1151,10 +1227,9 @@ unsafe extern "C" fn eval_guard_hook(
             && st.steps.is_multiple_of(1024)
             && monotonic_now_ns() >= st.deadline_ns
         {
-            cell.set(None);
+            st.paused = true;
             return Some((c"EvalTimeoutError", c"eval execution timed out"));
         }
-        cell.set(Some(st));
         None
     });
 
@@ -1162,14 +1237,10 @@ unsafe extern "C" fn eval_guard_hook(
         // SAFETY: `mrb` is live inside its own VM dispatch loop; disarm hook before raising.
         unsafe { sys::rgr_mrb_set_code_fetch_hook(mrb, None) };
         let ctx = unsafe { Context::from_raw(mrb) };
-        let obj_cls = unsafe { sys::rgr_mrb_object_class(mrb) };
-        let obj_handle = ModuleHandle { ctx, raw: obj_cls };
-        if obj_handle.const_get(c"Rgr").is_some() {
-            let rgr_mod = ctx.module_get(c"Rgr");
-            if rgr_mod.const_get(err_name).is_some() {
-                let err_cls = rgr_mod.class_get(err_name);
-                ctx.raise(err_cls, msg);
-            }
+        if let Some(rgr_mod) = ctx.module_get(c"Rgr")
+            && let Some(err_cls) = rgr_mod.class_get(err_name)
+        {
+            ctx.raise(err_cls, msg);
         }
         ctx.raise_runtime_error(msg);
     }
@@ -1244,5 +1315,28 @@ mod tests {
             repl.eval("raise 'oops'"),
             ReplOutcome::Exception(_)
         ));
+    }
+
+    #[test]
+    fn module_and_class_lookups_return_none_safely_and_guards_nest() {
+        let vm = Vm::new().expect("open mruby VM");
+        let ctx = vm.ctx();
+
+        assert!(ctx.module_get(c"NonExistentMod").is_none());
+        assert!(ctx.class_get(c"NonExistentCls").is_none());
+
+        vm.eval("NOT_A_MOD = 123").expect("define int const");
+        assert!(ctx.module_get(c"NOT_A_MOD").is_none());
+        assert!(ctx.class_get(c"NOT_A_MOD").is_none());
+
+        // Nested eval guards keep outer guard armed after inner guard disarms.
+        ctx.arm_eval_guard(None, Some(5000));
+        ctx.arm_eval_guard(None, Some(50_000));
+        ctx.disarm_eval_guard();
+        let err = vm
+            .eval("loop {}")
+            .expect_err("outer guard should still stop infinite loop");
+        assert!(err.to_string().contains("maximum bytecode steps"));
+        ctx.disarm_eval_guard();
     }
 }

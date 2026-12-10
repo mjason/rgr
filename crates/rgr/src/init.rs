@@ -5,11 +5,9 @@ use std::io::Write;
 use std::path::Path;
 
 /// Default `.rgr/.env` credentials template.
-pub const ENV_TEMPLATE: &str = include_str!("../templates/env.template");
+pub(crate) const ENV_TEMPLATE: &str = include_str!("../templates/env.template");
 /// Default `.rgr/agent.rb` RSI `CodeAct` agent entrypoint.
-pub const AGENT_TEMPLATE: &str = include_str!("../templates/agent.rb");
-/// Embedded fallback TUI script used when neither `.rgr/tui.rb` nor `scripts/tui.rb` exists.
-pub const DEFAULT_TUI_SCRIPT: &str = include_str!("../../../scripts/tui.rb");
+pub(crate) const AGENT_TEMPLATE: &str = include_str!("../templates/agent.rb");
 
 fn write_template(path: &Path, content: &str, force: bool, secret: bool) -> Result<bool, String> {
     if path.exists() && !force {
@@ -39,7 +37,7 @@ fn write_template(path: &Path, content: &str, force: bool, secret: bool) -> Resu
 ///
 /// # Errors
 /// Returns an error string if creating `.rgr/` or writing either file fails.
-pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
+pub(crate) fn run_init(root: &Path, force: bool) -> Result<(), String> {
     let rgr_dir = root.join(".rgr");
     fs::create_dir_all(&rgr_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", rgr_dir.display()))?;
@@ -67,8 +65,8 @@ pub fn run_init(root: &Path, force: bool) -> Result<(), String> {
         "  1. Add `.rgr/.env` to `.gitignore` and configure your API key in `{}`",
         env_path.display()
     );
-    println!("  2. Launch the TUI:  rgr --tui");
-    println!("     Or ACP stdio:    rgr --acp");
+    println!("  2. Launch the Web UI: rgr web  (or simply `rgr` inside this project)");
+    println!("     Or ACP stdio:      rgr --acp");
 
     Ok(())
 }

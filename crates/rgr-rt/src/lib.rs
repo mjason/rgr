@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use rgr_mruby::{Context, HostModule, RuntimeError, Value, args, drop_boxed_data, sys};
 
-pub use crate::event::{HostEvent, TaskId, TuiInput};
+pub use crate::event::{HostEvent, TaskId};
 pub use crate::loop_state::{CancelSignal, EventLoop, TaskHandle, shared_tokio};
 
-const LOOP_RB_SOURCE: &str = include_str!("../mrblib/loop.rb");
+/// Embedded Ruby source for `Rgr::Loop`.
+pub const LOOP_RB_SOURCE: &str = include_str!("../mrblib/loop.rb");
 
 /// RBS signature text for `rgr-rt`.
 pub const LOOP_RBS: &str = include_str!("../sig/loop.rbs");
@@ -40,9 +41,10 @@ static LOOP_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
 /// Returns `None` if [`RtModule`] has not been mounted onto this VM.
 #[must_use]
 pub fn event_loop(ctx: Context) -> Option<Arc<EventLoop>> {
-    let rgr = ctx.module_get(c"Rgr");
-    let loop_mod = rgr.module_get(c"Loop");
-    let native = loop_mod.module_get(c"Native");
+    let native = ctx
+        .module_get(c"Rgr")?
+        .module_get(c"Loop")?
+        .module_get(c"Native")?;
     let instance = native.const_get(c"INSTANCE")?;
     // SAFETY: `INSTANCE` is always created with `LoopHolder` and `LOOP_DATA_TYPE`.
     unsafe {
@@ -216,5 +218,56 @@ mod tests {
             .unwrap_or_else(|e| panic!("mruby rt test failed:\n{}", e.format_with_backtrace()));
 
         assert_eq!(out.to_string_lossy().as_deref(), Some("rt_ok"));
+    }
+
+    #[test]
+    fn supports_js_style_set_timeout_set_interval_and_survives_parent_cancel() {
+        let vm = Vm::new().expect("open mruby VM");
+        vm.mount(&RtModule).expect("mount RtModule");
+
+        let out = vm
+            .eval(
+                r#"
+                Rgr::Loop.run do
+                  ticks = []
+                  fired_once = false
+
+                  # Create a background interval INSIDE a short-lived cancel scope (like code_eval).
+                  eval_tok = Rgr::CancelToken.new
+                  Rgr::Loop.with_cancel(eval_tok) do
+                    Rgr::Loop.set_interval(25, name: "bg_poll", immediate: true) do |t|
+                      ticks << t.run_count
+                      t.cancel! if t.run_count >= 3
+                    end
+                    Rgr::Loop.set_timeout(20, name: "once") do |_t|
+                      fired_once = true
+                    end
+                  end
+                  # Cancelling the parent eval scope must NOT kill detached background timers!
+                  eval_tok.cancel!
+
+                  raise "expected 2 active timers" unless Rgr::Loop.timers.length == 2
+
+                  # Replacing a named interval cancels the previous one cleanly
+                  replaced_runs = 0
+                  h1 = Rgr::Loop.set_interval(200, name: "dup") { replaced_runs += 100 }
+                  h2 = Rgr::Loop.set_interval(30, name: "dup") { replaced_runs += 1 }
+                  raise "h1 should be cancelled by replace" if h1.active?
+
+                  Rgr::Loop.sleep(120)
+                  Rgr::Loop.clear_interval("dup")
+                  raise "h2 should be inactive" if h2.active?
+                  raise "expected fired_once" unless fired_once
+                  raise "expected 3 interval ticks, got #{ticks.inspect}" unless ticks == [1, 2, 3]
+                  raise "expected replaced_runs in 1..10, got #{replaced_runs}" unless replaced_runs >= 1 && replaced_runs < 100
+                  raise "expected 0 remaining timers, got #{Rgr::Loop.timers.inspect}" unless Rgr::Loop.timers.empty?
+
+                  "timers_ok"
+                end
+                "#,
+            )
+            .unwrap_or_else(|e| panic!("mruby timers test failed:\n{}", e.format_with_backtrace()));
+
+        assert_eq!(out.to_string_lossy().as_deref(), Some("timers_ok"));
     }
 }

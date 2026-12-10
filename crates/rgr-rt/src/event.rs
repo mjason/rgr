@@ -5,26 +5,6 @@ use rgr_mruby::{Context, Value};
 /// Monotonic identifier for an async host task.
 pub type TaskId = u64;
 
-/// Terminal input event delivered from `rgr-tui` into an mruby VM's [`crate::EventLoop`].
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum TuiInput {
-    Key {
-        code: String,
-        modifiers: Vec<&'static str>,
-    },
-    Paste(String),
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
-    Mouse {
-        kind: String,
-        col: u16,
-        row: u16,
-    },
-}
-
 /// Events delivered from background Tokio tasks to the single-threaded mruby loop.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -79,13 +59,6 @@ pub enum HostEvent {
     AcpClosed {
         task_id: TaskId,
     },
-    TuiEvent {
-        task_id: TaskId,
-        input: TuiInput,
-    },
-    TuiClosed {
-        task_id: TaskId,
-    },
     Custom {
         kind: String,
         task_id: TaskId,
@@ -99,14 +72,12 @@ fn task_id_val(ctx: Context, task_id: TaskId) -> Value {
 
 /// Convert a [`HostEvent`] into an mruby `Hash` with symbol keys.
 #[must_use]
-pub fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
+pub(crate) fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
     match event {
         HostEvent::Timer { task_id } => simple_event(ctx, c"timer", task_id),
         HostEvent::Cancelled { task_id } => simple_event(ctx, c"cancelled", task_id),
         HostEvent::HttpEnd { task_id } => simple_event(ctx, c"http_end", task_id),
         HostEvent::AcpClosed { task_id } => simple_event(ctx, c"acp_closed", task_id),
-        HostEvent::TuiClosed { task_id } => simple_event(ctx, c"tui_closed", task_id),
-        HostEvent::TuiEvent { task_id, input } => tui_input_event(ctx, task_id, input),
         HostEvent::HttpHeaders {
             task_id,
             status,
@@ -251,52 +222,4 @@ fn simple_event(ctx: Context, kind: &core::ffi::CStr, task_id: TaskId) -> Value 
     ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(kind));
     ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
     h
-}
-
-fn tui_input_event(ctx: Context, task_id: TaskId, input: TuiInput) -> Value {
-    match input {
-        TuiInput::Key { code, modifiers } => {
-            let h = ctx.new_hash(4);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"tui_key"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
-            ctx.hash_set(h, ctx.symbol(c"code"), ctx.str(&code));
-            let mods = ctx.new_array(modifiers.len());
-            for m in modifiers {
-                let sym = match m {
-                    "ctrl" => ctx.symbol(c"ctrl"),
-                    "alt" => ctx.symbol(c"alt"),
-                    "shift" => ctx.symbol(c"shift"),
-                    "super" => ctx.symbol(c"super"),
-                    other => ctx.str(other),
-                };
-                ctx.array_push(mods, sym);
-            }
-            ctx.hash_set(h, ctx.symbol(c"modifiers"), mods);
-            h
-        }
-        TuiInput::Paste(text) => {
-            let h = ctx.new_hash(3);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"tui_paste"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
-            ctx.hash_set(h, ctx.symbol(c"text"), ctx.str(&text));
-            h
-        }
-        TuiInput::Resize { cols, rows } => {
-            let h = ctx.new_hash(4);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"tui_resize"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
-            ctx.hash_set(h, ctx.symbol(c"cols"), ctx.int(i64::from(cols)));
-            ctx.hash_set(h, ctx.symbol(c"rows"), ctx.int(i64::from(rows)));
-            h
-        }
-        TuiInput::Mouse { kind, col, row } => {
-            let h = ctx.new_hash(5);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"tui_mouse"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
-            ctx.hash_set(h, ctx.symbol(c"mouse_kind"), ctx.str(&kind));
-            ctx.hash_set(h, ctx.symbol(c"col"), ctx.int(i64::from(col)));
-            ctx.hash_set(h, ctx.symbol(c"row"), ctx.int(i64::from(row)));
-            h
-        }
-    }
 }

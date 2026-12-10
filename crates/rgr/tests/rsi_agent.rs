@@ -542,3 +542,209 @@ fn rsi_agent_streams_deepseek_sse_runs_code_eval_and_rolls_back_broken_self_edit
     let _ = server_handle.join();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn prompt_text_output(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    req_id: u64,
+    sid: &str,
+    text: &str,
+) -> String {
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/prompt",
+            "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": text }] }
+        }),
+    );
+    let (_, notifs) = read_until_response(stdout, req_id);
+    notifs
+        .iter()
+        .filter_map(|n| {
+            n.pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+        })
+        .collect()
+}
+
+fn verify_dsl_patches_and_source(tmp: &std::path::Path) {
+    let mut child = spawn_acp_child(tmp);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let (init_resp, _) = read_until_response(&mut stdout, 1);
+    assert_eq!(init_resp["result"]["agentInfo"]["name"], "rgr-rsi-agent");
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": tmp.to_str().unwrap() } }),
+    );
+    let (sess_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = sess_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    // 1. Custom `command "/hello"` works even though 02_broken.rb failed!
+    assert_eq!(
+        prompt_text_output(&mut stdin, &mut stdout, 3, &sid, "/hello Ruby"),
+        "Hello, Ruby!"
+    );
+
+    // 2. `/patches` reports both the loaded patch and the isolated error.
+    let patches_text = prompt_text_output(&mut stdin, &mut stdout, 4, &sid, "/patches");
+    assert!(
+        patches_text.contains("[ok] `01_custom.rb`")
+            && patches_text.contains("[error] `02_broken.rb`")
+            && patches_text.contains("boom_from_patch"),
+        "unexpected /patches output:\n{patches_text}"
+    );
+
+    // 3. `eval_helper`, `Rgr::Source.method_source`, and declarative `every` timer all work!
+    let eval_text = prompt_text_output(
+        &mut stdin,
+        &mut stdout,
+        5,
+        &sid,
+        "/eval [double_it(21), Rgr::Source.method_source('Rgr::Agent::Base#setup_timers')[:name], Rgr::Loop.timers.map(&:name)]",
+    );
+    assert!(
+        eval_text.contains("42")
+            && eval_text.contains("agent/base")
+            && eval_text.contains("patch_heartbeat"),
+        "unexpected /eval output:\n{eval_text}"
+    );
+
+    // 4. Declarative `action` and `slot` work over custom RPC.
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "rgr/ui/action",
+            "params": { "action": "custom:ping", "params": { "v": 99 }, "sessionId": sid }
+        }),
+    );
+    let (act_resp, _) = read_until_response(&mut stdout, 6);
+    assert_eq!(act_resp["result"]["ok"], true);
+    assert_eq!(act_resp["result"]["result"]["pong"], 99);
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "rgr/session/replay",
+            "params": { "sessionId": sid, "afterSeq": 0 }
+        }),
+    );
+    let (rep_resp, _) = read_until_response(&mut stdout, 7);
+    let slots_json = rep_resp["result"]["slots"].to_string();
+    assert!(
+        slots_json.contains("custom_badge") && slots_json.contains("patched"),
+        "expected declarative slot in snapshot: {slots_json}"
+    );
+
+    drop(stdin);
+    let exit_status = child.wait().expect("wait for first child");
+    assert!(exit_status.success());
+}
+
+fn verify_cold_boot_fallback(tmp: &std::path::Path) {
+    fs::write(tmp.join(".rgr/agent.rb"), "def broken_cold_boot(\n").expect("break agent.rb");
+    let mut child = spawn_acp_child(tmp);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let (init_resp, _) = read_until_response(&mut stdout, 1);
+    assert_eq!(init_resp["result"]["agentInfo"]["name"], "rgr-rsi-agent");
+    assert_eq!(init_resp["result"]["agentInfo"]["bootCount"], 2);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": tmp.to_str().unwrap() } }),
+    );
+    let (sess_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = sess_resp["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let status = prompt_text_output(&mut stdin, &mut stdout, 3, &sid, "/status");
+    assert!(
+        status.contains("Rgr::Agent::Base") && status.contains("last_boot_error:"),
+        "expected fallback Base status with last_boot_error, got:\n{status}"
+    );
+
+    drop(stdin);
+    let exit = child.wait().expect("wait for fallback child");
+    assert!(exit.success());
+}
+
+#[test]
+fn rails_style_subclass_dsl_source_introspection_patch_isolation_and_cold_fallback() {
+    let tmp = unique_tmp_dir("rgr_rails_rsi");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+
+    let init_out = Command::new(rgr_bin())
+        .args(["init", tmp.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    let entry_src = fs::read_to_string(tmp.join(".rgr/agent.rb")).expect("read agent.rb");
+    assert!(
+        entry_src.contains("class Agent < Rgr::Agent::Base") && entry_src.lines().count() < 80,
+        "expected thin Rails-style Agent < Rgr::Agent::Base template"
+    );
+
+    let patches_dir = tmp.join(".rgr/patches");
+    fs::create_dir_all(&patches_dir).expect("create patches dir");
+    fs::write(
+        patches_dir.join("01_custom.rb"),
+        r#"
+class Agent
+  command "/hello", desc: "Greet" do |args|
+    "Hello, #{args.empty? ? 'world' : args}!"
+  end
+
+  eval_helper :double_it do |n|
+    n.to_i * 2
+  end
+
+  action "custom:ping" do |params, _sid|
+    { pong: params["v"] }
+  end
+
+  slot :sidebar, id: "custom_badge", title: "Custom", order: 90 do |_sess|
+    card(compact: true) { badge("patched") }
+  end
+
+  every 60, name: "patch_heartbeat", immediate: true do |_timer|
+    # no-op background tick
+  end
+end
+"#,
+    )
+    .expect("write 01_custom.rb");
+    fs::write(
+        patches_dir.join("02_broken.rb"),
+        "raise 'boom_from_patch'\n",
+    )
+    .expect("write 02_broken.rb");
+
+    verify_dsl_patches_and_source(&tmp);
+    verify_cold_boot_fallback(&tmp);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

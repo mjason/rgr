@@ -17,7 +17,7 @@ rgr-http.workspace = true
 rgr-mruby.workspace = true
 rgr-rt.workspace = true
 rgr-std.workspace = true
-rgr-tui.workspace = true
+rgr-web.workspace = true
 rustyline = "15"
 
 [dev-dependencies]

@@ -63,6 +63,19 @@ module Rgr
     def self.export_to: (String dir) -> Array[String]
   end
 
+  # In-memory read-only source registry for all embedded Ruby modules (including
+  # the built-in `agent/*` RSI kernel) so agents can inspect any class or method
+  # before writing Open Class / `Module#prepend` overlays.
+  module Source
+    def self.list: () -> Array[String]
+    def self.summary: () -> Array[{ name: String, lines: Integer, bytes: Integer }]
+    def self.read: (String name, ?start_line: Integer?, ?end_line: Integer?, ?numbered: bool) -> String?
+    def self.search: (String | Regexp query) -> Array[{ name: String, line: Integer, text: String }]
+    def self.method_source: (String | Module target, ?(String | Symbol)? method_name) -> { name: String, scope: String, method?: String, start_line: Integer, end_line: Integer, source: String }?
+    alias self.locate self.method_source
+    def self.export_to: (String dir) -> Array[String]
+  end
+
   # Host supervisor bridge for context-preserving VM hot-reboots.
   module Host
     class RebootSignal < Exception

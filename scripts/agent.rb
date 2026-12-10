@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 #
-# Starter ACP Agent entrypoint (Thread 2 in `rgr --tui`, or standalone `rgr --acp`).
+# Starter ACP Agent entrypoint (for `rgr web` or standalone `rgr --acp`).
 # AI / user can freely evolve this script and hot-reboot via `Rgr::Host.reboot!`.
 
 Rgr::Loop.run do

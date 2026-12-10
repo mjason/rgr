@@ -39,16 +39,49 @@ module Rgr
       def await: () -> T
     end
 
+    class TimerHandle
+      attr_reader id: Integer
+      attr_reader name: String?
+      attr_reader kind: Symbol
+      attr_reader interval_ms: Integer
+      attr_reader run_count: Integer
+      attr_reader last_error: String?
+
+      def active?: () -> bool
+      def cancel!: () -> bool
+      def to_h: () -> Hash[Symbol, untyped]
+    end
+
     def self.running?: () -> bool
+
+    def self.current_cancel: () -> CancelToken?
+    def self.with_cancel: [T] (CancelToken? token) { () -> T } -> T
 
     # Boot the Fiber scheduler and execute the root block until completion.
     def self.run: [T] () { () -> T } -> T
 
     # Spawn a concurrent Ruby Fiber inside an active `Rgr::Loop.run`.
-    def self.spawn: [T] () { () -> T } -> Task[T]
+    def self.spawn: [T] (?cancel: CancelToken | Symbol | nil) { () -> T } -> Task[T]
 
     # Non-blocking sleep for the current Fiber (milliseconds).
-    def self.sleep: (Integer ms) -> nil
+    def self.sleep: (Integer ms, ?cancel: CancelToken?) -> nil
+
+    # JS-style one-shot non-blocking timer on a detached Fiber (survives `code_eval`).
+    def self.set_timeout: (Integer ms, ?name: String | Symbol | nil, ?replace: bool) { (TimerHandle) -> void } -> TimerHandle
+
+    # JS-style repeating non-blocking timer on a detached Fiber (survives `code_eval`).
+    def self.set_interval: (Integer ms, ?name: String | Symbol | nil, ?immediate: bool, ?replace: bool) { (TimerHandle) -> void } -> TimerHandle
+
+    # Cancel a timer by `TimerHandle`, integer `id`, or `name`.
+    def self.clear_timer: (TimerHandle | Integer | String | Symbol target) -> bool
+    def self.clear_timeout: (TimerHandle | Integer | String | Symbol target) -> bool
+    def self.clear_interval: (TimerHandle | Integer | String | Symbol target) -> bool
+
+    # Return all currently active background timers.
+    def self.timers: () -> Array[TimerHandle]
+
+    # Cancel all active background timers.
+    def self.clear_all_timers: () -> Integer
 
     # Yield control back to the scheduler so other ready Fibers can progress.
     def self.pass: () -> nil

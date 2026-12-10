@@ -361,3 +361,60 @@ fn supports_async_parallel_http_and_sse_cancellation() {
         start.elapsed()
     );
 }
+
+#[test]
+fn plain_http_get_inside_loop_runs_concurrently_and_obeys_ambient_cancel() {
+    let (addr, _server_rt) = start_mock_server();
+    let base = format!("http://{addr}");
+    let vm = new_vm_with_http();
+
+    let start = std::time::Instant::now();
+    let script = format!(
+        r##"
+        base = "{base}"
+
+        Rgr::Loop.run do
+          # Plain `HTTP.get` (without `_async`) inside `Rgr::Loop.spawn` runs in true parallel!
+          tasks = [90, 90, 90, 90].map do |ms|
+            Rgr::Loop.spawn do
+              res = HTTP.timeout(5).get("#{{base}}/delay/#{{ms}}")
+              res.parse["delayed_ms"]
+            end
+          end
+          results = Rgr::Loop.await_all(tasks)
+          raise "bad parallel results: #{{results.inspect}}" unless results == [90, 90, 90, 90]
+
+          # Ambient cancel via `with_timeout` immediately aborts spawned `HTTP.get` even with `rescue nil`
+          timed_out = false
+          begin
+            Rgr::Loop.with_timeout(70) do |_tok|
+              futs = 5.times.map do
+                Rgr::Loop.spawn {{ HTTP.timeout(15).get("#{{base}}/slow").to_s rescue nil }}
+              end
+              Rgr::Loop.await_all(futs)
+            end
+          rescue Rgr::Loop::TimeoutError
+            timed_out = true
+          end
+          raise "expected ambient timeout on spawned HTTP.get" unless timed_out
+
+          "auto_async_ok"
+        end
+        "##
+    );
+
+    let out = vm.eval(&script).unwrap_or_else(|e| {
+        panic!(
+            "auto-async HTTP test failed:\n{}",
+            e.format_with_backtrace()
+        )
+    });
+    assert_eq!(out.to_string_lossy().as_deref(), Some("auto_async_ok"));
+
+    // 4 x 90ms in parallel + 70ms timeout should finish well under 600ms (not 4*90 + 5*15000ms!)
+    assert!(
+        start.elapsed() < Duration::from_millis(700),
+        "plain HTTP.get inside Rgr::Loop.spawn blocked synchronously! elapsed={:?}",
+        start.elapsed()
+    );
+}

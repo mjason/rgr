@@ -1,0 +1,218 @@
+/* DeepSeek Harness (dsh) inspired bluish-neutral design tokens + syntax palette. */
+
+:root {
+  color-scheme: light;
+
+  /* Static bluish-neutral ladder (matched to dsh design-platform.css) */
+  --rgr-neutral-00: rgb(255, 255, 255);
+  --rgr-neutral-50: rgb(249, 250, 251);
+  --rgr-neutral-55: rgb(246, 248, 250);
+  --rgr-neutral-60: rgb(245, 246, 248);
+  --rgr-neutral-75: rgb(241, 243, 246);
+  --rgr-neutral-100: rgb(235, 238, 242);
+  --rgr-neutral-150: rgb(231, 235, 241);
+  --rgr-neutral-200: rgb(225, 229, 238);
+  --rgr-neutral-300: rgb(207, 211, 214);
+  --rgr-neutral-400: rgb(173, 178, 184);
+  --rgr-neutral-500: rgb(151, 157, 166);
+  --rgr-neutral-600: rgb(125, 130, 138);
+  --rgr-neutral-700: rgb(92, 97, 104);
+  --rgr-neutral-750: rgb(64, 67, 73);
+  --rgr-neutral-800: rgb(53, 54, 57);
+  --rgr-neutral-850: rgb(42, 43, 46);
+  --rgr-neutral-875: rgb(33, 34, 36);
+  --rgr-neutral-900: rgb(26, 26, 28);
+  --rgr-neutral-950: rgb(20, 20, 22);
+  --rgr-neutral-1000: rgb(15, 17, 21);
+
+  /* Brand & semantic accents */
+  --rgr-deepseek-50: rgb(237, 243, 254);
+  --rgr-deepseek-100: rgb(228, 237, 253);
+  --rgr-deepseek-400: rgb(122, 170, 255);
+  --rgr-deepseek-450: rgb(86, 134, 254);
+  --rgr-deepseek-500: rgb(65, 118, 230);
+  --rgr-deepseek-800: rgb(44, 57, 82);
+
+  --rgr-green-500: rgb(22, 163, 74);
+  --rgr-green-400: rgb(74, 222, 128);
+  --rgr-green-100: rgb(230, 250, 237);
+  --rgr-green-900: rgb(30, 56, 40);
+  --rgr-amber-500: rgb(217, 119, 6);
+  --rgr-amber-400: rgb(247, 173, 49);
+  --rgr-amber-100: rgb(254, 245, 231);
+  --rgr-amber-900: rgb(44, 37, 27);
+  --rgr-red-400: rgb(242, 90, 90);
+  --rgr-red-600: rgb(220, 38, 38);
+  --rgr-red-50: rgb(254, 242, 242);
+  --rgr-red-900: rgb(72, 24, 26);
+
+  /* Semantic surfaces (Light mode) */
+  --bg-base: var(--rgr-neutral-00);
+  --bg-sidebar: var(--rgr-neutral-55);
+  --bg-layer-1: var(--rgr-neutral-00);
+  --bg-layer-2: var(--rgr-neutral-50);
+  --bg-card: var(--rgr-neutral-00);
+  --bg-card-subtle: rgb(250, 251, 252);
+  --bg-card-hover: var(--rgr-neutral-55);
+  --bg-user-bubble: var(--rgr-neutral-75);
+  --bg-code: var(--rgr-neutral-50);
+  --bg-code-banner: var(--rgr-neutral-60);
+  --bg-inline-code: rgba(38, 49, 72, 0.06);
+  --bg-mask: rgba(15, 17, 21, 0.30);
+  --hero-glow: radial-gradient(640px 280px at 50% 34%, rgba(65, 118, 230, 0.075), transparent 72%);
+
+  --interactive-hover: rgba(38, 49, 72, 0.055);
+  --interactive-active: rgba(38, 49, 72, 0.095);
+  --interactive-hover-danger: rgba(220, 38, 38, 0.06);
+
+  /* Borders */
+  --border-l1: rgba(15, 17, 21, 0.06);
+  --border-l2: rgba(15, 17, 21, 0.10);
+  --border-l3: rgba(15, 17, 21, 0.16);
+  --border-focus: var(--rgr-deepseek-500);
+
+  /* Typography colors */
+  --text-primary: var(--rgr-neutral-1000);
+  --text-secondary: var(--rgr-neutral-700);
+  --text-tertiary: var(--rgr-neutral-600);
+  --text-caption: var(--rgr-neutral-400);
+  --text-link: var(--rgr-deepseek-500);
+
+  /* Primary buttons (ink-black in light mode, crisp white in dark mode — authentic dsh) */
+  --btn-primary-bg: var(--rgr-neutral-1000);
+  --btn-primary-hover: var(--rgr-neutral-750);
+  --btn-primary-fg: var(--rgr-neutral-00);
+
+  /* Semantic tones */
+  --tone-info: var(--rgr-deepseek-500);
+  --tone-info-bg: var(--rgr-deepseek-50);
+  --tone-success: var(--rgr-green-500);
+  --tone-success-bg: var(--rgr-green-100);
+  --tone-warn: var(--rgr-amber-500);
+  --tone-warn-bg: var(--rgr-amber-100);
+  --tone-danger: var(--rgr-red-600);
+  --tone-danger-bg: var(--rgr-red-50);
+
+  /* Syntax highlighting (Light — crisp dsh / GitHub-clean) */
+  --tok-kw: #6b21a8;
+  --tok-str: #b42318;
+  --tok-num: #1d4ed8;
+  --tok-prop: #0f766e;
+  --tok-sym: #2563eb;
+  --tok-type: #0369a1;
+  --tok-comment: #8a9099;
+  --tok-meta: #6b7280;
+  --tok-add: #15803d;
+  --tok-del: #b91c1c;
+
+  /* Toast */
+  --toast-bg: var(--rgr-neutral-900);
+  --toast-fg: var(--rgr-neutral-00);
+
+  /* Shadows */
+  --shadow-xs: 0 1px 2px rgba(15, 17, 21, 0.04);
+  --shadow-card: 0 1px 3px rgba(15, 17, 21, 0.04), 0 0 0 1px var(--border-l1);
+  --shadow-composer: 0 2px 12px rgba(15, 17, 21, 0.055), 0 0 0 1px var(--border-l2);
+  --shadow-composer-focus: 0 6px 24px rgba(15, 17, 21, 0.08), 0 0 0 1px rgba(65, 118, 230, 0.36), 0 0 0 4px rgba(65, 118, 230, 0.08);
+  --shadow-drawer: 0 16px 40px rgba(15, 17, 21, 0.14);
+  --shadow-float: 0 4px 16px rgba(15, 17, 21, 0.10);
+
+  /* Radii & layout geometry */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-panel: 20px;
+  --radius-pill: 999px;
+
+  --sidebar-width: 268px;
+  --inspector-width: 396px;
+  --header-height: 50px;
+  --chat-max-width: 752px;
+
+  /* Fonts */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Monaco,
+    Consolas, "Liberation Mono", monospace;
+
+  --font-size-body: 14px;
+  --line-height-body: 24px;
+  --font-size-secondary: 13px;
+  --line-height-secondary: 20px;
+  --font-size-xs: 12px;
+
+  --scrollbar-thumb: rgba(15, 17, 21, 0.13);
+  --scrollbar-thumb-hover: rgba(15, 17, 21, 0.24);
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-base: var(--rgr-neutral-950);
+  --bg-sidebar: var(--rgr-neutral-900);
+  --bg-layer-1: var(--rgr-neutral-875);
+  --bg-layer-2: var(--rgr-neutral-850);
+  --bg-card: var(--rgr-neutral-875);
+  --bg-card-subtle: rgb(29, 29, 31);
+  --bg-card-hover: var(--rgr-neutral-850);
+  --bg-user-bubble: var(--rgr-neutral-850);
+  --bg-code: rgb(25, 26, 28);
+  --bg-code-banner: rgb(35, 36, 39);
+  --bg-inline-code: rgba(255, 255, 255, 0.08);
+  --bg-mask: rgba(0, 0, 0, 0.56);
+  --hero-glow: radial-gradient(680px 300px at 50% 34%, rgba(122, 170, 255, 0.085), transparent 72%);
+
+  --interactive-hover: rgba(255, 255, 255, 0.07);
+  --interactive-active: rgba(255, 255, 255, 0.12);
+  --interactive-hover-danger: rgba(242, 90, 90, 0.15);
+
+  --border-l1: rgba(255, 255, 255, 0.065);
+  --border-l2: rgba(255, 255, 255, 0.11);
+  --border-l3: rgba(255, 255, 255, 0.18);
+  --border-focus: var(--rgr-deepseek-400);
+
+  --text-primary: rgb(245, 247, 250);
+  --text-secondary: var(--rgr-neutral-300);
+  --text-tertiary: var(--rgr-neutral-400);
+  --text-caption: var(--rgr-neutral-600);
+  --text-link: var(--rgr-deepseek-400);
+
+  --btn-primary-bg: var(--rgr-neutral-50);
+  --btn-primary-hover: var(--rgr-neutral-200);
+  --btn-primary-fg: var(--rgr-neutral-1000);
+
+  --tone-info: var(--rgr-deepseek-400);
+  --tone-info-bg: var(--rgr-deepseek-800);
+  --tone-success: var(--rgr-green-400);
+  --tone-success-bg: var(--rgr-green-900);
+  --tone-warn: var(--rgr-amber-400);
+  --tone-warn-bg: var(--rgr-amber-900);
+  --tone-danger: var(--rgr-red-400);
+  --tone-danger-bg: var(--rgr-red-900);
+
+  /* Syntax highlighting (Dark — matched to dsh json-tree / shiki dark) */
+  --tok-kw: #c084fc;
+  --tok-str: #fca5a5;
+  --tok-num: #93c5fd;
+  --tok-prop: #67e8f9;
+  --tok-sym: #7aaaff;
+  --tok-type: #7dd3fc;
+  --tok-comment: #767d87;
+  --tok-meta: #9aa0a6;
+  --tok-add: #4ade80;
+  --tok-del: #f87171;
+
+  --toast-bg: var(--rgr-neutral-800);
+  --toast-fg: var(--rgr-neutral-00);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.22), 0 0 0 1px var(--border-l1);
+  --shadow-composer: 0 4px 16px rgba(0, 0, 0, 0.28), 0 0 0 1px var(--border-l2);
+  --shadow-composer-focus: 0 8px 28px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(122, 170, 255, 0.42), 0 0 0 4px rgba(122, 170, 255, 0.10);
+  --shadow-drawer: 0 20px 48px rgba(0, 0, 0, 0.52);
+  --shadow-float: 0 6px 20px rgba(0, 0, 0, 0.42);
+
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+}

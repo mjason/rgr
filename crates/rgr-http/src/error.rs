@@ -4,7 +4,7 @@
 use rgr_mruby::{Context, ModuleHandle};
 
 #[derive(Debug, Clone, Copy)]
-pub enum HttpErrorKind {
+pub(crate) enum HttpErrorKind {
     Error,
     Request,
     Response,
@@ -17,7 +17,7 @@ pub enum HttpErrorKind {
 }
 
 impl HttpErrorKind {
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Error => "error",
             Self::Request => "request",
@@ -31,7 +31,7 @@ impl HttpErrorKind {
         }
     }
 
-    pub fn from_wreq(err: &wreq::Error) -> Self {
+    pub(crate) fn from_wreq(err: &wreq::Error) -> Self {
         if err.is_redirect() {
             Self::TooManyRedirects
         } else if err.is_timeout() {
@@ -55,8 +55,7 @@ impl HttpErrorKind {
 }
 
 fn resolve_error_class(ctx: Context, kind: HttpErrorKind) -> ModuleHandle {
-    let http_mod = ctx.module_get(c"HTTP");
-    match kind {
+    let resolved = ctx.module_get(c"HTTP").and_then(|http_mod| match kind {
         HttpErrorKind::Error => http_mod.class_get(c"Error"),
         HttpErrorKind::Request => http_mod.class_get(c"RequestError"),
         HttpErrorKind::Response => http_mod.class_get(c"ResponseError"),
@@ -64,16 +63,16 @@ fn resolve_error_class(ctx: Context, kind: HttpErrorKind) -> ModuleHandle {
         HttpErrorKind::Timeout => http_mod.class_get(c"TimeoutError"),
         HttpErrorKind::ConnectTimeout => http_mod.class_get(c"ConnectTimeoutError"),
         HttpErrorKind::ReadTimeout => http_mod.class_get(c"ReadTimeoutError"),
-        HttpErrorKind::TooManyRedirects => {
-            let redirector = http_mod.class_get(c"Redirector");
-            redirector.class_get(c"TooManyRedirectsError")
-        }
+        HttpErrorKind::TooManyRedirects => http_mod
+            .class_get(c"Redirector")
+            .and_then(|redirector| redirector.class_get(c"TooManyRedirectsError")),
         HttpErrorKind::State => http_mod.class_get(c"StateError"),
-    }
+    });
+    resolved.unwrap_or_else(|| ctx.standard_error_class())
 }
 
 /// Drop `msg` before invoking `mrb_raise` (`longjmp`), preventing Rust heap leaks.
-pub fn raise_http_error(ctx: Context, kind: HttpErrorKind, msg: String) -> ! {
+pub(crate) fn raise_http_error(ctx: Context, kind: HttpErrorKind, msg: String) -> ! {
     let cls = resolve_error_class(ctx, kind);
     ctx.raise_owned(cls, msg)
 }

@@ -22,16 +22,16 @@ enum StdinMsg {
     Close,
 }
 
-pub struct NativeStdin {
+pub(crate) struct NativeStdin {
     tx: Option<mpsc::UnboundedSender<StdinMsg>>,
 }
 
-pub static STDIN_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
+pub(crate) static STDIN_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
     struct_name: c"RgrExecNativeStdin".as_ptr(),
     dfree: Some(drop_boxed_data::<NativeStdin>),
 };
 
-pub fn define_stdin_class(native_mod: ModuleHandle) -> ModuleHandle {
+pub(crate) fn define_stdin_class(native_mod: ModuleHandle) -> ModuleHandle {
     let cls = native_mod.define_data_class(c"Stdin", None);
     cls.define_method(c"write", stdin_write, args::req(1));
     cls.define_method(c"close", stdin_close, args::none());
@@ -259,9 +259,11 @@ fn kill_child_tree(child: &mut tokio::process::Child) {
 }
 
 fn raise_exec_error(ctx: Context, msg: String) -> ! {
-    let rgr = ctx.module_get(c"Rgr");
-    let exec_mod = rgr.module_get(c"Exec");
-    let err_cls = exec_mod.class_get(c"Error");
+    let err_cls = ctx
+        .module_get(c"Rgr")
+        .and_then(|rgr| rgr.module_get(c"Exec"))
+        .and_then(|exec_mod| exec_mod.class_get(c"Error"))
+        .unwrap_or_else(|| ctx.standard_error_class());
     ctx.raise_owned(err_cls, msg)
 }
 
@@ -421,10 +423,12 @@ fn spawn_async_impl(ctx: Context) -> Result<Value, String> {
         .spawn_cancellable(move |handle, cancel| run_async_child(spec, stdin_rx, handle, cancel));
 
     let stdin_obj = if let Some(tx) = stdin_tx {
-        let rgr = ctx.module_get(c"Rgr");
-        let exec_mod = rgr.module_get(c"Exec");
-        let native = exec_mod.module_get(c"Native");
-        let stdin_cls = native.class_get(c"Stdin");
+        let stdin_cls = ctx
+            .module_get(c"Rgr")
+            .and_then(|rgr| rgr.module_get(c"Exec"))
+            .and_then(|exec_mod| exec_mod.module_get(c"Native"))
+            .and_then(|native| native.class_get(c"Stdin"))
+            .ok_or_else(|| "Rgr::Exec::Native::Stdin class is not defined".to_owned())?;
         ctx.wrap_data(stdin_cls, NativeStdin { tx: Some(tx) }, &STDIN_DATA_TYPE)
     } else {
         Value::nil()
@@ -540,7 +544,7 @@ fn run_sync_impl(ctx: Context) -> Result<Value, String> {
 
 /* ---------- FFI entrypoints ---------- */
 
-pub unsafe extern "C" fn native_spawn_async(
+pub(crate) unsafe extern "C" fn native_spawn_async(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
@@ -552,7 +556,7 @@ pub unsafe extern "C" fn native_spawn_async(
     }
 }
 
-pub unsafe extern "C" fn native_run_sync(
+pub(crate) unsafe extern "C" fn native_run_sync(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {

@@ -15,7 +15,8 @@ use crate::client::{define_client_class, native_request, native_request_async};
 use crate::error::{HttpErrorKind, raise_http_error};
 use crate::stream::define_stream_class;
 
-const HTTP_RB_SOURCE: &str = include_str!("../mrblib/http.rb");
+/// Embedded Ruby source for `HTTP` (`http.rb`).
+pub const HTTP_RB_SOURCE: &str = include_str!("../mrblib/http.rb");
 
 /// RBS signature text for `rgr-http`.
 pub const HTTP_RBS: &str = include_str!("../sig/http.rbs");

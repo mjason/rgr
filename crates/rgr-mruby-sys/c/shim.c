@@ -155,6 +155,34 @@ struct RClass *rgr_mrb_standard_error_class(mrb_state *mrb) {
     return mrb->eStandardError_class;
 }
 
+struct RClass *rgr_mrb_try_class_get_under(mrb_state *mrb, struct RClass *outer, const char *name) {
+    struct RClass *base = outer ? outer : mrb->object_class;
+    mrb_sym sym = mrb_intern_cstr(mrb, name);
+    mrb_value base_val = mrb_obj_value(base);
+    if (!mrb_const_defined_at(mrb, base_val, sym)) {
+        return NULL;
+    }
+    mrb_value v = mrb_const_get(mrb, base_val, sym);
+    if (mrb_type(v) == MRB_TT_CLASS) {
+        return mrb_class_ptr(v);
+    }
+    return NULL;
+}
+
+struct RClass *rgr_mrb_try_module_get_under(mrb_state *mrb, struct RClass *outer, const char *name) {
+    struct RClass *base = outer ? outer : mrb->object_class;
+    mrb_sym sym = mrb_intern_cstr(mrb, name);
+    mrb_value base_val = mrb_obj_value(base);
+    if (!mrb_const_defined_at(mrb, base_val, sym)) {
+        return NULL;
+    }
+    mrb_value v = mrb_const_get(mrb, base_val, sym);
+    if (mrb_type(v) == MRB_TT_MODULE || mrb_type(v) == MRB_TT_CLASS) {
+        return mrb_class_ptr(v);
+    }
+    return NULL;
+}
+
 int rgr_mrb_gc_arena_save(mrb_state *mrb) {
     return mrb_gc_arena_save(mrb);
 }

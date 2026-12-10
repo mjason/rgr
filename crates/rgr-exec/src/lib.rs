@@ -10,7 +10,8 @@ use rgr_mruby::{Context, HostModule, RuntimeError, args};
 
 use crate::process::{define_stdin_class, native_run_sync, native_spawn_async};
 
-const EXEC_RB_SOURCE: &str = include_str!("../mrblib/exec.rb");
+/// Embedded Ruby source for `Rgr::Exec`.
+pub const EXEC_RB_SOURCE: &str = include_str!("../mrblib/exec.rb");
 
 /// RBS signature text for `rgr-exec`.
 pub const EXEC_RBS: &str = include_str!("../sig/exec.rbs");

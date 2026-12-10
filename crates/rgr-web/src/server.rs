@@ -1,0 +1,518 @@
+//! Axum HTTP and WebSocket server hosting the zero-build Web Components shell
+//! and bridging browser clients to the in-process ACP Agent VM.
+
+use std::collections::HashMap;
+use std::env;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::process::Command;
+
+use axum::Router;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::get;
+use futures_util::{SinkExt, StreamExt};
+use rgr_acp::AcpEndpoint;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+use crate::assets::{
+    OverlayLookup, embedded_asset, list_plugin_files_async, mime_for_path,
+    resolve_overlay_file_async,
+};
+use crate::auth::{AuthToken, is_valid_origin};
+use crate::hub::AcpHub;
+
+/// Controls whether `rgr web` opens the local system browser on startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserOpen {
+    /// Open the browser automatically unless running inside an SSH session.
+    #[default]
+    Auto,
+    /// Never launch a browser automatically (always print the launch URL only).
+    Never,
+}
+
+/// Configuration for the embedded `rgr-web` server.
+#[derive(Debug, Clone)]
+pub struct WebServerConfig {
+    /// IP address to bind (`127.0.0.1` for local-only, `0.0.0.0` for LAN access).
+    pub host: IpAddr,
+    /// TCP port to bind (`0` selects an ephemeral OS port).
+    pub port: u16,
+    /// Optional `.rgr/web` directory for user/agent CSS and plugin ESM overrides.
+    pub web_dir: PathBuf,
+    /// Optional file path (e.g. `.rgr/.web_token`) used to persist the auth token
+    /// across server restarts so open browser tabs reconnect seamlessly.
+    pub token_file: Option<PathBuf>,
+    /// When `true` and `token_file` is set, rotate the stored token on startup.
+    pub rotate_token: bool,
+    /// Browser auto-launch policy.
+    pub browser_open: BrowserOpen,
+}
+
+impl Default for WebServerConfig {
+    fn default() -> Self {
+        Self {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 7878,
+            web_dir: PathBuf::from(".rgr/web"),
+            token_file: None,
+            rotate_token: false,
+            browser_open: BrowserOpen::Auto,
+        }
+    }
+}
+
+/// Best-effort detection of the primary outbound LAN IPv4 address using the OS
+/// routing table (sends no network packets).
+#[must_use]
+pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect((Ipv4Addr::new(192, 0, 2, 1), 80)).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+        _ => None,
+    }
+}
+
+/// Handle to a running web server created by [`start_web_server`], providing its
+/// bound address, one-time authenticated launch URL, and graceful shutdown trigger.
+#[derive(Debug)]
+pub struct RunningWebServer {
+    addr: SocketAddr,
+    token: AuthToken,
+    hub: AcpHub,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>,
+}
+
+impl Drop for RunningWebServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.hub.close_agent();
+    }
+}
+
+impl RunningWebServer {
+    /// Local socket address the server is listening on.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Authentication token for programmatic clients / tests.
+    #[must_use]
+    pub const fn token(&self) -> &AuthToken {
+        &self.token
+    }
+
+    fn local_host(&self) -> String {
+        match self.addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_owned(),
+            IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_owned(),
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        }
+    }
+
+    /// One-time authenticated launch URL for local access (`http://127.0.0.1:<port>/?token=...`,
+    /// or the bound host IP when bound to a specific non-wildcard address).
+    #[must_use]
+    pub fn launch_url(&self) -> String {
+        format!(
+            "http://{}:{}/?token={}",
+            self.local_host(),
+            self.addr.port(),
+            self.token.as_str()
+        )
+    }
+
+    /// One-time authenticated LAN launch URL when bound to a non-loopback interface.
+    #[must_use]
+    pub fn lan_launch_url(&self) -> Option<String> {
+        let ip = self.addr.ip();
+        if ip.is_loopback() {
+            return None;
+        }
+        let lan_host = if ip.is_unspecified() {
+            detect_lan_ipv4()?.to_string()
+        } else {
+            match ip {
+                IpAddr::V4(v4) => v4.to_string(),
+                IpAddr::V6(v6) => format!("[{v6}]"),
+            }
+        };
+        Some(format!(
+            "http://{lan_host}:{}/?token={}",
+            self.addr.port(),
+            self.token.as_str()
+        ))
+    }
+
+    /// Plain base URL matching [`Self::launch_url`] without query parameters.
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}/", self.local_host(), self.addr.port())
+    }
+
+    /// Access the underlying WS-to-ACP hub.
+    #[must_use]
+    pub const fn hub(&self) -> &AcpHub {
+        &self.hub
+    }
+
+    /// Request graceful shutdown and wait for the HTTP server task to finish.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying TCP server exited with an I/O error.
+    pub async fn shutdown(mut self) -> Result<(), crate::WebError> {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.hub.close_agent();
+        if let Some(handle) = self.join_handle.take() {
+            handle
+                .await
+                .map_err(crate::WebError::TaskJoin)?
+                .map_err(crate::WebError::Io)?;
+        }
+        Ok(())
+    }
+
+    /// Wait until either the server stops on its own or a Ctrl-C signal arrives.
+    ///
+    /// # Errors
+    /// Returns an error if waiting for shutdown or serving fails.
+    pub async fn wait_until_ctrl_c(mut self) -> Result<(), crate::WebError> {
+        let mut shutdown_tx = self.shutdown_tx.take();
+        let Some(mut join_handle) = self.join_handle.take() else {
+            return Ok(());
+        };
+
+        tokio::select! {
+            ctrl = tokio::signal::ctrl_c() => {
+                let _ = ctrl;
+                if let Some(tx) = shutdown_tx.take() {
+                    let _ = tx.send(());
+                }
+                self.hub.close_agent();
+                join_handle
+                    .await
+                    .map_err(crate::WebError::TaskJoin)?
+                    .map_err(crate::WebError::Io)
+            }
+            served = &mut join_handle => {
+                self.hub.close_agent();
+                served
+                    .map_err(crate::WebError::TaskJoin)?
+                    .map_err(crate::WebError::Io)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    token: AuthToken,
+    port: u16,
+    allow_lan: bool,
+    web_dir: PathBuf,
+    hub: AcpHub,
+}
+
+/// Start the embedded Axum web server connected to `agent_client_endpoint`.
+///
+/// # Errors
+/// Returns [`crate::WebError`] if generating the auth token or binding the socket fails.
+pub async fn start_web_server(
+    config: WebServerConfig,
+    agent_client_endpoint: AcpEndpoint,
+) -> Result<RunningWebServer, crate::WebError> {
+    let token = match (&config.token_file, config.rotate_token) {
+        (Some(path), true) => AuthToken::rotate_at(path),
+        (Some(path), false) => AuthToken::load_or_create(path),
+        (None, _) => AuthToken::generate(),
+    }
+    .map_err(crate::WebError::Token)?;
+    let bind_addr = SocketAddr::new(config.host, config.port);
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| crate::WebError::Bind {
+            addr: bind_addr,
+            source: e,
+        })?;
+    let addr = listener.local_addr().map_err(|e| crate::WebError::Bind {
+        addr: bind_addr,
+        source: e,
+    })?;
+
+    let hub = AcpHub::spawn(agent_client_endpoint);
+    let state = AppState {
+        token: token.clone(),
+        port: addr.port(),
+        allow_lan: !addr.ip().is_loopback(),
+        web_dir: config.web_dir,
+        hub: hub.clone(),
+    };
+
+    let app = Router::new()
+        .route("/", get(handle_root))
+        .route("/ws", get(handle_ws))
+        .route("/custom.css", get(handle_custom_css))
+        .route("/api/plugins", get(handle_plugins_manifest))
+        .route("/plugins/{*path}", get(handle_plugin_file))
+        .route("/assets/{*path}", get(handle_asset))
+        .with_state(state);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let join_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    Ok(RunningWebServer {
+        addr,
+        token,
+        hub,
+        shutdown_tx: Some(shutdown_tx),
+        join_handle: Some(join_handle),
+    })
+}
+
+/// Detect whether the current process is running inside an SSH session.
+#[must_use]
+pub fn is_ssh_session() -> bool {
+    env::var_os("SSH_CONNECTION").is_some()
+        || env::var_os("SSH_TTY").is_some()
+        || env::var_os("SSH_CLIENT").is_some()
+}
+
+/// Best-effort open a URL in the user's default browser when appropriate.
+pub fn maybe_open_browser(url: &str, mode: BrowserOpen) {
+    if mode == BrowserOpen::Never || is_ssh_session() {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    let spawned = Command::new("open").arg(url).spawn();
+
+    #[cfg(target_os = "linux")]
+    let spawned = Command::new("xdg-open").arg(url).spawn();
+
+    #[cfg(target_os = "windows")]
+    let spawned = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    if let Ok(mut child) = spawned {
+        let _ = std::thread::Builder::new()
+            .name("rgr-open-browser".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
+async fn handle_root(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    // Exchange `?token=...` into an `HttpOnly; SameSite=Strict` cookie and redirect to `/`.
+    if let Some(candidate) = params.get("token") {
+        if state.token.matches(candidate) {
+            let mut resp = Redirect::to("/").into_response();
+            if let Ok(cookie) = HeaderValue::from_str(&state.token.set_cookie_header()) {
+                resp.headers_mut().insert(header::SET_COOKIE, cookie);
+            }
+            return resp;
+        }
+        return unauthorized_page();
+    }
+
+    if !state.token.is_authorized(&headers) {
+        return unauthorized_page();
+    }
+
+    serve_overlay_or_embedded(state.web_dir, "index.html").await
+}
+
+async fn handle_asset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(path): AxumPath<String>,
+) -> Response {
+    if !state.token.is_authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rel = format!("assets/{path}");
+    serve_overlay_or_embedded(state.web_dir, &rel).await
+}
+
+async fn handle_custom_css(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.token.is_authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match resolve_overlay_file_async(state.web_dir, "custom.css".to_owned()).await {
+        OverlayLookup::Found(file_path) => match tokio::fs::read(&file_path).await {
+            Ok(bytes) => text_response(StatusCode::OK, "text/css; charset=utf-8", bytes),
+            Err(_) => text_response(StatusCode::OK, "text/css; charset=utf-8", Vec::new()),
+        },
+        OverlayLookup::Missing => text_response(
+            StatusCode::OK,
+            "text/css; charset=utf-8",
+            b"/* Optional overrides: place CSS in .rgr/web/custom.css */\n".to_vec(),
+        ),
+        OverlayLookup::Forbidden => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+async fn handle_plugins_manifest(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !state.token.is_authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let plugins = list_plugin_files_async(state.web_dir).await;
+    let body = serde_json::json!({ "plugins": plugins }).to_string();
+    text_response(
+        StatusCode::OK,
+        "application/json; charset=utf-8",
+        body.into_bytes(),
+    )
+}
+
+async fn handle_plugin_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(path): AxumPath<String>,
+) -> Response {
+    if !state.token.is_authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let rel = format!("plugins/{path}");
+    match resolve_overlay_file_async(state.web_dir, rel).await {
+        OverlayLookup::Found(file_path) => match tokio::fs::read(&file_path).await {
+            Ok(bytes) => text_response(StatusCode::OK, mime_for_path(&file_path), bytes),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
+        OverlayLookup::Missing => StatusCode::NOT_FOUND.into_response(),
+        OverlayLookup::Forbidden => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+async fn handle_ws(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !state.token.is_authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !is_valid_origin(&headers, state.port, state.allow_lan) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let hub = state.hub.clone();
+    ws.on_upgrade(move |socket| drive_ws(socket, hub))
+}
+
+async fn drive_ws(socket: WebSocket, hub: AcpHub) {
+    let mut client = hub.attach();
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    loop {
+        tokio::select! {
+            outbound = client.next_outbound() => {
+                let Some(line) = outbound else {
+                    let _ = ws_tx.close().await;
+                    break;
+                };
+                if ws_tx.send(Message::Text(line.into())).await.is_err() {
+                    break;
+                }
+            }
+            inbound = ws_rx.next() => {
+                match inbound {
+                    Some(Ok(Message::Text(text))) => {
+                        if client.forward_inbound(&text).is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn serve_overlay_or_embedded(web_dir: PathBuf, rel_path: &str) -> Response {
+    match resolve_overlay_file_async(web_dir, rel_path.to_owned()).await {
+        OverlayLookup::Found(file_path) => match tokio::fs::read(&file_path).await {
+            Ok(bytes) => return text_response(StatusCode::OK, mime_for_path(&file_path), bytes),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+        OverlayLookup::Missing => {}
+        OverlayLookup::Forbidden => return StatusCode::FORBIDDEN.into_response(),
+    }
+
+    if let Some(asset) = embedded_asset(rel_path) {
+        return text_response(
+            StatusCode::OK,
+            asset.content_type,
+            asset.body.as_bytes().to_vec(),
+        );
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn text_response(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Response {
+    let mut resp = (status, body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    resp
+}
+
+fn unauthorized_page() -> Response {
+    let html = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>rgr — Authentication Required</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: grid; place-items: center; min-height: 100dvh; margin: 0; background: #151517; color: #f9fafb; }
+    main { max-width: 420px; padding: 28px; border-radius: 16px; background: #1b1b1c; border: 1px solid rgba(255,255,255,0.12); }
+    h1 { margin: 0 0 10px; font-size: 18px; font-weight: 600; }
+    p { margin: 0; font-size: 14px; line-height: 1.6; color: #cfd3d6; }
+    code { padding: 2px 6px; border-radius: 6px; background: #2c2c2e; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Authentication Required</h1>
+    <p>Open <code>rgr web</code> using the one-time launch URL printed in your terminal (containing <code>?token=...</code>) to establish a local session cookie.</p>
+  </main>
+</body>
+</html>"#;
+    text_response(
+        StatusCode::UNAUTHORIZED,
+        "text/html; charset=utf-8",
+        html.as_bytes().to_vec(),
+    )
+}

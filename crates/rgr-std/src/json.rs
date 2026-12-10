@@ -105,12 +105,14 @@ pub fn json_to_mrb(ctx: Context, val: &JsonValue) -> Value {
 }
 
 fn raise_json_error(ctx: Context, class_name: &CStr, msg: String) -> ! {
-    let json_mod = ctx.module_get(c"JSON");
-    let err_cls = json_mod.class_get(class_name);
+    let err_cls = ctx
+        .module_get(c"JSON")
+        .and_then(|json_mod| json_mod.class_get(class_name))
+        .unwrap_or_else(|| ctx.standard_error_class());
     ctx.raise_owned(err_cls, msg)
 }
 
-pub fn define_json_module(ctx: Context) -> ModuleHandle {
+pub(crate) fn define_json_module(ctx: Context) -> ModuleHandle {
     let json_mod = ctx.define_module(c"JSON");
     let std_err = ctx.standard_error_class();
     let json_err = json_mod.define_class(c"JSONError", Some(std_err));

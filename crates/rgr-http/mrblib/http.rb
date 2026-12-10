@@ -589,6 +589,11 @@ module HTTP
       te ? te.to_s.downcase.include?("chunked") : false
     end
 
+    def chunked?
+      te = @headers[Headers::TRANSFER_ENCODING]
+      te ? te.to_s.downcase.include?("chunked") : false
+    end
+
     def cookies
       return @cookies if @cookies
       jar = CookieJar.new
@@ -640,6 +645,46 @@ module HTTP
 
       def closed?
         @closed
+      end
+
+      def connection_closed?
+        @closed
+      end
+
+      def readpartial(size = nil)
+        raise HTTP::StateError, "body has already been consumed via to_s" if @contents
+        @read_buf ||= +""
+        while @read_buf.empty? && !@closed
+          ev = Rgr::Loop.next_event(@task_id)
+          break unless ev
+          case ev[:kind]
+          when :http_chunk
+            @read_buf << ev[:data]
+          when :http_end
+            @closed = true
+            @cancel_token.unwatch(@task_id) if @cancel_token
+            break
+          when :cancelled
+            @cancelled = true
+            @closed = true
+            @cancel_token.unwatch(@task_id) if @cancel_token
+            break
+          when :http_error
+            @closed = true
+            @cancel_token.unwatch(@task_id) if @cancel_token
+            HTTP.raise_error_kind(ev[:error_kind], ev[:message])
+          end
+        end
+        return nil if @read_buf.empty?
+        if size && size.to_i > 0 && @read_buf.bytesize > size.to_i
+          out = @read_buf.byteslice(0, size.to_i)
+          @read_buf = @read_buf.byteslice(size.to_i, @read_buf.bytesize - size.to_i)
+          out
+        else
+          out = @read_buf
+          @read_buf = +""
+          out
+        end
       end
 
       def each(&block)
@@ -742,6 +787,11 @@ module HTTP
     def content_length
       val = @headers[Headers::CONTENT_LENGTH]
       val ? val.to_i : nil
+    end
+
+    def chunked?
+      te = @headers[Headers::TRANSFER_ENCODING]
+      te ? te.to_s.downcase.include?("chunked") : false
     end
 
     def cookies
@@ -992,7 +1042,13 @@ module HTTP
     def trace_async(uri, options = {});   request_async(:trace, uri, options); end
 
     def request(verb, uri, options = {})
-      spec = build_request_spec(verb, uri, options)
+      opts_hash = options ? options.dup : {}
+      force_sync = opts_hash.delete(:sync)
+      if !force_sync && defined?(Rgr::Loop) && Rgr::Loop.running?
+        return request_async(verb, uri, opts_hash)
+      end
+
+      spec = build_request_spec(verb, uri, opts_hash)
 
       raw = if @native_client
               @native_client.request(spec)
@@ -1017,7 +1073,7 @@ module HTTP
       raise HTTP::StateError, "request_async must be called inside Rgr::Loop.run { ... }" unless Rgr::Loop.running?
 
       opts_hash = options ? options.dup : {}
-      cancel_token = opts_hash.delete(:cancel)
+      cancel_token = opts_hash.delete(:cancel) || Rgr::Loop.current_cancel
       raise Rgr::Loop::CancelledError, "request cancelled before start" if cancel_token && cancel_token.cancelled?
 
       spec = build_request_spec(verb, uri, opts_hash)

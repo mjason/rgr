@@ -112,6 +112,296 @@ module Rgr
     end
   end
 
+  # ---------- In-Memory Embedded Ruby Source Registry ----------
+
+  module Source
+    class << self
+      def register(name, ruby_source)
+        REGISTRY[name.to_s] = ruby_source.to_s
+        nil
+      end
+
+      def list
+        REGISTRY.keys.sort
+      end
+
+      # Return metadata `{ name:, lines:, bytes: }` for every built-in module.
+      def summary
+        list.map do |name|
+          src = REGISTRY[name]
+          { name: name, lines: src.lines.length, bytes: src.bytesize }
+        end
+      end
+
+      # Read an embedded Ruby module's full source or a 1-based inclusive line slice.
+      def read(name, start_line: nil, end_line: nil, numbered: false)
+        src = REGISTRY[name.to_s]
+        return nil unless src
+
+        if start_line.nil? && end_line.nil? && !numbered
+          return src
+        end
+
+        lines = src.lines
+        total = lines.length
+        s = start_line ? [start_line.to_i, 1].max : 1
+        e = end_line ? [end_line.to_i, total].min : total
+        return "" if s > e || s > total
+
+        selected = lines[(s - 1)..(e - 1)] || []
+        return selected.join unless numbered
+
+        width = e.to_s.length
+        out = +""
+        selected.each_with_index do |line, idx|
+          no = (s + idx).to_s.rjust(width)
+          out << "#{no}: #{line}"
+        end
+        out
+      end
+
+      # Search all embedded Ruby sources by String (case-insensitive) or Regexp.
+      def search(query)
+        matcher = query.is_a?(Regexp) ? query : Regexp.new(Regexp.escape(query.to_s), Regexp::IGNORECASE)
+        matches = []
+        list.each do |name|
+          content = REGISTRY[name]
+          line_no = 0
+          content.each_line do |line|
+            line_no += 1
+            if matcher =~ line
+              matches << { name: name, line: line_no, text: line.rstrip }
+            end
+          end
+        end
+        matches
+      end
+
+      # Locate a built-in class, module, or method definition and return its source.
+      #
+      # Examples:
+      #   Rgr::Source.method_source("RgrAgent::Runtime#wire_default_ui")
+      #   Rgr::Source.method_source("RgrAgent.build_system_prompt")
+      #   Rgr::Source.method_source(RgrAgent::Memory, :compact!)
+      #   Rgr::Source.method_source("RgrAgent::Memory")
+      def method_source(target, method_name = nil)
+        scope_name, meth, kind = parse_target(target, method_name)
+
+        candidates = list
+        if scope_name && scope_name.start_with?("RgrAgent")
+          agent_first = candidates.select { |n| n.start_with?("agent/") }
+          candidates = agent_first + (candidates - agent_first)
+        end
+
+        if meth
+          candidates.each do |mod_name|
+            hit = find_method_in_source(mod_name, REGISTRY[mod_name], scope_name, meth, kind)
+            return hit if hit
+          end
+          nil
+        elsif scope_name
+          candidates.each do |mod_name|
+            hit = find_scope_in_source(mod_name, REGISTRY[mod_name], scope_name)
+            return hit if hit
+          end
+          nil
+        else
+          nil
+        end
+      end
+
+      alias locate method_source
+
+      # Optionally materialize all embedded `.rb` sources into a directory on disk.
+      def export_to(dir)
+        target_dir = dir.to_s.sub(%r{/+\z}, "")
+        Rgr::Native.mkdir_p(target_dir)
+        written = []
+        list.each do |name|
+          path = "#{target_dir}/#{name}.rb"
+          parent = path.rindex("/") ? path[0, path.rindex("/")] : target_dir
+          Rgr::Native.mkdir_p(parent)
+          ::File.open(path, "w") { |f| f.write(REGISTRY[name]) }
+          written << path
+        end
+        written
+      end
+
+      private
+
+      def parse_target(target, method_name)
+        if method_name
+          scope = target ? target.to_s.sub(/\A::/, "") : nil
+          m = method_name.to_s
+          kind = nil
+          if m.start_with?("#")
+            kind = :instance
+            m = m[1..-1]
+          elsif m.start_with?(".")
+            kind = :singleton
+            m = m[1..-1]
+          end
+          return [scope, m, kind]
+        end
+
+        raw = target.to_s.strip.sub(/\A::/, "")
+        if (idx = raw.index("#"))
+          scope = raw[0, idx]
+          [scope.empty? ? nil : scope, raw[(idx + 1)..-1], :instance]
+        elsif (md = /\A([A-Z][\w:]*)\.([^\s]+)\z/.match(raw))
+          [md[1], md[2], :singleton]
+        elsif /\A[A-Z][\w:]*\z/.match(raw)
+          [raw, nil, nil]
+        else
+          [nil, raw, nil]
+        end
+      end
+
+      def leading_indent(line)
+        m = /\A(\s*)/.match(line)
+        m ? m[1].length : 0
+      end
+
+      def current_scope_name(stack)
+        parts = []
+        stack.each do |frame|
+          parts << frame[:name] if frame[:name]
+        end
+        parts.join("::")
+      end
+
+      def in_singleton_block?(stack)
+        stack.any? { |f| f[:singleton] }
+      end
+
+      def scope_matches?(stack, expected_scope)
+        return true if expected_scope.nil? || expected_scope.empty?
+        cur = current_scope_name(stack)
+        cur == expected_scope || cur.end_with?("::#{expected_scope}")
+      end
+
+      def extract_indented_block(lines, start_idx, indent)
+        first = lines[start_idx]
+        # Single-line definition such as `def foo; 1; end` or `class Err < StandardError; end`
+        if /\A\s*(?:def|class|module)\b.*\bend\s*(?:#.*)?\z/.match(first)
+          return [start_idx + 1, start_idx + 1, first]
+        end
+
+        end_idx = start_idx
+        i = start_idx + 1
+        while i < lines.length
+          line = lines[i]
+          if leading_indent(line) == indent && /\A\s*end\b/.match(line)
+            end_idx = i
+            break
+          end
+          i += 1
+        end
+        [start_idx + 1, end_idx + 1, lines[start_idx..end_idx].join]
+      end
+
+      def find_method_in_source(mod_name, src, expected_scope, meth, kind)
+        lines = src.lines
+        stack = []
+        escaped = Regexp.escape(meth)
+        self_re = Regexp.new("\\A\\s*def\\s+self\\.#{escaped}(?:[\\s(;]|\\z)")
+        plain_re = Regexp.new("\\A\\s*def\\s+#{escaped}(?:[\\s(;]|\\z)")
+
+        lines.each_with_index do |line, idx|
+          stripped = line.strip
+          next if stripped.empty? || stripped.start_with?("#")
+
+          indent = leading_indent(line)
+          while !stack.empty? && indent <= stack.last[:indent]
+            if indent == stack.last[:indent] && /\Aend\b/.match(stripped)
+              stack.pop
+              break
+            elsif indent < stack.last[:indent]
+              stack.pop
+            else
+              break
+            end
+          end
+
+          if (md = /\A(?:module|class)\s+([A-Z][\w:]*)/.match(stripped))
+            unless /\bend\s*(?:#.*)?\z/.match(stripped)
+              stack.push({ indent: indent, name: md[1], singleton: false })
+            end
+            next
+          elsif /\Aclass\s*<<\s*self\b/.match(stripped)
+            stack.push({ indent: indent, name: nil, singleton: true })
+            next
+          end
+
+          next unless scope_matches?(stack, expected_scope)
+
+          matched =
+            if kind == :singleton
+              !!self_re.match(line) || (in_singleton_block?(stack) && !!plain_re.match(line))
+            elsif kind == :instance
+              !in_singleton_block?(stack) && !!plain_re.match(line)
+            else
+              !!self_re.match(line) || !!plain_re.match(line)
+            end
+
+          if matched
+            s_line, e_line, body = extract_indented_block(lines, idx, indent)
+            return {
+              name: mod_name,
+              scope: current_scope_name(stack),
+              method: meth,
+              start_line: s_line,
+              end_line: e_line,
+              source: body
+            }
+          end
+        end
+        nil
+      end
+
+      def find_scope_in_source(mod_name, src, expected_scope)
+        lines = src.lines
+        stack = []
+
+        lines.each_with_index do |line, idx|
+          stripped = line.strip
+          next if stripped.empty? || stripped.start_with?("#")
+
+          indent = leading_indent(line)
+          while !stack.empty? && indent <= stack.last[:indent]
+            if indent == stack.last[:indent] && /\Aend\b/.match(stripped)
+              stack.pop
+              break
+            elsif indent < stack.last[:indent]
+              stack.pop
+            else
+              break
+            end
+          end
+
+          if (md = /\A(?:module|class)\s+([A-Z][\w:]*)/.match(stripped))
+            one_liner = !!/\bend\s*(?:#.*)?\z/.match(stripped)
+            stack.push({ indent: indent, name: md[1], singleton: false })
+            if scope_matches?(stack, expected_scope)
+              s_line, e_line, body = extract_indented_block(lines, idx, indent)
+              return {
+                name: mod_name,
+                scope: current_scope_name(stack),
+                start_line: s_line,
+                end_line: e_line,
+                source: body
+              }
+            end
+            stack.pop if one_liner
+          elsif /\Aclass\s*<<\s*self\b/.match(stripped)
+            stack.push({ indent: indent, name: nil, singleton: true })
+          end
+        end
+        nil
+      end
+    end
+  end
+
   # ---------- Host Supervisor Reboot Contract ----------
 
   module Host

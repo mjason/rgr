@@ -2,7 +2,7 @@
 //!
 //! Supports both:
 //! - **In-process duplex channels** (`AcpEndpoint::in_process_pair`) for the
-//!   2-thread architecture (Thread 1 TUI VM <-> Thread 2 Agent VM)
+//!   embedded Web server (`rgr web` Axum Hub <-> Agent VM) and tests
 //! - **Stdio NDJSON** (`AcpEndpoint::stdio`) for headless `rgr --acp` servers
 //!   consumed by external editors (Zed, Neovim, `JetBrains`, etc.)
 //!
@@ -121,6 +121,14 @@ impl AcpEndpoint {
             }
             None => false,
         }
+    }
+
+    /// Receive the next raw JSON-RPC line asynchronously from the peer.
+    ///
+    /// Returns `None` once the peer closes its outgoing channel.
+    pub async fn recv_line(&self) -> Option<String> {
+        let mut rx = self.inner.rx.lock().await;
+        rx.recv().await
     }
 
     /// Close the outgoing side of this endpoint (signals EOF to the peer).

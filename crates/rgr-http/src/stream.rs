@@ -14,14 +14,14 @@ use crate::error::{HttpErrorKind, raise_http_error};
 
 type BoxedByteStream = Pin<Box<dyn Stream<Item = wreq::Result<Bytes>> + Send + 'static>>;
 
-pub struct NativeStream {
+pub(crate) struct NativeStream {
     stream: Option<BoxedByteStream>,
     buffer: Vec<u8>,
     closed: bool,
 }
 
 impl NativeStream {
-    pub fn new(stream: BoxedByteStream) -> Self {
+    pub(crate) fn new(stream: BoxedByteStream) -> Self {
         Self {
             stream: Some(stream),
             buffer: Vec::new(),
@@ -29,11 +29,11 @@ impl NativeStream {
         }
     }
 
-    pub const fn is_closed(&self) -> bool {
+    pub(crate) const fn is_closed(&self) -> bool {
         self.closed
     }
 
-    pub fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.stream = None;
         self.buffer.clear();
         self.closed = true;
@@ -41,7 +41,7 @@ impl NativeStream {
 
     /// Read at most `max_bytes` (or the next full network chunk if `None`).
     /// Returns `Ok(None)` at EOF.
-    pub fn read_chunk(
+    pub(crate) fn read_chunk(
         &mut self,
         max_bytes: Option<usize>,
     ) -> Result<Option<Vec<u8>>, (HttpErrorKind, String)> {
@@ -93,7 +93,7 @@ impl NativeStream {
     }
 
     /// Drain all remaining bytes from the stream into one contiguous buffer.
-    pub fn read_all(&mut self) -> Result<Vec<u8>, (HttpErrorKind, String)> {
+    pub(crate) fn read_all(&mut self) -> Result<Vec<u8>, (HttpErrorKind, String)> {
         let mut out = Vec::new();
         if !self.buffer.is_empty() {
             out.append(&mut self.buffer);
@@ -137,12 +137,12 @@ impl NativeStream {
     }
 }
 
-pub static STREAM_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
+pub(crate) static STREAM_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
     struct_name: c"RgrHttpNativeStream".as_ptr(),
     dfree: Some(drop_boxed_data::<NativeStream>),
 };
 
-pub fn define_stream_class(native_mod: ModuleHandle) -> ModuleHandle {
+pub(crate) fn define_stream_class(native_mod: ModuleHandle) -> ModuleHandle {
     let cls = native_mod.define_data_class(c"Stream", None);
     cls.define_method(c"read_chunk", stream_read_chunk, args::opt(1));
     cls.define_method(c"read_all", stream_read_all, args::none());

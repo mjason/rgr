@@ -79,13 +79,34 @@ pub fn prepend_load_paths(ctx: Context, dirs: &[String]) -> Result<(), RuntimeEr
 /// Register an `.rbs` signature document into `Rgr::Docs` on the given VM.
 ///
 /// # Errors
-/// Currently infallible, returning `Ok(())` once registered.
+/// Returns [`RuntimeError`] if `StdModule` has not been mounted on this VM.
 pub fn register_doc(ctx: Context, name: &str, rbs: &str) -> Result<(), RuntimeError> {
-    let rgr = ctx.module_get(c"Rgr");
-    let docs = rgr.module_get(c"Docs");
-    if let Some(map) = docs.const_get(c"REGISTRY") {
-        ctx.hash_set(map, ctx.str(name), ctx.str(rbs));
-    }
+    let map = ctx
+        .module_get(c"Rgr")
+        .and_then(|rgr| rgr.module_get(c"Docs"))
+        .and_then(|docs| docs.const_get(c"REGISTRY"))
+        .ok_or_else(|| RuntimeError::Ruby {
+            message: "Rgr::Docs::REGISTRY not initialized (mount StdModule first)".to_owned(),
+            backtrace: Vec::new(),
+        })?;
+    ctx.hash_set(map, ctx.str(name), ctx.str(rbs));
+    Ok(())
+}
+
+/// Register an embedded Ruby source module into `Rgr::Source` on the given VM.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if `StdModule` has not been mounted on this VM.
+pub fn register_source(ctx: Context, name: &str, ruby_source: &str) -> Result<(), RuntimeError> {
+    let map = ctx
+        .module_get(c"Rgr")
+        .and_then(|rgr| rgr.module_get(c"Source"))
+        .and_then(|source| source.const_get(c"REGISTRY"))
+        .ok_or_else(|| RuntimeError::Ruby {
+            message: "Rgr::Source::REGISTRY not initialized (mount StdModule first)".to_owned(),
+            backtrace: Vec::new(),
+        })?;
+    ctx.hash_set(map, ctx.str(name), ctx.str(ruby_source));
     Ok(())
 }
 
@@ -103,8 +124,7 @@ impl StdModule {
 }
 
 fn get_bridge(ctx: Context) -> Option<HostBridge> {
-    let rgr = ctx.module_get(c"Rgr");
-    let native = rgr.module_get(c"Native");
+    let native = ctx.module_get(c"Rgr")?.module_get(c"Native")?;
     let inst = native.const_get(c"HOST_BRIDGE")?;
     // SAFETY: `HOST_BRIDGE` is always allocated with `BridgeHolder` and `BRIDGE_DATA_TYPE`.
     unsafe {
@@ -235,6 +255,25 @@ unsafe extern "C" fn native_disarm_eval_guard(
     Value::nil().into_raw()
 }
 
+unsafe extern "C" fn native_pause_eval_guard(
+    mrb: *mut sys::mrb_state,
+    _self_val: sys::mrb_value,
+) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
+    let ctx = unsafe { Context::from_raw(mrb) };
+    Value::bool(ctx.pause_eval_guard()).into_raw()
+}
+
+unsafe extern "C" fn native_resume_eval_guard(
+    mrb: *mut sys::mrb_state,
+    _self_val: sys::mrb_value,
+) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
+    let ctx = unsafe { Context::from_raw(mrb) };
+    ctx.resume_eval_guard();
+    Value::nil().into_raw()
+}
+
 fn host_request_reboot_impl(ctx: Context) -> Result<(), String> {
     let bridge = get_bridge(ctx).ok_or_else(|| "host bridge not initialized".to_owned())?;
     let call_args = ctx.args();
@@ -331,6 +370,8 @@ impl HostModule for StdModule {
         native.define_module_function(c"mkdir_p", native_mkdir_p, args::req(1));
         native.define_module_function(c"arm_eval_guard", native_arm_eval_guard, args::arg(0, 2));
         native.define_module_function(c"disarm_eval_guard", native_disarm_eval_guard, args::none());
+        native.define_module_function(c"pause_eval_guard", native_pause_eval_guard, args::none());
+        native.define_module_function(c"resume_eval_guard", native_resume_eval_guard, args::none());
         native.define_module_function(
             c"host_request_reboot",
             native_host_request_reboot,
@@ -353,6 +394,10 @@ impl HostModule for StdModule {
         let registry = ctx.new_hash(8);
         docs.define_const(c"REGISTRY", registry);
 
+        let source = rgr.define_module(c"Source");
+        let source_registry = ctx.new_hash(16);
+        source.define_const(c"REGISTRY", source_registry);
+
         ctx.eval_named(STD_RB_SOURCE.as_bytes(), c"<rgr-std>/std.rb")?;
         ctx.eval_named(
             STDLIB_COMPAT_RB_SOURCE.as_bytes(),
@@ -360,6 +405,8 @@ impl HostModule for StdModule {
         )?;
         register_doc(ctx, "std", STD_RBS)?;
         register_doc(ctx, "stdlib", STDLIB_RBS)?;
+        register_source(ctx, "std", STD_RB_SOURCE)?;
+        register_source(ctx, "stdlib_compat", STDLIB_COMPAT_RB_SOURCE)?;
         Ok(())
     }
 }
@@ -393,6 +440,17 @@ mod tests {
                 raise "missing std rbs" unless Rgr::Docs.list.include?("std")
                 hits = Rgr::Docs.search("capture_output")
                 raise "docs search failed" if hits.empty?
+
+                # Rgr::Source
+                raise "missing std source" unless Rgr::Source.list.include?("std")
+                src_hits = Rgr::Source.search("def self.with_eval_guard")
+                raise "source search failed" if src_hits.empty?
+                ms = Rgr::Source.method_source("Rgr.with_eval_guard")
+                raise "method_source failed: #{ms.inspect}" unless ms && ms[:name] == "std" && ms[:source].include?("arm_eval_guard")
+                ms2 = Rgr::Source.method_source("Rgr::Docs.search")
+                raise "singleton method_source failed: #{ms2.inspect}" unless ms2 && ms2[:source].include?("def search")
+                slice = Rgr::Source.read("std", start_line: 1, end_line: 3, numbered: true)
+                raise "numbered read failed: #{slice.inspect}" unless slice && slice.include?("1:")
 
                 # Rgr.capture_output
                 res, stdout = Rgr.capture_output do

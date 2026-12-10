@@ -145,16 +145,16 @@ impl ClientConfig {
 }
 
 /// Persistent `wreq::Client` handle exposed to Ruby (`Rgr::Http::Native::Client`).
-pub struct NativeClient {
+pub(crate) struct NativeClient {
     client: Option<Client>,
 }
 
-pub static CLIENT_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
+pub(crate) static CLIENT_DATA_TYPE: sys::mrb_data_type = sys::mrb_data_type {
     struct_name: c"RgrHttpNativeClient".as_ptr(),
     dfree: Some(drop_boxed_data::<NativeClient>),
 };
 
-pub fn define_client_class(native_mod: ModuleHandle) -> ModuleHandle {
+pub(crate) fn define_client_class(native_mod: ModuleHandle) -> ModuleHandle {
     let cls = native_mod.define_data_class(c"Client", None);
     cls.define_class_method(c"open", client_open, args::opt(1));
     cls.define_method(c"request", client_request, args::req(1));
@@ -434,7 +434,7 @@ fn build_request(
     apply_body(ctx, req, spec)
 }
 
-pub fn execute_request_with_client(
+pub(crate) fn execute_request_with_client(
     ctx: Context,
     client: &Client,
     spec: Value,
@@ -461,10 +461,17 @@ pub fn execute_request_with_client(
     }
 
     let stream = NativeStream::new(Box::pin(response.bytes_stream()));
-    let rgr_mod = ctx.module_get(c"Rgr");
-    let http_mod = rgr_mod.module_get(c"Http");
-    let native_mod = http_mod.module_get(c"Native");
-    let stream_cls = native_mod.class_get(c"Stream");
+    let stream_cls = ctx
+        .module_get(c"Rgr")
+        .and_then(|rgr| rgr.module_get(c"Http"))
+        .and_then(|http| http.module_get(c"Native"))
+        .and_then(|native| native.class_get(c"Stream"))
+        .ok_or_else(|| {
+            (
+                HttpErrorKind::State,
+                "Rgr::Http::Native::Stream class is not defined".to_owned(),
+            )
+        })?;
     let stream_obj = ctx.wrap_data(stream_cls, stream, &STREAM_DATA_TYPE);
 
     let out = ctx.new_array(6);
@@ -477,7 +484,7 @@ pub fn execute_request_with_client(
     Ok(out)
 }
 
-pub fn spawn_request_with_client(
+pub(crate) fn spawn_request_with_client(
     ctx: Context,
     client: &Client,
     spec: Value,
@@ -582,7 +589,7 @@ fn one_shot_request_impl(ctx: Context) -> Result<Value, (HttpErrorKind, String)>
     execute_request_with_client(ctx, &client, spec)
 }
 
-pub unsafe extern "C" fn native_request(
+pub(crate) unsafe extern "C" fn native_request(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
@@ -607,7 +614,7 @@ fn one_shot_request_async_impl(ctx: Context) -> Result<Value, (HttpErrorKind, St
     spawn_request_with_client(ctx, &client, spec)
 }
 
-pub unsafe extern "C" fn native_request_async(
+pub(crate) unsafe extern "C" fn native_request_async(
     mrb: *mut sys::mrb_state,
     _self_val: sys::mrb_value,
 ) -> sys::mrb_value {
@@ -625,10 +632,17 @@ fn client_open_impl(ctx: Context) -> Result<Value, (HttpErrorKind, String)> {
     let cfg = parse_client_config(ctx, cfg_hash)?;
     let client = cfg.build_client()?;
 
-    let rgr_mod = ctx.module_get(c"Rgr");
-    let http_mod = rgr_mod.module_get(c"Http");
-    let native_mod = http_mod.module_get(c"Native");
-    let client_cls = native_mod.class_get(c"Client");
+    let client_cls = ctx
+        .module_get(c"Rgr")
+        .and_then(|rgr| rgr.module_get(c"Http"))
+        .and_then(|http| http.module_get(c"Native"))
+        .and_then(|native| native.class_get(c"Client"))
+        .ok_or_else(|| {
+            (
+                HttpErrorKind::State,
+                "Rgr::Http::Native::Client class is not defined".to_owned(),
+            )
+        })?;
 
     Ok(ctx.wrap_data(
         client_cls,

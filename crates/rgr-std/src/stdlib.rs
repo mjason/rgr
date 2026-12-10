@@ -20,7 +20,7 @@ const FNM_CASEFOLD: i64 = 0x08;
 const MAX_RANDOM_BYTES: usize = 64 * 1024 * 1024;
 
 /// Register native stdlib helper functions onto `Rgr::Native`.
-pub fn mount_native_helpers(native: ModuleHandle) {
+pub(crate) fn mount_native_helpers(native: ModuleHandle) {
     native.define_module_function(c"glob", native_glob, args::arg(1, 1));
     native.define_module_function(c"random_bytes", native_random_bytes, args::req(1));
     native.define_module_function(c"digest", native_digest, args::req(2));
