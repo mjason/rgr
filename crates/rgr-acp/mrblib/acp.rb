@@ -123,6 +123,7 @@ module Rgr
       private
 
       def pump_loop
+        batch = 0
         loop do
           ev = Rgr::Loop.next_event(@reader_task_id)
           break unless ev
@@ -130,6 +131,11 @@ module Rgr
           case ev[:kind]
           when :acp_message
             handle_raw_line(ev[:message])
+            batch += 1
+            if batch >= 32
+              batch = 0
+              Rgr::Loop.pass
+            end
           when :acp_closed
             drain_inflight
             break
@@ -229,14 +235,12 @@ module Rgr
 
       def dispatch_notification(method, params)
         return unless @notification_handler
-        Rgr::Loop.spawn do
-          begin
-            @notification_handler.call(method, params)
-          rescue Rgr::Host::RebootSignal => e
-            raise e
-          rescue => e
-            Rgr.log("ACP notification handler error (#{method}): #{e.message}")
-          end
+        begin
+          @notification_handler.call(method, params)
+        rescue Rgr::Host::RebootSignal => e
+          raise e
+        rescue => e
+          Rgr.log("ACP notification handler error (#{method}): #{e.message}")
         end
       end
     end

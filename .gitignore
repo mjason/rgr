@@ -5,3 +5,4 @@
 .DS_Store
 .rgr/.env
 .rgr/*.failed
+.rgr/memory/daily/

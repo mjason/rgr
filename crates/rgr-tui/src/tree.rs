@@ -132,6 +132,9 @@ fn hash_get(ctx: Context, hash: Value, key: &core::ffi::CStr) -> Option<Value> {
         return Some(v);
     }
     let s = key.to_str().ok()?;
+    // Scope the temporary mruby String lookup key so repeated misses across
+    // hundreds of UI nodes/spans never grow mruby's GC arena.
+    let _arena = ctx.arena_guard();
     let v2 = ctx.hash_get(hash, ctx.str(s));
     if v2.is_nil() { None } else { Some(v2) }
 }
@@ -303,6 +306,7 @@ fn parse_props(ctx: Context, h: Value) -> NodeProps {
 }
 
 fn parse_styled_line(ctx: Context, val: Value) -> StyledLine {
+    let _arena = ctx.arena_guard();
     if val.is_array() {
         let len = ctx.array_len(val);
         let mut spans = Vec::with_capacity(len);

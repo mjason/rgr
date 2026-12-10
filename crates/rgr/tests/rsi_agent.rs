@@ -67,6 +67,98 @@ fn read_http_request(stream: &mut impl Read) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn build_mock_http_response(turn: usize, req: &str) -> String {
+    if turn == 2 {
+        assert!(
+            req.contains("\"stream\":false")
+                && req.contains("\"thinking\":{\"type\":\"disabled\"}")
+                && req.contains("\"response_format\":{\"type\":\"json_object\"}")
+                && req.contains("Memory Compactor"),
+            "compaction request unexpected:\n{req}"
+        );
+        let compact_payload = json!({
+            "rolling_summary": "Created .rgr/lib/greet.rb and verified rgr-rsi digest.",
+            "daily_note": "- Built greet.rb helper\n- Verified SHA256 digest",
+            "long_term_memory": "# Long-Term Memory\n- Project uses `.rgr/lib/greet.rb` helper.\n- User prefers DeepSeek V4 with RSI memory compaction."
+        });
+        let body = json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": compact_payload.to_string()
+                }
+            }]
+        })
+        .to_string();
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+    }
+
+    let sse_body = if turn == 0 {
+        assert!(
+            req.contains("\"model\":\"deepseek-flash\"")
+                && req.contains("\"thinking\":{\"type\":\"enabled\"}")
+                && req.contains("\"reasoning_effort\":\"high\"")
+                && req.contains("## Shell Environment"),
+            "first request missing DeepSeek V4 thinking params or Shell Environment:\n{req}"
+        );
+        let eval_code = "FileUtils.mkdir_p(File.join(rgr_dir, 'lib')); \
+                         File.write(File.join(rgr_dir, 'lib', 'greet.rb'), 'GREET = :hello'); \
+                         Digest::SHA256.hexdigest('rgr-rsi')[0, 12]";
+        let args_json = serde_json::to_string(&json!({ "code": eval_code })).unwrap();
+        let (part1, part2) = args_json.split_at(args_json.len() / 2);
+
+        let c1 = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "reasoning_content": "thinking...",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_eval_1",
+                        "type": "function",
+                        "function": { "name": "code_eval", "arguments": part1 }
+                    }]
+                }
+            }]
+        });
+        let c2 = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "function": { "arguments": part2 }
+                    }]
+                }
+            }]
+        });
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+    } else {
+        assert!(
+            req.contains("call_eval_1") && req.contains("tool") && req.contains("thinking..."),
+            "second request missing tool result or reasoning_content:\n{req}"
+        );
+        let c1 = json!({ "choices": [{ "index": 0, "delta": { "content": "RSI " } }] });
+        let c2 = json!({
+            "choices": [{ "index": 0, "delta": { "content": "complete!" } }],
+            "usage": { "prompt_tokens": 1234, "completion_tokens": 20, "prompt_cache_hit_tokens": 1000 }
+        });
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+    };
+
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sse_body.len(),
+        sse_body
+    )
+}
+
 fn spawn_mock_openai_sse_server() -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock SSE server");
     let addr = listener.local_addr().expect("local addr");
@@ -74,74 +166,14 @@ fn spawn_mock_openai_sse_server() -> (String, Arc<AtomicUsize>, thread::JoinHand
     let counter_bg = Arc::clone(&turn_counter);
 
     let handle = thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let req = read_http_request(&mut stream);
             let turn = counter_bg.fetch_add(1, Ordering::SeqCst);
-
-            let sse_body = if turn == 0 {
-                assert!(
-                    req.contains("\"model\":\"deepseek-flash\"")
-                        && req.contains("\"thinking\":{\"type\":\"enabled\"}")
-                        && req.contains("\"reasoning_effort\":\"high\""),
-                    "first request missing DeepSeek V4 thinking params:\n{req}"
-                );
-                let eval_code = "FileUtils.mkdir_p(File.join(rgr_dir, 'lib')); \
-                                 File.write(File.join(rgr_dir, 'lib', 'greet.rb'), 'GREET = :hello'); \
-                                 Digest::SHA256.hexdigest('rgr-rsi')[0, 12]";
-                let args_json = serde_json::to_string(&json!({ "code": eval_code })).unwrap();
-                let split_at = args_json.len() / 2;
-                let (part1, part2) = args_json.split_at(split_at);
-
-                let c1 = json!({
-                    "choices": [{
-                        "index": 0,
-                        "delta": {
-                            "role": "assistant",
-                            "reasoning_content": "thinking...",
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": "call_eval_1",
-                                "type": "function",
-                                "function": { "name": "code_eval", "arguments": part1 }
-                            }]
-                        }
-                    }]
-                });
-                let c2 = json!({
-                    "choices": [{
-                        "index": 0,
-                        "delta": {
-                            "tool_calls": [{
-                                "index": 0,
-                                "function": { "arguments": part2 }
-                            }]
-                        }
-                    }]
-                });
-                format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
-            } else {
-                // Verify the agent passed tool output and preserved reasoning_content (DeepSeek reasoner).
-                assert!(
-                    req.contains("call_eval_1")
-                        && req.contains("tool")
-                        && req.contains("thinking..."),
-                    "second request missing tool result or reasoning_content:\n{req}"
-                );
-                let c1 = json!({ "choices": [{ "index": 0, "delta": { "content": "RSI " } }] });
-                let c2 =
-                    json!({ "choices": [{ "index": 0, "delta": { "content": "complete!" } }] });
-                format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
-            };
-
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                sse_body.len(),
-                sse_body
-            );
+            let resp = build_mock_http_response(turn, &req);
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
         }
@@ -223,10 +255,80 @@ fn rgr_init_creates_exactly_env_and_agent_and_respects_force() {
     assert!(
         fs::read_to_string(rgr_dir.join(".env"))
             .expect("read overwritten .env")
-            .contains("OPENAI_API_KEY=")
+            .contains("DEEPSEEK_API_KEY=")
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_shell_env_and_memory_compaction(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid: &str,
+    tmp: &std::path::Path,
+) {
+    // Expired daily chunk from 2020 must have been pruned automatically on boot.
+    assert!(
+        !tmp.join(".rgr/memory/daily/2020-01-01.md").exists(),
+        "expired >3-day daily memory file should have been pruned on startup"
+    );
+
+    // `/env` reports shell environment snapshot.
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "/env" }]
+            }
+        }),
+    );
+    let (env_resp, env_notifs) = read_until_response(stdout, 10);
+    assert_eq!(env_resp["result"]["stopReason"], "end_turn");
+    let env_text: String = env_notifs
+        .iter()
+        .filter_map(|n| {
+            n.pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert!(
+        env_text.contains("OS / Arch:") && env_text.contains("Shell:"),
+        "expected ShellEnv output from /env, got:\n{env_text}"
+    );
+
+    // `/compact` triggers an HTTP LLM compaction call and writes MEMORY.md + today's daily chunk.
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "/compact" }]
+            }
+        }),
+    );
+    let (compact_resp, compact_notifs) = read_until_response(stdout, 11);
+    assert_eq!(compact_resp["result"]["stopReason"], "end_turn");
+    let compact_text: String = compact_notifs
+        .iter()
+        .filter_map(|n| {
+            n.pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert!(
+        compact_text.contains("Memory compacted:")
+            && compact_text.contains("MEMORY.md updated: true"),
+        "expected compaction summary, got:\n{compact_text}"
+    );
+    let ltm = fs::read_to_string(tmp.join(".rgr/memory/MEMORY.md")).expect("read MEMORY.md");
+    assert!(ltm.contains("greet.rb"), "unexpected MEMORY.md:\n{ltm}");
 }
 
 fn verify_rollback_after_broken_self_edit(
@@ -283,6 +385,10 @@ fn verify_rollback_after_broken_self_edit(
         "expected boot_count: 3 after rollback, got:\n{status_text}"
     );
     assert!(
+        status_text.contains("/650000 tokens") && status_text.contains("1000000 ctx"),
+        "expected DeepSeek 1M context window with 65% (650000) compact threshold, got:\n{status_text}"
+    );
+    assert!(
         status_text.contains("last_boot_error:"),
         "expected last_boot_error after rollback, got:\n{status_text}"
     );
@@ -329,6 +435,11 @@ fn rsi_agent_streams_deepseek_sse_runs_code_eval_and_rolls_back_broken_self_edit
     assert!(init_out.status.success());
 
     let (base_url, turn_counter, server_handle) = spawn_mock_openai_sse_server();
+    // Plant an expired >3-day daily log to verify automatic 3-day TTL pruning on startup.
+    let daily_dir = tmp.join(".rgr/memory/daily");
+    fs::create_dir_all(&daily_dir).expect("create daily dir");
+    fs::write(daily_dir.join("2020-01-01.md"), "# expired temp log\n").expect("write expired log");
+
     fs::write(
         tmp.join(".rgr/.env"),
         format!(
@@ -418,6 +529,9 @@ fn rsi_agent_streams_deepseek_sse_runs_code_eval_and_rolls_back_broken_self_edit
         fs::read_to_string(tmp.join(".rgr/lib/greet.rb")).expect("greet.rb created by code_eval"),
         "GREET = :hello"
     );
+
+    verify_shell_env_and_memory_compaction(&mut stdin, &mut stdout, &sid, &tmp);
+    assert_eq!(turn_counter.load(Ordering::SeqCst), 3);
 
     verify_rollback_after_broken_self_edit(&mut stdin, &mut stdout, &sid, &tmp);
 

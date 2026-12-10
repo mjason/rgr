@@ -2,15 +2,15 @@
 #
 # Starter declarative Ratatui TUI entrypoint (Thread 1 in `rgr --tui`).
 # Communicates with Thread 2 Agent VM strictly over ACP JSON-RPC 2.0.
-# Supports multi-line prompts (Shift+Enter / Alt+Enter / Ctrl+J for newline, Enter to send)
-# and token-by-token streaming updates.
+# Supports multi-line prompts (Shift+Enter / Alt+Enter / Ctrl+J for newline, Enter to send),
+# coalesced 30fps token streaming (merging spans in place), and mouse/keyboard scrolling.
 
 Rgr::Loop.run do
   client = Rgr::Acp::Client.new
   messages = [
     [
-      { text: "rgr ", style: { fg: :cyan, bold: true } },
-      { text: "TUI ready. Enter: send | Shift+Enter / Alt+Enter / Ctrl+J: newline | Esc: cancel | Ctrl-C: quit", style: { fg: :dark_gray } }
+      { text: +"rgr ", style: { fg: :cyan, bold: true } },
+      { text: +"TUI ready. Enter: send | Shift+Enter / Alt+Enter / Ctrl+J: newline | Esc: cancel | Ctrl-C: quit", style: { fg: :dark_gray } }
     ]
   ]
   input_buf = +""
@@ -21,36 +21,75 @@ Rgr::Loop.run do
   streaming_role = nil # nil | :agent | :thought
   session_id = nil
   max_input_lines = 6
+  dirty = false
+  running = true
 
   append_stream_chunk = lambda do |role, chunk|
     return if chunk.empty?
     parts = chunk.split("\n", -1)
     parts.each_with_index do |part, idx|
       if idx == 0 && streaming_role == role && !messages.empty?
+        # Merge into the existing trailing span in O(1) instead of creating a span per token.
         last_line = messages.last
-        if last_line.is_a?(Array)
-          last_line << (role == :thought ? { text: part, style: { fg: :dark_gray } } : part)
+        if last_line.is_a?(Array) && !last_line.empty?
+          tail = last_line.last
+          if tail.is_a?(Hash) && tail[:text].is_a?(String)
+            tail[:text] << part
+          elsif tail.is_a?(String)
+            tail << part
+          else
+            last_line << (role == :thought ? { text: +part, style: { fg: :dark_gray } } : +part)
+          end
         else
           messages[-1] = "#{last_line}#{part}"
         end
       elsif idx == 0
         if role == :thought
-          messages << [{ text: "[thought] ", style: { fg: :dark_gray, bold: true } }, { text: part, style: { fg: :dark_gray } }]
+          messages << [
+            { text: +"[thought] ", style: { fg: :dark_gray, bold: true } },
+            { text: +part, style: { fg: :dark_gray } }
+          ]
         else
-          messages << [{ text: "Agent: ", style: { fg: :green, bold: true } }, part]
+          messages << [
+            { text: +"Agent: ", style: { fg: :green, bold: true } },
+            +part
+          ]
         end
         streaming_role = role
       else
         if role == :thought
-          messages << [{ text: part, style: { fg: :dark_gray } }]
+          messages << [{ text: +part, style: { fg: :dark_gray } }]
         else
-          messages << [part]
+          messages << [+part]
         end
       end
     end
   end
 
+  estimate_wrapped_rows = lambda do |lines, width|
+    w = width > 1 ? width : 1
+    total = 0
+    lines.each do |line|
+      chars =
+        if line.is_a?(Array)
+          sum = 0
+          line.each do |sp|
+            sum += sp.is_a?(Hash) ? sp[:text].to_s.length : sp.to_s.length
+          end
+          sum
+        elsif line.is_a?(Hash)
+          line[:text].to_s.length
+        else
+          line.to_s.length
+        end
+      total += chars == 0 ? 1 : ((chars + w - 1) / w)
+    end
+    total
+  end
+
   redraw = lambda do
+    dirty = false
+    cols, rows = Rgr::Tui.size
     input_lines = input_buf.split("\n", -1)
     line_count = input_lines.size
     visible_lines = [[line_count, 1].max, max_input_lines].min
@@ -58,8 +97,11 @@ Rgr::Loop.run do
     cursor_row = line_count - 1
     cursor_col = Rgr::Tui.display_width(input_lines.last.to_s)
 
+    chat_inner_h = [rows - (visible_lines + 2) - 1 - 2, 1].max
+    chat_inner_w = [cols - 2, 20].max
     if auto_scroll
-      scroll = [messages.size - 12, 0].max
+      total_rows = estimate_wrapped_rows.call(messages, chat_inner_w)
+      scroll = [total_rows - chat_inner_h, 0].max
     end
 
     Rgr::Tui.render({
@@ -95,27 +137,36 @@ Rgr::Loop.run do
     })
   end
 
+  # Coalesce high-frequency streaming updates to ~30fps so rapid LLM token bursts
+  # never starve keyboard input (`Ctrl-C` / `Esc`) or saturate CPU.
+  Rgr::Loop.spawn do
+    while running
+      redraw.call if dirty
+      Rgr::Loop.sleep(33)
+    end
+  end
+
   client.on_update do |params|
     upd = params["update"] || {}
     case upd["sessionUpdate"]
     when "agent_message_chunk"
       chunk = upd["content"] ? upd["content"]["text"].to_s : ""
       append_stream_chunk.call(:agent, chunk)
-      redraw.call
+      dirty = true
     when "agent_thought_chunk"
       chunk = upd["content"] ? upd["content"]["text"].to_s : ""
       append_stream_chunk.call(:thought, chunk)
-      redraw.call
+      dirty = true
     when "tool_call"
       streaming_role = nil
-      messages << [{ text: "[tool] ", style: { fg: :yellow, bold: true } }, "#{upd['title']} (#{upd['status']})"]
-      redraw.call
+      messages << [{ text: +"[tool] ", style: { fg: :yellow, bold: true } }, +"#{upd['title']} (#{upd['status']})"]
+      dirty = true
     when "tool_call_update"
       streaming_role = nil
       st = upd["status"].to_s
       color = st == "failed" ? :red : :yellow
-      messages << [{ text: "[tool] ", style: { fg: color } }, "#{upd['toolCallId']} -> #{st}"]
-      redraw.call
+      messages << [{ text: +"[tool] ", style: { fg: color } }, +"#{upd['toolCallId']} -> #{st}"]
+      dirty = true
     end
   end
 
@@ -145,6 +196,11 @@ Rgr::Loop.run do
         scroll = [scroll - 1, 0].max
       elsif code == "down"
         scroll += 1
+      elsif code == "page_up"
+        auto_scroll = false
+        scroll = [scroll - 10, 0].max
+      elsif code == "page_down"
+        scroll += 10
       elsif code == "backspace"
         input_buf = input_buf[0...-1].to_s unless input_buf.empty?
       elsif (code == "enter" && (mods.include?(:shift) || mods.include?(:alt))) || (code == "j" && mods.include?(:ctrl))
@@ -157,9 +213,9 @@ Rgr::Loop.run do
           auto_scroll = true
           prompt_text.split("\n", -1).each_with_index do |line, idx|
             if idx == 0
-              messages << [{ text: "You: ", style: { fg: :cyan, bold: true } }, line]
+              messages << [{ text: +"You: ", style: { fg: :cyan, bold: true } }, +line]
             else
-              messages << [{ text: "     ", style: { fg: :dark_gray } }, line]
+              messages << [{ text: +"     ", style: { fg: :dark_gray } }, +line]
             end
           end
           busy = true
@@ -171,7 +227,7 @@ Rgr::Loop.run do
               res = client.prompt(session_id, prompt_text)
               status_text = "Done (#{res['stopReason']}#{model_label})"
             rescue => e
-              messages << [{ text: "Error: ", style: { fg: :red, bold: true } }, e.message]
+              messages << [{ text: +"Error: ", style: { fg: :red, bold: true } }, +e.message]
               status_text = "Error"
             ensure
               streaming_role = nil
@@ -187,10 +243,20 @@ Rgr::Loop.run do
     when :tui_paste
       input_buf << ev[:text].to_s.gsub("\r\n", "\n").tr("\r", "\n")
       redraw.call
+    when :tui_mouse
+      if ev[:mouse_kind] == "scroll_up"
+        auto_scroll = false
+        scroll = [scroll - 3, 0].max
+        redraw.call
+      elsif ev[:mouse_kind] == "scroll_down"
+        scroll += 3
+        redraw.call
+      end
     when :tui_resize
       redraw.call
     end
   end
 
+  running = false
   client.close
 end

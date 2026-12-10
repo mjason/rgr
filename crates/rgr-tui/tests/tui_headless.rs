@@ -207,3 +207,39 @@ fn dual_vm_headless_tui_communicates_over_acp_and_survives_reboot() {
     client_ep.close();
     agent_thread.join().expect("agent thread exited cleanly");
 }
+
+#[test]
+fn handles_high_frequency_streaming_without_arena_bloat_or_freeze() {
+    let (session, _input) = TuiSession::headless(80, 24);
+    let vm = Vm::new().expect("open mruby VM");
+    vm.mount(&StdModule::default()).expect("mount StdModule");
+    vm.mount(&RtModule).expect("mount RtModule");
+    vm.mount(&TuiModule::new(session.clone()))
+        .expect("mount TuiModule");
+
+    let start = std::time::Instant::now();
+    let out = vm
+        .eval(
+            r#"
+            lines = (0...500).map { |i| [{ text: "line #{i}: ", style: { fg: :dark_gray } }, "payload text #{i}"] }
+            30.times do |frame|
+              Rgr::Tui.render({
+                type: :vstack,
+                children: [
+                  { type: :paragraph, title: "Stress #{frame}", lines: lines, scroll: 480, wrap: true, flex: 1 },
+                  { type: :input, title: "Prompt", text: "ok", height: 3 }
+                ]
+              })
+            end
+            "fast"
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("stress render failed:\n{}", e.format_with_backtrace()));
+
+    assert_eq!(out.to_string_lossy().as_deref(), Some("fast"));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "rendering 30 frames of 500 styled lines took too long: {:?}",
+        start.elapsed()
+    );
+}
