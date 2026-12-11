@@ -225,11 +225,14 @@ impl EventLoop {
         })
     }
 
-    /// Cancel all active tasks owned by this [`EventLoop`] (e.g. on VM shutdown/reboot).
+    /// Cancel all active tasks owned by this [`EventLoop`] (e.g. on VM shutdown/reboot
+    /// or sandbox hard cancellation), pushing [`HostEvent::Cancelled`] so blocked Fibers
+    /// wake immediately and unwind cleanly.
     pub fn cancel_all(&self) {
         if let Ok(mut map) = self.tasks.lock() {
-            for (_, cancel_tx) in map.drain() {
+            for (task_id, cancel_tx) in map.drain() {
                 let _ = cancel_tx.send(true);
+                let _ = self.tx.send(HostEvent::Cancelled { task_id });
             }
         }
     }

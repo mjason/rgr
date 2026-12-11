@@ -6,6 +6,7 @@
 mod agent_kernel;
 mod init;
 mod repl;
+mod sandbox;
 
 use std::env;
 use std::ffi::CString;
@@ -20,18 +21,20 @@ use rgr_acp::{ACP_RB_SOURCE, ACP_RBS, AcpEndpoint, AcpModule};
 use rgr_core::RuntimeConfig;
 use rgr_exec::{EXEC_RB_SOURCE, EXEC_RBS, ExecModule};
 use rgr_http::{HTTP_RB_SOURCE, HTTP_RBS, HttpModule};
-use rgr_mruby::{RuntimeError, Vm};
-use rgr_rt::{LOOP_RB_SOURCE, LOOP_RBS, RtModule, shared_tokio};
+use rgr_mruby::{Context, RuntimeError, Vm};
+use rgr_rt::{BUS_RB_SOURCE, BUS_RBS, LOOP_RB_SOURCE, LOOP_RBS, RtModule, shared_tokio};
 use rgr_std::{
     BootFailure, HostBridge, StdModule, prepend_load_paths, register_doc, register_source,
     require_feature, run_entry_file,
 };
+use rgr_store::{STORE_RB_SOURCE, STORE_RBS, StoreHandle, StoreModule};
 use rgr_web::{
     BrowserOpen, UI_HELPER_RB_SOURCE, WEB_RBS, WebModule, WebServerConfig, is_ssh_session,
     maybe_open_browser, start_web_server,
 };
 
 use crate::agent_kernel::AgentKernelModule;
+use crate::sandbox::SandboxModule;
 
 #[derive(Debug, Clone, Default)]
 struct RubyOpts {
@@ -405,8 +408,28 @@ fn apply_ruby_opts(vm: &Vm, program_name: &str, opts: &RubyOpts) -> Result<(), S
     Ok(())
 }
 
+pub(crate) fn register_builtin_docs_and_sources(ctx: Context) -> Result<(), RuntimeError> {
+    register_doc(ctx, "loop", LOOP_RBS)?;
+    register_doc(ctx, "bus", BUS_RBS)?;
+    register_doc(ctx, "http", HTTP_RBS)?;
+    register_doc(ctx, "exec", EXEC_RBS)?;
+    register_doc(ctx, "acp", ACP_RBS)?;
+    register_doc(ctx, "store", STORE_RBS)?;
+    register_doc(ctx, "ui", WEB_RBS)?;
+
+    register_source(ctx, "loop", LOOP_RB_SOURCE)?;
+    register_source(ctx, "bus", BUS_RB_SOURCE)?;
+    register_source(ctx, "http", HTTP_RB_SOURCE)?;
+    register_source(ctx, "exec", EXEC_RB_SOURCE)?;
+    register_source(ctx, "acp", ACP_RB_SOURCE)?;
+    register_source(ctx, "store", STORE_RB_SOURCE)?;
+    register_source(ctx, "ui_helper", UI_HELPER_RB_SOURCE)?;
+    Ok(())
+}
+
 fn boot_vm(
     bridge: &HostBridge,
+    store: &StoreHandle,
     acp_endpoint: Option<&AcpEndpoint>,
     program_name: &str,
     opts: &RubyOpts,
@@ -421,6 +444,8 @@ fn boot_vm(
         .map_err(|e| e.format_with_backtrace())?;
     vm.mount(&ExecModule)
         .map_err(|e| e.format_with_backtrace())?;
+    vm.mount(&StoreModule::new(store.clone()))
+        .map_err(|e| e.format_with_backtrace())?;
     vm.mount(&WebModule)
         .map_err(|e| e.format_with_backtrace())?;
 
@@ -429,21 +454,11 @@ fn boot_vm(
             .map_err(|e| e.format_with_backtrace())?;
     }
 
-    let ctx = vm.ctx();
-    register_doc(ctx, "loop", LOOP_RBS).map_err(|e| e.format_with_backtrace())?;
-    register_doc(ctx, "http", HTTP_RBS).map_err(|e| e.format_with_backtrace())?;
-    register_doc(ctx, "exec", EXEC_RBS).map_err(|e| e.format_with_backtrace())?;
-    register_doc(ctx, "acp", ACP_RBS).map_err(|e| e.format_with_backtrace())?;
-    register_doc(ctx, "ui", WEB_RBS).map_err(|e| e.format_with_backtrace())?;
-
-    register_source(ctx, "loop", LOOP_RB_SOURCE).map_err(|e| e.format_with_backtrace())?;
-    register_source(ctx, "http", HTTP_RB_SOURCE).map_err(|e| e.format_with_backtrace())?;
-    register_source(ctx, "exec", EXEC_RB_SOURCE).map_err(|e| e.format_with_backtrace())?;
-    register_source(ctx, "acp", ACP_RB_SOURCE).map_err(|e| e.format_with_backtrace())?;
-    register_source(ctx, "ui_helper", UI_HELPER_RB_SOURCE)
-        .map_err(|e| e.format_with_backtrace())?;
+    register_builtin_docs_and_sources(vm.ctx()).map_err(|e| e.format_with_backtrace())?;
 
     vm.mount(&AgentKernelModule)
+        .map_err(|e| e.format_with_backtrace())?;
+    vm.mount(&SandboxModule::new(bridge.clone(), store.clone()))
         .map_err(|e| e.format_with_backtrace())?;
 
     apply_ruby_opts(&vm, program_name, opts)?;
@@ -517,6 +532,7 @@ fn run_supervised(
     opts: &RubyOpts,
 ) -> Result<(), String> {
     let bridge = HostBridge::new();
+    let store = StoreHandle::new();
     let mut current_entry = initial_entry.clone();
     let mut last_good_entry = initial_entry;
     let mut last_good_source: Option<(PathBuf, Vec<u8>)> = None;
@@ -528,7 +544,7 @@ fn run_supervised(
         };
 
         let program_name = current_entry.display_name();
-        let vm = boot_vm(&bridge, acp_endpoint, &program_name, opts)?;
+        let vm = boot_vm(&bridge, &store, acp_endpoint, &program_name, opts)?;
         let eval_res = eval_entry(&vm, &current_entry);
 
         drop(vm);
@@ -709,7 +725,8 @@ fn run() -> Result<(), String> {
         }
         Mode::Eval { snippets, opts } => {
             let bridge = HostBridge::new();
-            let vm = boot_vm(&bridge, None, "-e", &opts)?;
+            let store = StoreHandle::new();
+            let vm = boot_vm(&bridge, &store, None, "-e", &opts)?;
             let combined = snippets.join("\n");
             vm.eval(&combined).map_err(|e| e.format_with_backtrace())?;
             Ok(())
@@ -720,7 +737,8 @@ fn run() -> Result<(), String> {
                 .read_to_end(&mut source)
                 .map_err(|e| format!("failed to read Ruby source from stdin: {e}"))?;
             let bridge = HostBridge::new();
-            let vm = boot_vm(&bridge, None, "-", &opts)?;
+            let store = StoreHandle::new();
+            let vm = boot_vm(&bridge, &store, None, "-", &opts)?;
             vm.ctx()
                 .eval_named(&source, c"-")
                 .map_err(|e| e.format_with_backtrace())?;
@@ -728,7 +746,8 @@ fn run() -> Result<(), String> {
         }
         Mode::Repl { opts } => {
             let bridge = HostBridge::new();
-            let mut vm = boot_vm(&bridge, None, "rgr-irb", &opts)?;
+            let store = StoreHandle::new();
+            let mut vm = boot_vm(&bridge, &store, None, "rgr-irb", &opts)?;
             repl::run_repl(&mut vm)
         }
     }

@@ -62,6 +62,15 @@ const AGENT_MODULES: &[EmbeddedModule] = &[
     },
 ];
 
+/// Register all embedded `agent/*` Ruby sources into `Rgr::Source` without
+/// evaluating `Rgr::Agent::Base` (used by isolated `code_eval` Sandbox VMs).
+pub(crate) fn register_agent_sources(ctx: Context) -> Result<(), RuntimeError> {
+    for module in AGENT_MODULES {
+        register_source(ctx, module.source_name, module.source)?;
+    }
+    Ok(())
+}
+
 /// Rust host module mounting the built-in `Rgr::Agent` kernel into an embedded
 /// mruby VM and exposing every kernel file via `Rgr::Source`.
 #[derive(Debug, Default, Clone, Copy)]

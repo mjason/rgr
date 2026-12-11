@@ -209,10 +209,11 @@ export class RgrThoughtBlock extends RgrElement {
     this._sync();
   }
 
-  finish() {
+  finish(isReplay = false) {
     if (!this._streaming) return;
     this._streaming = false;
-    this._durationSec = Math.max(1, Math.round((Date.now() - this._startedAt) / 1000));
+    const elapsedMs = Date.now() - this._startedAt;
+    this._durationSec = isReplay || elapsedMs < 400 ? null : Math.max(1, Math.round(elapsedMs / 1000));
     this._sync();
   }
 
@@ -222,7 +223,7 @@ export class RgrThoughtBlock extends RgrElement {
       ? "Thinking"
       : this._durationSec
         ? `Thought for ${this._durationSec}s`
-        : "Thought process";
+        : "Thought";
     this._titleEl.textContent = title;
     this._titleEl.dataset.streaming = String(this._streaming);
 
@@ -348,7 +349,7 @@ export class RgrUiCard extends RgrElement {
   }
 }
 
-// <rgr-message>: Keyed turn container with incremental O(1) block append + dsh hover actions
+// <rgr-message>: Keyed turn container with collapsible work trace + incremental O(1) append
 export class RgrMessage extends RgrElement {
   constructor() {
     super();
@@ -357,7 +358,24 @@ export class RgrMessage extends RgrElement {
     this._activeThought = null;
     this._activeText = null;
     this._toolMap = new Map();
+    this._toolStatuses = new Map();
     this._textBlocks = [];
+    this._finalTextBlocks = [];
+    this._firstThought = null;
+    this._thoughtCount = 0;
+    this._toolCount = 0;
+    this._traceActive = false;
+    this._traceStartedAt = null;
+    this._traceDurationSec = null;
+    this._traceDetailsEl = null;
+    this._traceDotEl = null;
+    this._traceTitleEl = null;
+    this._traceSummaryEl = null;
+    this._traceStatusEl = null;
+    this._traceBodyEl = null;
+    this._lastStepPreview = "";
+    this._finalized = false;
+    this._isReplay = false;
   }
 
   initUser(text) {
@@ -368,8 +386,9 @@ export class RgrMessage extends RgrElement {
     );
   }
 
-  initAssistant() {
+  initAssistant(opts = {}) {
     this.dataset.role = "assistant";
+    if (opts.replay) this._isReplay = true;
     if (!this._blocksEl) {
       this._blocksEl = h("div", { class: "rgr-assistant-blocks" });
       this._actionsEl = h("div", { class: "rgr-msg-actions" });
@@ -377,53 +396,176 @@ export class RgrMessage extends RgrElement {
     }
   }
 
+  _ensureTraceGroup() {
+    if (this._traceActive) return;
+    this._traceActive = true;
+    if (!this._traceStartedAt) this._traceStartedAt = Date.now();
+
+    this._traceDotEl = h("span", { class: "rgr-trace-dot", "data-status": "in_progress" });
+    this._traceTitleEl = h("span", { class: "rgr-row-title" }, "Working");
+    this._traceSummaryEl = h("span", { class: "rgr-row-summary" }, "");
+    this._traceStatusEl = h("span", { class: "rgr-tool-status-tag", "data-status": "in_progress" }, "");
+    this._traceBodyEl = h("div", { class: "rgr-trace-body" });
+
+    const summary = h(
+      "summary",
+      null,
+      h("span", { class: "rgr-row-icon" }, this._traceDotEl),
+      this._traceTitleEl,
+      h("span", { class: "rgr-row-dot" }),
+      this._traceSummaryEl,
+      this._traceStatusEl,
+      CHEVRON_SVG(),
+    );
+
+    this._traceDetailsEl = h(
+      "details",
+      { class: "rgr-disclosure rgr-trace-group" },
+      summary,
+      this._traceBodyEl,
+    );
+
+    this._blocksEl.prepend(this._traceDetailsEl);
+
+    // Move the initial standalone thought (if any) into the trace container
+    if (this._firstThought && this._firstThought.parentNode === this._blocksEl) {
+      this._traceBodyEl.appendChild(this._firstThought);
+    }
+  }
+
+  _demoteIntermediateTextIntoTrace() {
+    if (this._finalTextBlocks.length === 0) return;
+    this._ensureTraceGroup();
+    for (const el of this._finalTextBlocks) {
+      el.renderNow();
+      el.classList.add("rgr-trace-note");
+      this._traceBodyEl.appendChild(el);
+    }
+    this._finalTextBlocks = [];
+    this._activeText = null;
+  }
+
+  _syncTraceSummary() {
+    if (!this._traceDetailsEl) return;
+
+    let running = 0;
+    for (const st of this._toolStatuses.values()) {
+      if (st === "in_progress" || st === "pending") running += 1;
+    }
+
+    const active = !this._finalized && (Boolean(this._activeThought) || running > 0);
+    const status = active ? "in_progress" : "completed";
+
+    this._traceDotEl.dataset.status = status;
+    this._traceDetailsEl.dataset.status = status;
+
+    const parts = [];
+    if (this._toolCount > 0) {
+      parts.push(this._toolCount === 1 ? "1 tool call" : `${this._toolCount} tool calls`);
+    }
+    if (this._thoughtCount > 0) {
+      parts.push(this._thoughtCount === 1 ? "1 thought" : `${this._thoughtCount} thoughts`);
+    }
+    if (!active && this._traceDurationSec) {
+      parts.push(`${this._traceDurationSec}s`);
+    }
+
+    if (active) {
+      this._traceTitleEl.textContent = this._activeThought ? "Thinking" : "Working";
+      this._traceTitleEl.dataset.streaming = "true";
+      const countText = parts.length > 0 ? `${parts.join(" · ")} · ` : "";
+      this._traceSummaryEl.textContent = `${countText}${this._lastStepPreview || "Running steps..."}`;
+      this._traceSummaryEl.dataset.streaming = "true";
+      this._traceStatusEl.dataset.status = "in_progress";
+      this._traceStatusEl.textContent = "Running";
+    } else {
+      this._traceTitleEl.textContent = parts.length > 0 ? parts.join(" · ") : "Steps";
+      this._traceTitleEl.dataset.streaming = "false";
+      this._traceSummaryEl.textContent = this._lastStepPreview || "Show thinking & execution";
+      this._traceSummaryEl.dataset.streaming = "false";
+      this._traceStatusEl.dataset.status = "completed";
+      this._traceStatusEl.textContent = "";
+    }
+  }
+
   appendThought(chunk) {
     this.initAssistant();
+    if (!this._traceStartedAt) this._traceStartedAt = Date.now();
     this._activeText = null;
+
     if (!this._activeThought) {
+      this._demoteIntermediateTextIntoTrace();
+      this._thoughtCount += 1;
       const el = document.createElement("rgr-thought-block");
-      this._blocksEl.appendChild(el);
+      if (this._thoughtCount === 1 && this._toolCount === 0 && !this._traceActive) {
+        this._firstThought = el;
+        this._blocksEl.appendChild(el);
+      } else {
+        this._ensureTraceGroup();
+        this._traceBodyEl.appendChild(el);
+      }
       this._activeThought = el;
     }
+
     this._activeThought.appendChunk(chunk);
+    const preview = String(chunk || "").trim().replace(/\s+/g, " ");
+    if (preview) {
+      this._lastStepPreview = preview.length > 96 ? preview.slice(-96) : preview;
+    }
+    this._syncTraceSummary();
   }
 
   appendText(chunk) {
     this.initAssistant();
     if (this._activeThought) {
-      this._activeThought.finish();
+      this._activeThought.finish(this._isReplay);
       this._activeThought = null;
+      this._syncTraceSummary();
     }
     if (!this._activeText) {
       const el = document.createElement("rgr-markdown");
       this._blocksEl.appendChild(el);
       this._activeText = el;
       this._textBlocks.push(el);
+      this._finalTextBlocks.push(el);
     }
     this._activeText.appendMarkdown(chunk);
   }
 
   upsertToolCall({ toolCallId, title, kind, status, rawInput, rawOutput }) {
     this.initAssistant();
+    if (!this._traceStartedAt) this._traceStartedAt = Date.now();
     if (this._activeThought) {
-      this._activeThought.finish();
+      this._activeThought.finish(this._isReplay);
       this._activeThought = null;
     }
-    this._activeText = null;
+    this._demoteIntermediateTextIntoTrace();
+    this._ensureTraceGroup();
 
     let card = this._toolMap.get(toolCallId);
     if (!card) {
+      this._toolCount += 1;
       card = document.createElement("rgr-tool-card");
       this._toolMap.set(toolCallId, card);
-      this._blocksEl.appendChild(card);
+      this._traceBodyEl.appendChild(card);
     }
     const patch = { id: toolCallId };
-    if (title !== undefined) patch.title = title;
+    if (title !== undefined) {
+      patch.title = title;
+      const clean = String(title).trim();
+      if (clean) this._lastStepPreview = clean;
+    }
     if (kind !== undefined) patch.kind = kind;
-    if (status !== undefined) patch.status = status;
+    if (status !== undefined) {
+      patch.status = status;
+      this._toolStatuses.set(toolCallId, status);
+    } else if (!this._toolStatuses.has(toolCallId)) {
+      this._toolStatuses.set(toolCallId, "in_progress");
+    }
     if (rawInput !== undefined) patch.rawInput = rawInput;
     if (rawOutput !== undefined) patch.rawOutput = rawOutput;
     card.updateTool(patch);
+    this._syncTraceSummary();
   }
 
   appendUiCard(html) {
@@ -442,16 +584,27 @@ export class RgrMessage extends RgrElement {
     this._blocksEl.appendChild(row);
   }
 
-  finalize() {
+  finalize(isReplay = false) {
+    const replay = isReplay || this._isReplay;
+    this._finalized = true;
     if (this._activeThought) {
-      this._activeThought.finish();
+      this._activeThought.finish(replay);
       this._activeThought = null;
     }
     if (this._activeText) {
       this._activeText.renderNow();
       this._activeText = null;
     }
-    if (this._actionsEl && !this._actionsEl.hasChildNodes() && this._textBlocks.length > 0) {
+    if (this._traceStartedAt && !replay) {
+      const elapsedMs = Date.now() - this._traceStartedAt;
+      if (elapsedMs >= 500) {
+        this._traceDurationSec = Math.max(1, Math.round(elapsedMs / 1000));
+      }
+    }
+    this._syncTraceSummary();
+
+    const copyTargets = this._finalTextBlocks.length > 0 ? this._finalTextBlocks : this._textBlocks;
+    if (this._actionsEl && !this._actionsEl.hasChildNodes() && copyTargets.length > 0) {
       const copyBtn = h(
         "button",
         { type: "button", class: "rgr-msg-action-btn", title: "Copy response" },
@@ -459,7 +612,7 @@ export class RgrMessage extends RgrElement {
         h("span", null, "Copy"),
       );
       copyBtn.addEventListener("click", async () => {
-        const full = this._textBlocks.map((b) => b.getMarkdown()).join("\n\n");
+        const full = copyTargets.map((b) => b.getMarkdown()).join("\n\n");
         const ok = await copyText(full);
         copyBtn.replaceChildren(ok ? CHECK_SVG() : COPY_SVG(), h("span", null, ok ? "Copied" : "Failed"));
         window.setTimeout(() => {

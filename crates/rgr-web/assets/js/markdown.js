@@ -53,6 +53,41 @@ function splitTableRow(line) {
   return trimmed.split("|").map((c) => c.trim());
 }
 
+function matchFence(line) {
+  const m = line.match(/^\s*(`{3,}|~{3,})\s*(.*)$/);
+  if (!m) return null;
+  const fenceChar = m[1][0];
+  const info = m[2].trim();
+  // CommonMark: backtick fence info strings cannot contain backticks (prevents treating
+  // single-line ```` ```code``` ```` as an opening fence).
+  if (fenceChar === "`" && info.includes("`")) return null;
+  const lang = info.split(/\s+/)[0] || "";
+  return { fenceChar, fenceLen: m[1].length, lang };
+}
+
+function matchHeading(line) {
+  return line.match(/^(#{1,6})\s+(.+?)\s*#*$/);
+}
+
+function isHorizontalRule(line) {
+  return /^\s*(?:[-*_]\s*){3,}$/.test(line);
+}
+
+function isBlockStart(lines, idx) {
+  const line = lines[idx];
+  if (!line || !line.trim()) return true;
+  if (matchFence(line)) return true;
+  if (matchHeading(line)) return true;
+  if (isHorizontalRule(line)) return true;
+  if (/^\s*>\s?/.test(line)) return true;
+  if (/^\s*[-*+]\s+/.test(line)) return true;
+  if (/^\s*\d+\.\s+/.test(line)) return true;
+  if (line.includes("|") && idx + 1 < lines.length && isTableSeparator(lines[idx + 1])) {
+    return true;
+  }
+  return false;
+}
+
 export function renderMarkdown(source) {
   const lines = String(source || "").replace(/\r\n?/g, "\n").split("\n");
   const out = [];
@@ -68,15 +103,13 @@ export function renderMarkdown(source) {
     }
 
     // Fenced code block (handles unclosed fences cleanly mid-stream!)
-    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$/);
-    if (fenceMatch) {
-      const fenceChar = fenceMatch[1][0];
-      const fenceLen = fenceMatch[1].length;
-      const lang = fenceMatch[2] || "";
+    const fence = matchFence(line);
+    if (fence) {
+      const { fenceChar, fenceLen, lang } = fence;
       const codeLines = [];
+      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
       i += 1;
       while (i < lines.length) {
-        const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
         if (closeRe.test(lines[i])) {
           i += 1;
           break;
@@ -90,17 +123,17 @@ export function renderMarkdown(source) {
       continue;
     }
 
-    // ATX Heading
-    const headingMatch = line.match(/^(#{1,4})\s+(.+?)\s*#*$/);
+    // ATX Heading (clamp visual level h1..h4)
+    const headingMatch = matchHeading(line);
     if (headingMatch) {
-      const level = headingMatch[1].length;
+      const level = Math.min(headingMatch[1].length, 4);
       out.push(`<h${level}>${renderInline(headingMatch[2])}</h${level}>`);
       i += 1;
       continue;
     }
 
     // Horizontal rule
-    if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+    if (isHorizontalRule(line)) {
       out.push("<hr>");
       i += 1;
       continue;
@@ -166,21 +199,10 @@ export function renderMarkdown(source) {
       continue;
     }
 
-    // Paragraph (coalesce contiguous plain lines)
-    const para = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^\s*(`{3,}|~{3,})/.test(lines[i]) &&
-      !/^#{1,4}\s+/.test(lines[i]) &&
-      !/^\s*>\s?/.test(lines[i]) &&
-      !/^\s*[-*+]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i]) &&
-      !/^\s*(?:[-*_]\s*){3,}$/.test(lines[i])
-    ) {
-      if (lines[i].includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-        break;
-      }
+    // Paragraph (coalesce contiguous plain lines; always advance at least one line)
+    const para = [lines[i]];
+    i += 1;
+    while (i < lines.length && !isBlockStart(lines, i)) {
       para.push(lines[i]);
       i += 1;
     }

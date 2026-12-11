@@ -1,0 +1,23 @@
+# RBS type signatures for `Rgr::Sandbox` (isolated per-session `code_eval` Worker VMs).
+
+module Rgr
+  module Sandbox
+    # Evaluate Ruby code inside the isolated persistent Worker VM for `session_id`.
+    def self.eval_async: (
+      session_id: String,
+      cwd: String,
+      rgr_dir: String,
+      entry_file: String,
+      code: String,
+      ?timeout_ms: Integer,
+      ?helper_names: Array[String | Symbol],
+      ?cancel: Rgr::CancelToken?
+    ) ?{ (String op, untyped args) -> untyped } -> { status: String, ok: bool, output: String }
+
+    # Restart the isolated Eval VM for `session_id` (clears its persistent Binding & globals).
+    def self.restart!: (String session_id) -> bool
+
+    # Shut down all active sandbox Eval VMs.
+    def self.close_all!: () -> nil
+  end
+end

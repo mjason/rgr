@@ -61,7 +61,7 @@ module Rgr
     class TimeoutError < Error; end
     class CancelledError < Error; end
 
-    TERMINAL_KINDS = [:timer, :http_end, :http_error, :exec_exit, :exec_error, :acp_closed, :tui_closed, :cancelled].freeze
+    TERMINAL_KINDS = [:timer, :http_end, :http_error, :exec_exit, :exec_error, :acp_closed, :tui_closed, :cancelled, "sandbox_done"].freeze
 
     # Handle to a spawned Ruby Fiber task inside `Rgr::Loop.run`.
     class Task
@@ -78,7 +78,7 @@ module Rgr
           @scheduler.set_fiber_cancel(fid, cancel) if cancel
           begin
             @value = block.call
-          rescue => e
+          rescue StandardError, ScriptError => e
             @error = e
           ensure
             @scheduler.clear_fiber_cancel(fid)
@@ -168,22 +168,172 @@ module Rgr
       end
     end
 
-    # Handle to a JS-style non-blocking background timer (`set_timeout` / `set_interval`).
+    # Standard 5-field cron schedule parser (`minute hour day-of-month month day-of-week`).
+    # Supports `*`, `*/n`, `a-b`, `a-b/n`, `a,b,c`, `dow` 0/7 (Sunday), and presets
+    # `@hourly`, `@daily`, `@weekly`, `@monthly`.
+    class CronSchedule
+      PRESETS = {
+        "@hourly" => "0 * * * *",
+        "@daily" => "0 0 * * *",
+        "@midnight" => "0 0 * * *",
+        "@weekly" => "0 0 * * 0",
+        "@monthly" => "0 0 1 * *"
+      }.freeze
+
+      attr_reader :expression
+
+      def initialize(expression)
+        raw = expression.to_s.strip
+        expanded = PRESETS[raw.downcase] || raw
+        fields = expanded.split(/\s+/)
+        unless fields.length == 5
+          raise ArgumentError, "cron expression must have 5 fields (`min hour dom month dow`): #{expression.inspect}"
+        end
+
+        @expression = raw
+        @minutes = parse_field(fields[0], 0, 59)
+        @hours = parse_field(fields[1], 0, 23)
+        @dom_wildcard = (fields[2] == "*")
+        @days = parse_field(fields[2], 1, 31)
+        @months = parse_field(fields[3], 1, 12)
+        @dow_wildcard = (fields[4] == "*")
+        @weekdays = parse_field(fields[4], 0, 7, wrap_seven: true)
+      end
+
+      def matches?(time)
+        return false unless @months[time.month]
+        return false unless @hours[time.hour]
+        return false unless @minutes[time.min]
+        day_matches?(time)
+      end
+
+      # Compute the next matching `Time` strictly after `after` (rounded up to the next whole minute).
+      def next_time(after = Time.now)
+        start_sec = ((after.to_i / 60) + 1) * 60
+        max_sec = start_sec + (4 * 366 * 86_400)
+        cur = Time.at(start_sec)
+
+        while cur.to_i <= max_sec
+          unless @months[cur.month]
+            next_m = cur.month + 1
+            next_y = cur.year
+            if next_m > 12
+              next_m = 1
+              next_y += 1
+            end
+            cur = Time.local(next_y, next_m, 1, 0, 0, 0)
+            next
+          end
+
+          unless day_matches?(cur)
+            day_base = Time.local(cur.year, cur.month, cur.day, 0, 0, 0)
+            cur = Time.at(day_base.to_i + 86_400)
+            cur = Time.local(cur.year, cur.month, cur.day, 0, 0, 0)
+            next
+          end
+
+          unless @hours[cur.hour]
+            cur = Time.at(cur.to_i + (60 - cur.min) * 60)
+            next
+          end
+
+          unless @minutes[cur.min]
+            cur = Time.at(cur.to_i + 60)
+            next
+          end
+
+          return cur
+        end
+
+        raise ArgumentError, "cron expression never matches within 4 years: #{@expression.inspect}"
+      end
+
+      private
+
+      def day_matches?(time)
+        dom_ok = @days[time.day]
+        dow_ok = @weekdays[time.wday]
+        if !@dom_wildcard && !@dow_wildcard
+          dom_ok || dow_ok
+        else
+          dom_ok && dow_ok
+        end
+      end
+
+      def parse_field(token, min_val, max_val, wrap_seven: false)
+        allowed = {}
+        token.split(",").each do |part|
+          part = part.strip
+          raise ArgumentError, "empty cron field segment in #{token.inspect}" if part.empty?
+
+          range_str, step_str = part.split("/", 2)
+          step =
+            if step_str.nil?
+              1
+            else
+              unless /\A\d+\z/.match(step_str) && step_str.to_i > 0
+                raise ArgumentError, "invalid cron step #{step_str.inspect}"
+              end
+              step_str.to_i
+            end
+
+          if range_str == "*"
+            lo = min_val
+            hi = wrap_seven ? 6 : max_val
+          elsif range_str.include?("-")
+            a_s, b_s = range_str.split("-", 2)
+            unless /\A\d+\z/.match(a_s) && /\A\d+\z/.match(b_s)
+              raise ArgumentError, "invalid cron range #{range_str.inspect}"
+            end
+            lo = a_s.to_i
+            hi = b_s.to_i
+            if lo < min_val || hi > max_val || lo > hi
+              raise ArgumentError, "cron range #{range_str.inspect} out of bounds (#{min_val}..#{max_val})"
+            end
+          else
+            unless /\A\d+\z/.match(range_str)
+              raise ArgumentError, "invalid cron value #{range_str.inspect}"
+            end
+            lo = range_str.to_i
+            if lo < min_val || lo > max_val
+              raise ArgumentError, "cron value #{lo} out of bounds (#{min_val}..#{max_val})"
+            end
+            hi = step_str.nil? ? lo : (wrap_seven ? 6 : max_val)
+          end
+
+          v = lo
+          while v <= hi
+            allowed[wrap_seven && v == 7 ? 0 : v] = true
+            v += step
+          end
+        end
+        raise ArgumentError, "cron field #{token.inspect} matched no values" if allowed.empty?
+        allowed
+      end
+    end
+
+    # Handle to a JS-style non-blocking background timer (`set_timeout` / `set_interval` / `cron`).
     # Runs on a detached Fiber with its own `CancelToken`, surviving `code_eval` completion
     # and cancelling any in-flight `HTTP`/`Exec` immediately on `cancel!`.
     class TimerHandle
-      attr_reader :id, :name, :kind, :interval_ms, :run_count, :last_error
+      attr_reader :id, :name, :kind, :interval_ms, :cron_expr, :next_run_at, :run_count, :last_error
 
-      def initialize(scheduler, id:, kind:, interval_ms:, name: nil)
+      def initialize(scheduler, id:, kind:, interval_ms:, name: nil, cron_expr: nil)
         @scheduler = scheduler
         @id = id
         @kind = kind
         @interval_ms = interval_ms
         @name = name ? name.to_s : nil
+        @cron_expr = cron_expr ? cron_expr.to_s : nil
+        @next_run_at = nil
         @cancel = Rgr::CancelToken.new
         @active = true
         @run_count = 0
         @last_error = nil
+      end
+
+      def set_next_run_at!(time)
+        @next_run_at = time ? (time.respond_to?(:iso8601) ? time.iso8601 : time.to_s) : nil
       end
 
       def cancel_token
@@ -216,7 +366,7 @@ module Rgr
       end
 
       def to_h
-        {
+        h = {
           id: @id,
           name: @name,
           kind: @kind,
@@ -225,11 +375,15 @@ module Rgr
           run_count: @run_count,
           last_error: @last_error
         }
+        h[:cron_expr] = @cron_expr if @cron_expr
+        h[:next_run_at] = @next_run_at if @next_run_at
+        h
       end
 
       def inspect
         label = @name ? " name=#{@name.inspect}" : ""
-        "#<Rgr::Loop::TimerHandle id=#{@id}#{label} kind=#{@kind} ms=#{@interval_ms} active=#{active?} runs=#{@run_count}>"
+        spec = @cron_expr ? " cron=#{@cron_expr.inspect}" : " ms=#{@interval_ms}"
+        "#<Rgr::Loop::TimerHandle id=#{@id}#{label} kind=#{@kind}#{spec} active=#{active?} runs=#{@run_count}>"
       end
     end
 
@@ -266,7 +420,7 @@ module Rgr
         @fiber_cancels.clear
       end
 
-      def register_timer(kind:, interval_ms:, name: nil, replace: true)
+      def register_timer(kind:, interval_ms:, name: nil, cron_expr: nil, replace: true)
         if name && replace
           clear_timer(name)
         end
@@ -276,7 +430,8 @@ module Rgr
           id: @next_timer_id,
           kind: kind,
           interval_ms: interval_ms,
-          name: name
+          name: name,
+          cron_expr: cron_expr
         )
         @timers[handle.id] = handle
         handle
@@ -571,9 +726,9 @@ module Rgr
             end
           rescue CancelledError
             # Cancelled cleanly before or during callback.
-          rescue => e
+          rescue StandardError, ScriptError => e
             handle.record_error!(e)
-            Rgr.log("set_timeout#{handle.name ? " (#{handle.name})" : ''} error: #{e.class}: #{e.message}") if defined?(Rgr) && Rgr.respond_to?(:log)
+            notify_timer_error(handle, e)
           ensure
             handle.mark_finished!
           end
@@ -605,9 +760,9 @@ module Rgr
                 block.call(handle)
               rescue CancelledError
                 break
-              rescue => e
+              rescue StandardError, ScriptError => e
                 handle.record_error!(e)
-                Rgr.log("set_interval#{handle.name ? " (#{handle.name})" : ''} error: #{e.class}: #{e.message}") if defined?(Rgr) && Rgr.respond_to?(:log)
+                notify_timer_error(handle, e)
               end
             end
           rescue CancelledError
@@ -620,15 +775,65 @@ module Rgr
         handle
       end
 
-      # Cancel a timer created by `set_timeout` or `set_interval` (accepts TimerHandle, id, or name).
+      # Wall-clock 5-field cron background timer (`min hour dom month dow` or
+      # `@hourly`/`@daily`/`@weekly`/`@monthly`). Runs on a detached non-blocking Fiber.
+      def cron(expression, name: nil, replace: true, &block)
+        require_running!
+        raise ArgumentError, "cron requires a block" unless block
+        schedule = CronSchedule.new(expression)
+        handle = @current.register_timer(
+          kind: :cron,
+          interval_ms: 0,
+          name: name,
+          cron_expr: schedule.expression,
+          replace: replace
+        )
+        first_run = schedule.next_time(Time.now)
+        handle.set_next_run_at!(first_run)
+
+        @current.spawn(cancel: handle.cancel_token) do
+          target = first_run
+          begin
+            while handle.active?
+              wait_ms = ((target.to_f - Time.now.to_f) * 1000.0).ceil
+              sleep(wait_ms, cancel: handle.cancel_token) if wait_ms > 0
+              break unless handle.active?
+
+              # Compute next run strictly after the scheduled target minute so a fast
+              # callback never double-fires within the same minute.
+              next_target = schedule.next_time(target)
+              handle.set_next_run_at!(next_target)
+              begin
+                handle.record_tick!
+                block.call(handle)
+              rescue CancelledError
+                break
+              rescue StandardError, ScriptError => e
+                handle.record_error!(e)
+                notify_timer_error(handle, e)
+              end
+              target = next_target
+            end
+          rescue CancelledError
+            # Cancelled cleanly during sleep.
+          ensure
+            handle.mark_finished!
+          end
+        end
+
+        handle
+      end
+
+      # Cancel a timer created by `set_timeout`, `set_interval`, or `cron` (accepts TimerHandle, id, or name).
       def clear_timer(target)
         return false unless @current
         @current.clear_timer(target)
       end
       alias clear_timeout clear_timer
       alias clear_interval clear_timer
+      alias clear_cron clear_timer
 
-      # List all currently active `set_timeout` / `set_interval` handles.
+      # List all currently active `set_timeout` / `set_interval` / `cron` handles.
       def timers
         return [] unless @current
         @current.active_timers
@@ -651,6 +856,23 @@ module Rgr
       end
 
       private
+
+      def notify_timer_error(handle, err)
+        label = handle.name ? " (#{handle.name})" : ""
+        Rgr.log("#{handle.kind}#{label} error: #{err.class}: #{err.message}") if defined?(Rgr) && Rgr.respond_to?(:log)
+        if defined?(Rgr::Bus)
+          Rgr::Bus.publish(
+            "timer:error",
+            {
+              timer_id: handle.id,
+              name: handle.name,
+              kind: handle.kind.to_s,
+              error: "#{err.class}: #{err.message}"
+            },
+            source: "Rgr::Loop"
+          )
+        end
+      end
 
       def require_running!
         raise Error, "must be called inside Rgr::Loop.run { ... }" unless @current

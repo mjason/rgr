@@ -12,6 +12,7 @@ module Rgr
           btn("Memory", action: "memory:inspect", variant: active == :memory ? :primary : :ghost, size: :xs)
           btn("Shell Env", action: "env:inspect", variant: active == :env ? :primary : :ghost, size: :xs)
           btn("RSI Libs", action: "libs:inspect", variant: active == :libs ? :primary : :ghost, size: :xs)
+          btn("Bus", action: "bus:inspect", variant: active == :bus ? :primary : :ghost, size: :xs)
           btn("Kernel", action: "source:inspect", variant: active == :source ? :primary : :ghost, size: :xs)
         end
       end
@@ -27,7 +28,9 @@ module Rgr
         @ui.on_action("env:inspect") { |_params, sid| render_env_inspector(sid) }
         @ui.on_action("libs:inspect") { |_params, _sid| render_libs_inspector }
         @ui.on_action("libs:view") { |params, _sid| render_lib_file_inspector(params) }
+        @ui.on_action("concerns:view") { |params, _sid| render_concern_file_inspector(params) }
         @ui.on_action("patches:view") { |params, _sid| render_patch_file_inspector(params) }
+        @ui.on_action("bus:inspect") { |_params, _sid| render_bus_inspector }
         @ui.on_action("source:inspect") { |_params, _sid| render_source_inspector }
         @ui.on_action("source:view") { |params, _sid| render_source_module_inspector(params) }
 
@@ -53,10 +56,12 @@ module Rgr
         branch = st["gitBranch"]
         daily_count = @memory.list_daily_files.length
         lib_dir = Rgr::Agent.lib_dir
+        concerns_dir = Rgr::Agent.concerns_dir
         patches_dir = Rgr::Agent.patches_dir
         libs_count = File.directory?(lib_dir) ? Dir.glob("**/*.rb", base: lib_dir).length : 0
+        concerns_count = File.directory?(concerns_dir) ? Dir.glob("**/*.rb", base: concerns_dir).length : 0
         patches_count = File.directory?(patches_dir) ? Dir.glob("*.rb", base: patches_dir).length : 0
-        rsi_total = libs_count + patches_count
+        rsi_total = libs_count + concerns_count + patches_count
 
         @ui.render_slot(:sidebar, id: "workspace_nav", title: "Workspace", order: 10, notify: notify) do
           section(title: "Workspace") do
@@ -212,8 +217,10 @@ module Rgr
 
       def render_libs_inspector
         lib_dir = Rgr::Agent.lib_dir
+        concerns_dir = Rgr::Agent.concerns_dir
         patches_dir = Rgr::Agent.patches_dir
         lib_files = File.directory?(lib_dir) ? Dir.glob("**/*.rb", base: lib_dir).sort : []
+        concern_files = File.directory?(concerns_dir) ? Dir.glob("**/*.rb", base: concerns_dir).sort : []
         patch_files = File.directory?(patches_dir) ? Dir.glob("*.rb", base: patches_dir).sort : []
         err_map = {}
         Rgr::Agent.patch_errors.each { |pe| err_map[pe[:file]] = pe[:error] }
@@ -222,16 +229,15 @@ module Rgr
           stack(gap: :md) do
             inspector_tabs(:libs)
 
-            card(title: "Auto-Loaded Patches (.rgr/patches)", badge: patch_files.length.to_s, compact: true) do
-              if patch_files.empty?
-                text("Drop Ruby patches reopening `Agent` under `.rgr/patches/*.rb` to evolve behavior on every boot.", muted: true)
+            card(title: "Concerns (.rgr/concerns)", badge: concern_files.length.to_s, compact: true) do
+              if concern_files.empty?
+                text("Mixins extending `Rgr::Agent::Concern` and included in `.rgr/agent.rb` appear here.", muted: true)
               else
                 stack(gap: :xs) do
-                  patch_files.each do |rel|
-                    full = File.join(patches_dir, rel)
+                  concern_files.each do |rel|
+                    full = File.join(concerns_dir, rel)
                     lines_n = File.file?(full) ? File.readlines(full).length : 0
-                    label_badge = err_map[rel] ? "ERR" : "#{lines_n}L"
-                    nav_item(rel, action: "patches:view", params: { file: rel }, icon: :file, badge: label_badge)
+                    nav_item(rel, action: "concerns:view", params: { file: rel }, icon: :file, badge: "#{lines_n}L")
                   end
                 end
               end
@@ -250,6 +256,19 @@ module Rgr
                 end
               end
             end
+
+            unless patch_files.empty?
+              card(title: "Auto-Loaded Patches (.rgr/patches)", badge: patch_files.length.to_s, compact: true) do
+                stack(gap: :xs) do
+                  patch_files.each do |rel|
+                    full = File.join(patches_dir, rel)
+                    lines_n = File.file?(full) ? File.readlines(full).length : 0
+                    label_badge = err_map[rel] ? "ERR" : "#{lines_n}L"
+                    nav_item(rel, action: "patches:view", params: { file: rel }, icon: :file, badge: label_badge)
+                  end
+                end
+              end
+            end
           end
         end
         "ok"
@@ -257,6 +276,10 @@ module Rgr
 
       def render_lib_file_inspector(params)
         render_project_ruby_file(Rgr::Agent.lib_dir, ".rgr/lib", params["file"].to_s)
+      end
+
+      def render_concern_file_inspector(params)
+        render_project_ruby_file(Rgr::Agent.concerns_dir, ".rgr/concerns", params["file"].to_s)
       end
 
       def render_patch_file_inspector(params)
@@ -282,6 +305,53 @@ module Rgr
               badge("#{src.lines.length} lines", tone: :neutral)
             end
             code_block(src, lang: "ruby")
+          end
+        end
+        "ok"
+      end
+
+      def render_bus_inspector
+        timers = Rgr::Loop.timers
+        subs = Rgr::Bus.subscriptions
+        events = Rgr::Bus.history(nil, limit: 15).reverse
+
+        @ui.open_inspector(title: "Event Bus & Schedules") do
+          stack(gap: :md) do
+            inspector_tabs(:bus)
+
+            card(title: "Active Timers & Crons", badge: timers.length.to_s, compact: true) do
+              if timers.empty?
+                text("No active intervals or cron schedules.", muted: true)
+              else
+                rows = timers.map do |t|
+                  spec = t.cron_expr ? "cron #{t.cron_expr} (next #{t.next_run_at})" : "#{t.kind} #{t.interval_ms}ms"
+                  [t.name || "##{t.id}", spec, t.run_count.to_s, t.last_error || "ok"]
+                end
+                table(headers: ["Name", "Schedule", "Runs", "Status"], rows: rows)
+              end
+            end
+
+            card(title: "Pub/Sub Subscriptions", badge: subs.length.to_s, compact: true) do
+              if subs.empty?
+                text("No active Rgr::Bus subscriptions.", muted: true)
+              else
+                rows = subs.map do |s|
+                  [s.name || "##{s.id}", s.pattern.to_s, s.call_count.to_s, s.last_error || "ok"]
+                end
+                table(headers: ["Name", "Pattern", "Calls", "Status"], rows: rows)
+              end
+            end
+
+            card(title: "Recent Events", badge: events.length.to_s, compact: true) do
+              if events.empty?
+                text("No events published yet.", muted: true)
+              else
+                rows = events.map do |ev|
+                  ["##{ev.id}", ev.topic, ev.source || "-", ev.payload.nil? ? "" : ev.payload.inspect[0, 60]]
+                end
+                table(headers: ["ID", "Topic", "Source", "Payload"], rows: rows)
+              end
+            end
           end
         end
         "ok"

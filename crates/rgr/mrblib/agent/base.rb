@@ -13,6 +13,45 @@
 
 module Rgr
   module Agent
+    # Rails `ActiveSupport::Concern`-style mixin helper for `Rgr::Agent::Base`.
+    #
+    #   module StockWatch
+    #     extend Rgr::Agent::Concern
+    #
+    #     included do
+    #       cron "*/10 9-14 * * 1-5", name: "stock_tick" do on_stock_tick end
+    #       command "/xf", desc: "Stock quote" do |args| format_stock(args) end
+    #     end
+    #
+    #     private
+    #     def on_stock_tick; ...; end
+    #   end
+    #
+    #   class Agent < Rgr::Agent::Base
+    #     include StockWatch
+    #   end
+    module Concern
+      def included(base = nil, &block)
+        if base.nil?
+          raise ArgumentError, "included requires a block" unless block
+          @_rgr_included_blocks ||= []
+          @_rgr_included_blocks << block
+        else
+          super
+          (@_rgr_included_blocks || []).each { |blk| base.class_eval(&blk) }
+          if const_defined?(:ClassMethods, false)
+            base.extend(const_get(:ClassMethods))
+          end
+        end
+      end
+
+      def class_methods(&block)
+        raise ArgumentError, "class_methods requires a block" unless block
+        mod = const_defined?(:ClassMethods, false) ? const_get(:ClassMethods) : const_set(:ClassMethods, Module.new)
+        mod.module_eval(&block)
+      end
+    end
+
     class Base
       include Rgr::UI::Helper
       include Rgr::Agent::DefaultUI
@@ -25,6 +64,8 @@ module Rgr
       @registered_actions = {}
       @registered_slots = []
       @registered_timers = []
+      @registered_crons = []
+      @registered_subscriptions = []
       @before_turn_hooks = []
       @after_turn_hooks = []
       @before_tool_hooks = []
@@ -39,6 +80,8 @@ module Rgr
           subclass.instance_variable_set(:@registered_actions, registered_actions.dup)
           subclass.instance_variable_set(:@registered_slots, registered_slots.dup)
           subclass.instance_variable_set(:@registered_timers, registered_timers.dup)
+          subclass.instance_variable_set(:@registered_crons, registered_crons.dup)
+          subclass.instance_variable_set(:@registered_subscriptions, registered_subscriptions.dup)
           subclass.instance_variable_set(:@before_turn_hooks, before_turn_hooks.dup)
           subclass.instance_variable_set(:@after_turn_hooks, after_turn_hooks.dup)
           subclass.instance_variable_set(:@before_tool_hooks, before_tool_hooks.dup)
@@ -61,6 +104,14 @@ module Rgr
 
         def registered_timers
           @registered_timers ||= []
+        end
+
+        def registered_crons
+          @registered_crons ||= []
+        end
+
+        def registered_subscriptions
+          @registered_subscriptions ||= []
         end
 
         def before_turn_hooks
@@ -130,6 +181,34 @@ module Rgr
           registered_timers << spec
         end
 
+        # Declare a 5-field wall-clock cron job (`min hour dom month dow` or `@hourly`/`@daily`/`@weekly`/`@monthly`).
+        def cron(expression, name: nil, &block)
+          raise ArgumentError, "cron requires a block" unless block
+          spec = { expression: expression.to_s, name: name ? name.to_s : nil, block: block }
+          if spec[:name]
+            idx = registered_crons.index { |c| c[:name] == spec[:name] }
+            if idx
+              registered_crons[idx] = spec
+              return spec
+            end
+          end
+          registered_crons << spec
+        end
+
+        # Declare a Pub/Sub subscription on `Rgr::Bus` auto-wired on boot.
+        def on(pattern, name: nil, once: false, &block)
+          raise ArgumentError, "on requires a block" unless block
+          spec = { pattern: pattern, name: name ? name.to_s : nil, once: !!once, block: block }
+          if spec[:name]
+            idx = registered_subscriptions.index { |s| s[:name] == spec[:name] }
+            if idx
+              registered_subscriptions[idx] = spec
+              return spec
+            end
+          end
+          registered_subscriptions << spec
+        end
+
         # Declare a Rails-style callback before each LLM turn.
         def before_turn(method_name = nil, &block)
           hook = method_name ? method_name.to_sym : block
@@ -190,8 +269,10 @@ module Rgr
         @sessions = {}
         @active_sid = nil
         @pending_reboot = nil
+        @bg_cancels = {}
         @last_boot_error = Rgr::Host.last_boot_error
 
+        init_store
         load_persisted_sessions
         restore_from_snapshot(Rgr::Host.restored_state)
         setup_ui
@@ -255,18 +336,136 @@ module Rgr
         "#{base}\n\n#{extras.join("\n\n")}"
       end
 
-      # Override in subclass with `super` to start additional non-blocking timers on boot.
+      # Override in subclass with `super` to register Pub/Sub subscriptions on boot.
+      def setup_subscriptions
+        self.class.registered_subscriptions.each do |spec|
+          Rgr::Bus.subscribe(spec[:pattern], name: spec[:name], once: spec[:once]) do |event|
+            instance_exec(event, &spec[:block])
+          end
+        end
+      end
+
+      # Override in subclass with `super` to start additional non-blocking timers/crons on boot.
       def setup_timers
         self.class.registered_timers.each do |spec|
           Rgr::Loop.set_interval(spec[:interval_ms], name: spec[:name], immediate: spec[:immediate]) do |timer|
             instance_exec(timer, &spec[:block])
           end
         end
+        self.class.registered_crons.each do |spec|
+          Rgr::Loop.cron(spec[:expression], name: spec[:name]) do |timer|
+            instance_exec(timer, &spec[:block])
+          end
+        end
       end
 
       def serve
+        setup_subscriptions
         setup_timers
+        publish(
+          "agent:booted",
+          {
+            boot_count: Rgr::Host.boot_count,
+            agent_class: self.class.name,
+            model: @config.model
+          },
+          source: "Rgr::Agent::Base"
+        )
         @agent.serve
+      end
+
+      # ---------- Pub/Sub & Background Turn Helpers ----------
+
+      def publish(topic, payload = nil, source: self.class.name)
+        Rgr::Bus.publish(topic, payload, source: source)
+      end
+
+      def publish_sync(topic, payload = nil, source: self.class.name)
+        Rgr::Bus.publish_sync(topic, payload, source: source)
+      end
+
+      def subscribe(pattern, name: nil, once: false, replace: true, &block)
+        Rgr::Bus.subscribe(pattern, name: name, once: once, replace: replace) do |event|
+          instance_exec(event, &block)
+        end
+      end
+
+      def unsubscribe(id_or_name)
+        Rgr::Bus.unsubscribe(id_or_name)
+      end
+
+      # Enqueue a proactive LLM (or slash-command) turn from any background timer,
+      # cron job, or Pub/Sub subscriber. Runs on a detached Fiber, serializes cleanly
+      # against user turns via per-session `with_turn_lock`, and respects Web UI Stop.
+      def trigger_turn(prompt_text, session_id: nil, new_session: false, title: nil, source: "background")
+        text = prompt_text.to_s
+        raise ArgumentError, "trigger_turn requires non-empty prompt text" if text.strip.empty?
+
+        sess =
+          if new_session
+            sid = "sess-#{SecureRandom.hex(4)}"
+            s = ensure_session(sid, Dir.pwd)
+            s.title = title.to_s unless title.nil? || title.to_s.strip.empty?
+            publish("session:created", { session_id: sid, cwd: s.cwd, source: source }, source: "Rgr::Agent::Base")
+            s
+          elsif session_id && !session_id.to_s.empty?
+            ensure_session(session_id.to_s)
+          else
+            existing = current_session
+            if existing
+              existing
+            else
+              sid = "sess-#{SecureRandom.hex(4)}"
+              s = ensure_session(sid, Dir.pwd)
+              s.title = title.to_s unless title.nil? || title.to_s.strip.empty?
+              publish("session:created", { session_id: sid, cwd: s.cwd, source: source }, source: "Rgr::Agent::Base")
+              s
+            end
+          end
+
+        sid = sess.id
+        bg_cancel = Rgr::CancelToken.new
+        (@bg_cancels[sid] ||= []) << bg_cancel
+
+        Rgr::Loop.spawn(cancel: bg_cancel) do
+          begin
+            sess.with_turn_lock(bg_cancel) do
+              break if bg_cancel.cancelled?
+              if sess.title == "New Chat" && !text.strip.empty?
+                clean = text.strip.gsub(/\s+/, " ")
+                sess.title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
+              end
+              sess.record_event("user_message", text: text)
+              @agent.notify("rgr/sessions/updated", {})
+
+              stop_reason =
+                if text.start_with?("/")
+                  handle_slash_command(sid, sess, text, bg_cancel)
+                else
+                  handle_llm_turn(sid, sess, text, bg_cancel)
+                end
+
+              sess.record_event("turn_end", stopReason: stop_reason, usage: sess.last_usage)
+              refresh_workspace_slot(sess)
+              @agent.notify("rgr/status/update", build_status_hash(sess))
+              @agent.notify("rgr/sessions/updated", {})
+              trigger_deferred_reboot_if_pending
+            end
+          rescue Rgr::Loop::CancelledError
+            # Cancelled cleanly by user Stop button.
+          rescue StandardError, ScriptError => e
+            Rgr.log("trigger_turn (#{source}) failed: #{e.class}: #{e.message}")
+            publish("turn:error", { session_id: sid, source: source, error: "#{e.class}: #{e.message}" }, source: "Rgr::Agent::Base")
+          ensure
+            list = @bg_cancels[sid]
+            if list
+              list.delete(bg_cancel)
+              @bg_cancels.delete(sid) if list.empty?
+            end
+          end
+        end
+
+        { session_id: sid, queued: true, source: source }
       end
 
       # ---------- Helpers usable from subclasses & DSL blocks ----------
@@ -345,11 +544,26 @@ module Rgr
           handle_status_command(sid, session)
         elsif cmd_name == "/timers"
           handle_timers_command(sid, session)
+        elsif cmd_name == "/bus"
+          handle_bus_command(sid, session)
         elsif cmd_name == "/patches"
           handle_patches_command(sid, session)
+        elsif cmd_name == "/search"
+          handle_search_command(sid, session, cmd_args)
+        elsif cmd_name == "/delete-session"
+          target_sid = cmd_args.empty? ? sid : cmd_args
+          if delete_session!(target_sid)
+            emit_text(sid, session, "Deleted session `#{target_sid}`.") if target_sid != sid
+          else
+            emit_text(sid, session, "Session `#{target_sid}` not found.")
+          end
+        elsif cmd_name == "/reset-eval"
+          Rgr::Sandbox.restart!(sid) if defined?(Rgr::Sandbox)
+          emit_text(sid, session, "Isolated `code_eval` Ruby VM restarted (fresh Binding & globals).")
         elsif cmd_name == "/reset"
           session.clear_history!
-          emit_text(sid, session, "Session history cleared.")
+          Rgr::Sandbox.restart!(sid) if defined?(Rgr::Sandbox)
+          emit_text(sid, session, "Session history cleared and `code_eval` VM restarted.")
         elsif cmd_name == "/reboot"
           emit_text(sid, session, schedule_reboot(note: "user /reboot"))
         else
@@ -370,6 +584,7 @@ module Rgr
         end
 
         run_hooks(self.class.before_turn_hooks, sid, session, text)
+        publish("turn:started", { session_id: sid, text: text[0, 200] }, source: "Rgr::Agent::Base")
 
         session.messages << { "role" => "user", "content" => text }
         system_prompt = build_system_prompt(session: session)
@@ -441,6 +656,11 @@ module Rgr
         stop_reason = cancel.cancelled? ? "cancelled" : "end_turn"
         @memory.record_turn!(user_text: text, assistant_text: final_text, tool_count: total_tools) unless cancel.cancelled?
         run_hooks(self.class.after_turn_hooks, sid, session, text, stop_reason)
+        publish(
+          "turn:completed",
+          { session_id: sid, stop_reason: stop_reason, tool_count: total_tools },
+          source: "Rgr::Agent::Base"
+        )
         stop_reason
       end
 
@@ -460,6 +680,7 @@ module Rgr
 
       def run_code_eval(sid, session, call_id, code, timeout_ms, cancel: nil)
         run_hooks(self.class.before_tool_hooks, sid, session, code)
+        publish("tool:started", { session_id: sid, call_id: call_id, preview: code.lines.first.to_s.strip[0, 80] }, source: "Rgr::Agent::Base")
 
         preview = code.lines.first.to_s.strip
         preview = "#{preview[0, 56]}..." if preview.length > 59
@@ -489,6 +710,33 @@ module Rgr
         end
 
         begin
+          if defined?(Rgr::Sandbox)
+            res = Rgr::Sandbox.eval_async(
+              session_id: sid,
+              cwd: session.cwd,
+              rgr_dir: Rgr::Agent.rgr_dir,
+              entry_file: Rgr::Agent.entry_file,
+              code: code,
+              timeout_ms: timeout_ms,
+              helper_names: self.class.registered_eval_helpers.keys,
+              cancel: eval_cancel
+            ) do |op, args|
+              handle_sandbox_proxy(sid, session, op, args, eval_cancel)
+            end
+            rendered = Rgr::Agent.truncate_output(res[:output].to_s)
+            ok = !!res[:ok]
+            status_str = ok ? "completed" : "failed"
+            session.record_event("tool_call_update", toolCallId: call_id, status: status_str, rawOutput: rendered)
+            @agent.send_tool_call_update(sid, tool_call_id: call_id, status: status_str, raw_output: rendered)
+            run_hooks(self.class.after_tool_hooks, sid, session, code, rendered, ok)
+            publish(
+              "tool:completed",
+              ok ? { session_id: sid, call_id: call_id, ok: true } : { session_id: sid, call_id: call_id, ok: false, error: rendered[0, 200] },
+              source: "Rgr::Agent::Base"
+            )
+            return [rendered, ok]
+          end
+
           val, stdout = Rgr::Loop.with_timeout(timeout_ms, cancel: eval_cancel) do |_tok|
             Rgr.with_eval_guard(timeout_ms: timeout_ms, max_steps: 2_000_000) do
               Rgr.capture_output { session.eval_binding.eval(code, "(code_eval)", 1) }
@@ -499,29 +747,95 @@ module Rgr
           session.record_event("tool_call_update", toolCallId: call_id, status: "completed", rawOutput: rendered)
           @agent.send_tool_call_update(sid, tool_call_id: call_id, status: "completed", raw_output: rendered)
           run_hooks(self.class.after_tool_hooks, sid, session, code, rendered, true)
+          publish("tool:completed", { session_id: sid, call_id: call_id, ok: true }, source: "Rgr::Agent::Base")
           [rendered, true]
-        rescue Rgr::Loop::CancelledError
+        rescue Rgr::Loop::CancelledError, Rgr::EvalCancelledError
           msg = "Cancelled by user"
           session.record_event("tool_call_update", toolCallId: call_id, status: "failed", rawOutput: msg)
           @agent.send_tool_call_update(sid, tool_call_id: call_id, status: "failed", raw_output: msg)
           run_hooks(self.class.after_tool_hooks, sid, session, code, msg, false)
+          publish("tool:completed", { session_id: sid, call_id: call_id, ok: false, error: msg }, source: "Rgr::Agent::Base")
           [msg, false]
         rescue Rgr::Loop::TimeoutError, Rgr::EvalTimeoutError
           msg = "Timed out after #{timeout_ms}ms (pass a higher `timeout_ms` or split into smaller batches)"
           session.record_event("tool_call_update", toolCallId: call_id, status: "failed", rawOutput: msg)
           @agent.send_tool_call_update(sid, tool_call_id: call_id, status: "failed", raw_output: msg)
           run_hooks(self.class.after_tool_hooks, sid, session, code, msg, false)
+          publish("tool:completed", { session_id: sid, call_id: call_id, ok: false, error: msg }, source: "Rgr::Agent::Base")
           [msg, false]
-        rescue StandardError => e
+        rescue StandardError, ScriptError => e
           bt = e.backtrace ? e.backtrace.first(5).join("\n  ") : ""
           err_text = bt.empty? ? "#{e.class}: #{e.message}" : "#{e.class}: #{e.message}\n  #{bt}"
           err_text = Rgr::Agent.truncate_output(err_text)
           session.record_event("tool_call_update", toolCallId: call_id, status: "failed", rawOutput: err_text)
           @agent.send_tool_call_update(sid, tool_call_id: call_id, status: "failed", raw_output: err_text)
           run_hooks(self.class.after_tool_hooks, sid, session, code, err_text, false)
+          publish("tool:completed", { session_id: sid, call_id: call_id, ok: false, error: e.message }, source: "Rgr::Agent::Base")
           [err_text, false]
         ensure
           eval_cancel.cancel!
+        end
+      end
+
+      def handle_sandbox_proxy(sid, session, op, args, cancel)
+        p = args.is_a?(Hash) ? args : {}
+        case op
+        when "ui_emit_card"
+          target_sid = p["session_id"] && !p["session_id"].to_s.empty? ? p["session_id"].to_s : sid
+          @ui.emit_card(target_sid, Rgr::UI::SafeHtml.new(p["html"].to_s), title: p["title"])
+          nil
+        when "ui_toast"
+          @ui.toast(p["message"].to_s, level: (p["level"] || "info").to_sym)
+          nil
+        when "ui_open_inspector"
+          @ui.open_inspector(title: p["title"].to_s, html: Rgr::UI::SafeHtml.new(p["html"].to_s))
+          nil
+        when "ui_close_inspector"
+          @ui.close_inspector
+          nil
+        when "ui_render_slot"
+          @ui.render_slot(
+            (p["area"] || "sidebar").to_sym,
+            id: p["id"].to_s,
+            title: p["title"],
+            order: (p["order"] || 50).to_i,
+            notify: p["notify"] != false,
+            html: Rgr::UI::SafeHtml.new(p["html"].to_s)
+          )
+          nil
+        when "ui_clear_slot"
+          @ui.clear_slot((p["area"] || "sidebar").to_sym, id: p["id"].to_s)
+          nil
+        when "bus_publish"
+          publish(p["topic"].to_s, p["payload"], source: p["source"] || "code_eval")
+          nil
+        when "bus_publish_sync"
+          publish_sync(p["topic"].to_s, p["payload"], source: p["source"] || "code_eval").to_h
+        when "trigger_turn"
+          trigger_turn(
+            p["prompt"].to_s,
+            session_id: p["session_id"],
+            new_session: !!p["new_session"],
+            title: p["title"],
+            source: p["source"] || "code_eval"
+          )
+        when "remember"
+          @memory.remember!(p["fact"].to_s)
+        when "memory_status"
+          @memory.status(session.messages, last_usage: session.last_usage)
+        when "compact_memory"
+          res = @memory.compact!(session.messages, reason: p["reason"], async: true, cancel: cancel)
+          session.last_usage = nil if res[:compacted]
+          res
+        when "self_reboot"
+          schedule_reboot(note: p["note"], entry: p["entry"])
+        when "eval_helper"
+          h_name = p["name"].to_s.to_sym
+          blk = self.class.registered_eval_helpers[h_name]
+          raise NoMethodError, "unknown eval_helper `#{h_name}`" unless blk
+          instance_exec(*(p["args"].is_a?(Array) ? p["args"] : []), &blk)
+        else
+          raise ArgumentError, "unknown sandbox proxy op `#{op}`"
         end
       end
 
@@ -562,6 +876,7 @@ module Rgr
           summary = "Auto-compacted #{res[:before_messages]} -> #{res[:after_messages]} messages (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
           session.record_event("compaction", summary: summary)
           @agent.send_update(sid, { sessionUpdate: "compaction", summary: summary })
+          publish("memory:compacted", res.merge(session_id: sid, reason: reason), source: "Rgr::Agent::Memory")
           return build_system_prompt(session: session)
         end
         system_prompt
@@ -637,6 +952,7 @@ module Rgr
             summary = "Memory compacted: #{res[:before_messages]} -> #{res[:after_messages]} messages (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
             session.record_event("compaction", summary: summary)
             @agent.send_update(sid, { sessionUpdate: "compaction", summary: summary })
+            publish("memory:compacted", res.merge(session_id: sid, reason: reason), source: "Rgr::Agent::Memory")
             emit_text(
               sid,
               session,
@@ -657,7 +973,7 @@ module Rgr
           "- provider: `#{@config.provider}` | model: `#{@config.model}` | thinking: `#{@config.thinking || 'default'}` | effort: `#{@config.reasoning_effort || 'default'}`",
           "- configured: #{@config.configured?} | boot_count: #{Rgr::Host.boot_count}",
           "- messages: #{session.messages.length} | tokens: ~#{mem[:estimated_tokens]}/#{mem[:compact_threshold]} tokens (#{mem[:usage_percent]}% of #{mem[:context_window]} ctx)",
-          "- patches: #{Rgr::Agent.loaded_patches.length} loaded, #{Rgr::Agent.patch_errors.length} failed | timers: #{Rgr::Loop.timers.length}",
+          "- patches: #{Rgr::Agent.loaded_patches.length} loaded, #{Rgr::Agent.patch_errors.length} failed | timers: #{Rgr::Loop.timers.length} | subs: #{Rgr::Bus.subscriptions.length}",
           "- entry: `#{Rgr::Agent.entry_file}`"
         ]
         if mem[:last_prompt_tokens]
@@ -675,11 +991,38 @@ module Rgr
           emit_text(sid, session, "No active background timers.")
         else
           rows = list.map do |t|
+            spec = t.cron_expr ? "cron `#{t.cron_expr}`, next=#{t.next_run_at}" : "#{t.kind}, #{t.interval_ms}ms"
             err = t.last_error ? " | last_error: `#{t.last_error}`" : ""
-            "- **##{t.id}** `#{t.name || '(unnamed)'}` (#{t.kind}, #{t.interval_ms}ms, runs=#{t.run_count}#{err})"
+            "- **##{t.id}** `#{t.name || '(unnamed)'}` (#{spec}, runs=#{t.run_count}#{err})"
           end
           emit_text(sid, session, "### Active Background Timers\n#{rows.join("\n")}")
         end
+      end
+
+      def handle_bus_command(sid, session)
+        subs = Rgr::Bus.subscriptions
+        hist = Rgr::Bus.history(nil, limit: 10)
+        lines = ["### Event Bus (`Rgr::Bus`)"]
+        lines << "#### Active Subscriptions (#{subs.length})"
+        if subs.empty?
+          lines << "- (none)"
+        else
+          subs.each do |s|
+            err = s.last_error ? " | last_error: `#{s.last_error}`" : ""
+            once_tag = s.once ? ", once" : ""
+            lines << "- **##{s.id}** `#{s.name || '(unnamed)'}` on `#{s.pattern}` (calls=#{s.call_count}#{once_tag}#{err})"
+          end
+        end
+        lines << ""
+        lines << "#### Recent Events (#{hist.length})"
+        if hist.empty?
+          lines << "- (none)"
+        else
+          hist.reverse.each do |ev|
+            lines << "- `##{ev.id}` **#{ev.topic}** (#{ev.timestamp}) #{ev.payload.nil? ? '' : "`#{ev.payload.inspect[0, 100]}`"}"
+          end
+        end
+        emit_text(sid, session, lines.join("\n"))
       end
 
       def handle_patches_command(sid, session)
@@ -699,12 +1042,54 @@ module Rgr
         custom = self.class.registered_commands.values.map do |c|
           c[:desc] ? "`#{c[:name]}` (#{c[:desc]})" : "`#{c[:name]}`"
         end
-        base = "Built-in commands: `/status`, `/env`, `/memory`, `/compact [reason]`, `/timers`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset`, `/reboot`"
+        base = "Built-in commands: `/status`, `/env`, `/memory`, `/compact [reason]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
         msg = custom.empty? ? base : "#{base}\nCustom commands: #{custom.join(', ')}"
         emit_text(sid, session, msg)
       end
 
+      def handle_search_command(sid, session, query)
+        q = query.to_s.strip
+        if q.empty?
+          emit_text(sid, session, "Usage: `/search <query>` (full-text search across all sessions via SQLite FTS5)")
+          return
+        end
+        unless Session.store_ready?
+          emit_text(sid, session, "SQLite store is not open.")
+          return
+        end
+        hits = Rgr::Store.search_events(q, limit: 15)
+        if hits.empty?
+          emit_text(sid, session, "No matches for `#{q}`.")
+        else
+          lines = ["### Search Results for `#{q}` (#{hits.length})"]
+          hits.each do |h|
+            title = h["session_title"].to_s.empty? ? h["session_id"] : h["session_title"]
+            lines << "- **#{title}** (`#{h['session_id']}` ##{h['seq']}, #{h['event_type']}): #{h['snippet']}"
+          end
+          emit_text(sid, session, lines.join("\n"))
+        end
+      rescue StandardError => e
+        emit_text(sid, session, "Search error: #{e.message}")
+      end
+
+      def init_store
+        return unless defined?(Rgr::Store)
+        Rgr::Store.open(Rgr::Agent.db_file) unless Rgr::Store.open?
+      rescue StandardError => e
+        Rgr.log("failed to open SQLite store (#{Rgr::Agent.db_file}): #{e.message}")
+      end
+
       def load_persisted_sessions
+        if Session.store_ready?
+          Session.load_all_from_store(
+            reboot_callback: method(:schedule_reboot),
+            memory: @memory,
+            ui: @ui,
+            agent_runtime: self
+          ).each { |sess| @sessions[sess.id] = sess }
+          return
+        end
+
         dir = Rgr::Agent.sessions_dir
         return unless File.directory?(dir)
         Dir.glob("*.jsonl", base: dir).sort.each do |name|
@@ -718,6 +1103,24 @@ module Rgr
           )
           @sessions[sess.id] = sess if sess
         end
+      end
+
+      def delete_session!(sid)
+        sid_str = sid.to_s.strip
+        return false if sid_str.empty?
+
+        existed = @sessions.key?(sid_str)
+        @agent.cancel_session(sid_str) if @agent.respond_to?(:cancel_session)
+        cancel_background_turns(sid_str)
+        Rgr::Sandbox.restart!(sid_str) if defined?(Rgr::Sandbox)
+
+        @sessions.delete(sid_str)
+        @active_sid = @sessions.keys.first if @active_sid == sid_str
+        Session.delete_from_store!(sid_str)
+
+        publish("session:deleted", { session_id: sid_str }, source: "Rgr::Agent::Base")
+        @agent.notify("rgr/sessions/updated", { deletedSessionId: sid_str })
+        existed
       end
 
       def restore_from_snapshot(snapshot)
@@ -786,6 +1189,12 @@ module Rgr
         end
       end
 
+      def cancel_background_turns(sid)
+        list = @bg_cancels[sid.to_s]
+        return unless list
+        list.dup.each(&:cancel!)
+      end
+
       def wire_acp
         @agent.on_initialize do |_params|
           {
@@ -805,8 +1214,15 @@ module Rgr
           sid = "sess-#{SecureRandom.hex(4)}"
           cwd = params["cwd"] && !params["cwd"].to_s.empty? ? params["cwd"].to_s : Dir.pwd
           sess = ensure_session(sid, cwd)
+          sess.save_meta!
           refresh_workspace_slot(sess)
+          publish("session:created", { session_id: sid, cwd: cwd, source: "client" }, source: "Rgr::Agent::Base")
+          @agent.notify("rgr/sessions/updated", {})
           { sessionId: sid }
+        end
+
+        @agent.on_cancel do |sid|
+          cancel_background_turns(sid)
         end
 
         @agent.on_custom_request do |method, params|
@@ -831,6 +1247,16 @@ module Rgr
               slots: @ui.snapshot,
               status: build_status_hash(sess)
             }
+          when "rgr/session/delete"
+            sid = params["sessionId"].to_s
+            deleted = delete_session!(sid)
+            { ok: true, deleted: deleted, sessionId: sid }
+          when "rgr/session/search"
+            q = params["query"].to_s
+            sid_filter = params["sessionId"]
+            limit = (params["limit"] || 20).to_i
+            hits = Session.store_ready? ? Rgr::Store.search_events(q, session_id: sid_filter, limit: limit) : []
+            { hits: hits }
           when "rgr/ui/action"
             action = params["action"].to_s
             act_params = params["params"].is_a?(Hash) ? params["params"] : {}
@@ -846,25 +1272,34 @@ module Rgr
           session = ensure_session(sid)
           text = extract_prompt_text(params["prompt"])
 
-          if session.title == "New Chat" && !text.strip.empty?
-            clean = text.strip.gsub(/\s+/, " ")
-            session.title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
-          end
-          session.record_event("user_message", text: text)
-
           stop_reason =
-            if text.start_with?("/")
-              handle_slash_command(sid, session, text, cancel)
-            else
-              handle_llm_turn(sid, session, text, cancel)
+            begin
+              session.with_turn_lock(cancel) do
+                if session.title == "New Chat" && !text.strip.empty?
+                  clean = text.strip.gsub(/\s+/, " ")
+                  session.title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
+                end
+                session.record_event("user_message", text: text)
+
+                reason =
+                  if text.start_with?("/")
+                    handle_slash_command(sid, session, text, cancel)
+                  else
+                    handle_llm_turn(sid, session, text, cancel)
+                  end
+
+                session.record_event("turn_end", stopReason: reason, usage: session.last_usage)
+                refresh_workspace_slot(session)
+                @agent.notify("rgr/status/update", build_status_hash(session))
+                @agent.notify("rgr/sessions/updated", {})
+
+                trigger_deferred_reboot_if_pending
+                reason
+              end
+            rescue Rgr::Loop::CancelledError
+              "cancelled"
             end
 
-          session.record_event("turn_end", stopReason: stop_reason, usage: session.last_usage)
-          refresh_workspace_slot(session)
-          @agent.notify("rgr/status/update", build_status_hash(session))
-          @agent.notify("rgr/sessions/updated", {})
-
-          trigger_deferred_reboot_if_pending
           { stopReason: stop_reason }
         end
       end

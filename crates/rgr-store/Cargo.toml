@@ -1,0 +1,17 @@
+[package]
+name = "rgr-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rgr-mruby.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+
+[dev-dependencies]
+rgr-std.workspace = true
+
+[lints]
+workspace = true

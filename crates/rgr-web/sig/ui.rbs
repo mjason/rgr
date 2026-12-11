@@ -15,9 +15,12 @@ module Rgr
     end
 
     # Rails-style declarative HTML & Web Components builder helpers.
+    # Note: `tag`/`stack`/`card` accept `Array[SafeHtml]` directly; use `safe_join(arr)`
+    # instead of `arr.join` (which converts `SafeHtml` back into an escaped `String`).
     module Helper
       def h: (untyped str) -> String
       def raw: (String | SafeHtml str) -> SafeHtml
+      def safe_join: (Array[untyped] items, ?(String | SafeHtml) sep) -> SafeHtml
       def capture: () { () -> untyped } -> SafeHtml
       def fragment: () { () -> untyped } -> SafeHtml
       def tag: (Symbol | String name, *untyped children, **untyped attrs) ?{ () -> untyped } -> SafeHtml
@@ -38,6 +41,8 @@ module Rgr
       def section: (title: String, **untyped attrs) { () -> untyped } -> SafeHtml
       def nav_item: (untyped label, action: String, ?icon: Symbol | String | nil, ?badge: untyped, ?tone: Symbol | String, ?params: Hash[untyped, untyped]?, **untyped attrs) -> SafeHtml
       def text: (untyped str, ?muted: bool, ?mono: bool, **untyped attrs) -> SafeHtml
+      def link: (untyped label, untyped href, ?external: bool, **untyped attrs) -> SafeHtml
+      def link_to: (untyped label, untyped href, ?external: bool, **untyped attrs) -> SafeHtml
       def divider: () -> SafeHtml
     end
 

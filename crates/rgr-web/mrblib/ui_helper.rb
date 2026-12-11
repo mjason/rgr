@@ -116,6 +116,17 @@ module Rgr
         UI.html_safe(str)
       end
 
+      # Join an Array of `SafeHtml` / plain Strings without losing HTML safety (Rails `safe_join`).
+      # Prefer passing `Array<SafeHtml>` directly to `tag`/`stack`/`card` or calling `safe_join`
+      # instead of `Array#join` (which converts `SafeHtml` back to a plain `String`).
+      def safe_join(items, sep = "")
+        arr = Array(items).flatten.compact
+        BufferStack.consume_positional(arr)
+        sep_html = sep.is_a?(SafeHtml) ? sep.raw : UI.escape_html(sep)
+        joined = arr.map { |item| item.is_a?(SafeHtml) ? item.raw : UI.escape_html(item) }.join(sep_html)
+        BufferStack.push(SafeHtml.new(joined))
+      end
+
       def capture(*args, &block)
         BufferStack.capture(*args, &block)
       end
@@ -359,6 +370,23 @@ module Rgr
       def divider
         tag(:hr, class: "rgr-divider")
       end
+
+      # Safe hyperlink helper (`link("Docs", "https://...")` / `link_to`).
+      # Rejects non-http(s)/mailto/relative schemes (e.g. `javascript:`) and defaults to external target.
+      def link(label, href, external: true, **attrs)
+        url = href.to_s.strip
+        safe_href = /\A(?:https?:|mailto:|\/|#)/i.match?(url) ? url : "#"
+        extra = {
+          href: safe_href,
+          class: ["rgr-link", attrs[:class]].compact.join(" ")
+        }
+        if external && safe_href != "#" && !safe_href.start_with?("#")
+          extra[:target] ||= "_blank"
+          extra[:rel] ||= "noopener noreferrer"
+        end
+        tag(:a, label.to_s, **attrs.merge(extra))
+      end
+      alias link_to link
 
       private
 

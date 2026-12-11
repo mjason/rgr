@@ -211,12 +211,29 @@ rgr-app[data-sidebar="collapsed"] .rgr-sidebar {
   gap: 2px;
 }
 
+.rgr-session-row {
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-md);
+  position: relative;
+  transition: background 100ms ease;
+}
+
+.rgr-session-row:hover {
+  background: var(--interactive-hover);
+}
+
+.rgr-session-row[data-active="true"] {
+  background: var(--interactive-active);
+}
+
 .rgr-session-item {
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 100%;
-  padding: 7px 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 7px 6px 7px 10px;
   border: none;
   border-radius: var(--radius-md);
   background: transparent;
@@ -227,18 +244,67 @@ rgr-app[data-sidebar="collapsed"] .rgr-sidebar {
   text-align: left;
   cursor: pointer;
   position: relative;
-  transition: background 100ms ease, color 100ms ease;
+  transition: color 100ms ease;
 }
 
-.rgr-session-item:hover {
-  background: var(--interactive-hover);
+.rgr-session-row:hover .rgr-session-item,
+.rgr-session-item[data-active="true"] {
   color: var(--text-primary);
 }
 
 .rgr-session-item[data-active="true"] {
-  background: var(--interactive-active);
-  color: var(--text-primary);
   font-weight: 500;
+}
+
+.rgr-session-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 24px;
+  min-width: 24px;
+  margin-right: 4px;
+  padding: 0 5px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-caption);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 100ms ease, background 100ms ease, color 100ms ease;
+}
+
+.rgr-session-row:hover .rgr-session-delete,
+.rgr-session-row:focus-within .rgr-session-delete,
+.rgr-session-row[data-confirming="true"] .rgr-session-delete {
+  opacity: 1;
+}
+
+.rgr-session-delete:hover {
+  background: var(--interactive-hover-danger);
+  color: var(--tone-danger);
+}
+
+.rgr-session-delete[data-confirm="true"] {
+  background: var(--tone-danger);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0 7px;
+}
+
+.rgr-session-delete svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.rgr-session-delete-label {
+  white-space: nowrap;
 }
 
 .rgr-session-icon {

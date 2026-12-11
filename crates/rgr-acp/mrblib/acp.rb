@@ -226,8 +226,8 @@ module Rgr
           rescue Rgr::Host::RebootSignal => e
             # Propagate VM reboot cleanly without swallowing it.
             raise e
-          rescue => e
-            respond_error(id, INTERNAL_ERROR, e.message)
+          rescue StandardError, ScriptError => e
+            respond_error(id, INTERNAL_ERROR, "#{e.class}: #{e.message}")
           end
         end
         @inflight << task
@@ -239,8 +239,8 @@ module Rgr
           @notification_handler.call(method, params)
         rescue Rgr::Host::RebootSignal => e
           raise e
-        rescue => e
-          Rgr.log("ACP notification handler error (#{method}): #{e.message}")
+        rescue StandardError, ScriptError => e
+          Rgr.log("ACP notification handler error (#{method}): #{e.class}: #{e.message}")
         end
       end
     end
@@ -327,6 +327,12 @@ module Rgr
 
       def serve
         @connection.run
+      end
+
+      def cancel_session(session_id)
+        token = @sessions[session_id.to_s]
+        token.cancel! if token
+        !token.nil?
       end
 
       def close

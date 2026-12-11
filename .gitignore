@@ -8,3 +8,6 @@
 .rgr/*.failed
 .rgr/memory/daily/
 .rgr/sessions/
+.rgr/rgr.db
+.rgr/rgr.db-wal
+.rgr/rgr.db-shm

@@ -13,12 +13,19 @@ module Rgr
     def self.long_term_memory_file: () -> String
     def self.sessions_dir: () -> String
     def self.lib_dir: () -> String
+    def self.concerns_dir: () -> String
     def self.patches_dir: () -> String
     def self.loaded_patches: () -> Array[{ file: String, path: String }]
     def self.patch_errors: () -> Array[{ file: String, path: String, error: String, backtrace: Array[String] }]
     def self.load_patches!: (?String dir) -> Array[{ file: String, path: String }]
     def self.truncate_output: (String str) -> String
     def self.build_system_prompt: (cwd: String, boot_count: Integer, last_boot_error: untyped, memory: Memory) -> String
+
+    # Rails `ActiveSupport::Concern`-style mixin helper for `Rgr::Agent::Base`.
+    module Concern
+      def included: (?Module? base) ?{ () -> void } -> void
+      def class_methods: () { () -> void } -> void
+    end
 
     # Rails-style base class inherited by `.rgr/agent.rb` (`class Agent < Rgr::Agent::Base`).
     class Base
@@ -36,6 +43,8 @@ module Rgr
       def self.action: (String name) { (Hash[String, untyped] params, String? sid) -> untyped } -> untyped
       def self.slot: (Symbol slot_name, id: String, ?title: String?, ?order: Integer) { (Session? session) -> untyped } -> untyped
       def self.every: (Integer interval_ms, ?name: String?, ?immediate: bool) { (Rgr::Loop::TimerHandle timer) -> untyped } -> untyped
+      def self.cron: (String expression, ?name: String?) { (Rgr::Loop::TimerHandle timer) -> untyped } -> untyped
+      def self.on: (String | Regexp pattern, ?name: String?, ?once: bool) { (Rgr::Bus::Event event) -> untyped } -> untyped
       def self.before_turn: (?Symbol? method_name) ?{ (String sid, Session session, String text) -> untyped } -> untyped
       def self.after_turn: (?Symbol? method_name) ?{ (String sid, Session session, String text, String stop_reason) -> untyped } -> untyped
       def self.before_tool_eval: (?Symbol? method_name) ?{ (String sid, Session session, String code) -> untyped } -> untyped
@@ -49,7 +58,13 @@ module Rgr
       def build_llm: (Config config) -> DeepSeekClient
       def build_memory: (config: Config, llm: DeepSeekClient) -> Memory
       def setup_ui: () -> void
+      def setup_subscriptions: () -> void
       def setup_timers: () -> void
+      def publish: (String topic, ?untyped payload, ?source: String?) -> Rgr::Bus::Event
+      def publish_sync: (String topic, ?untyped payload, ?source: String?) -> Rgr::Bus::Event
+      def subscribe: (String | Regexp pattern, ?name: String?, ?once: bool, ?replace: bool) { (Rgr::Bus::Event event) -> untyped } -> Rgr::Bus::Subscription
+      def unsubscribe: (Rgr::Bus::Subscription | Integer | String target) -> bool
+      def trigger_turn: (String prompt_text, ?session_id: String?, ?new_session: bool, ?title: String?, ?source: String) -> { session_id: String, queued: bool, source: String }
       def setup_eval_scope: (Object scope, Session session) -> void
       def extra_system_prompt: (session: Session) -> String?
       def build_system_prompt: (session: Session) -> String

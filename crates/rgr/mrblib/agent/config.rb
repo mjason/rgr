@@ -50,8 +50,16 @@ module Rgr
         File.join(rgr_dir, "sessions")
       end
 
+      def db_file
+        File.join(rgr_dir, "rgr.db")
+      end
+
       def lib_dir
         File.join(rgr_dir, "lib")
+      end
+
+      def concerns_dir
+        File.join(rgr_dir, "concerns")
       end
 
       def patches_dir

@@ -72,10 +72,14 @@ module Rgr
     # JS-style repeating non-blocking timer on a detached Fiber (survives `code_eval`).
     def self.set_interval: (Integer ms, ?name: String | Symbol | nil, ?immediate: bool, ?replace: bool) { (TimerHandle) -> void } -> TimerHandle
 
+    # Wall-clock 5-field cron background timer (`min hour dom month dow` or `@hourly`/`@daily`/`@weekly`/`@monthly`).
+    def self.cron: (String expression, ?name: String | Symbol | nil, ?replace: bool) { (TimerHandle) -> void } -> TimerHandle
+
     # Cancel a timer by `TimerHandle`, integer `id`, or `name`.
     def self.clear_timer: (TimerHandle | Integer | String | Symbol target) -> bool
     def self.clear_timeout: (TimerHandle | Integer | String | Symbol target) -> bool
     def self.clear_interval: (TimerHandle | Integer | String | Symbol target) -> bool
+    def self.clear_cron: (TimerHandle | Integer | String | Symbol target) -> bool
 
     # Return all currently active background timers.
     def self.timers: () -> Array[TimerHandle]

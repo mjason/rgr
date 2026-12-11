@@ -9,6 +9,7 @@ members = [
     "crates/rgr-http",
     "crates/rgr-exec",
     "crates/rgr-acp",
+    "crates/rgr-store",
     "crates/rgr-web",
     "crates/rgr",
 ]
@@ -29,6 +30,7 @@ rgr-std = { path = "crates/rgr-std" }
 rgr-http = { path = "crates/rgr-http" }
 rgr-exec = { path = "crates/rgr-exec" }
 rgr-acp = { path = "crates/rgr-acp" }
+rgr-store = { path = "crates/rgr-store" }
 rgr-web = { path = "crates/rgr-web" }
 
 [workspace.lints.rust]

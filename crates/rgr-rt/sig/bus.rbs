@@ -1,0 +1,55 @@
+# RBS type signatures for `Rgr::Bus` (async Pub/Sub event bus in `rgr-rt`).
+
+module Rgr
+  module Bus
+    MAX_HISTORY: Integer
+
+    class Event
+      attr_reader id: Integer
+      attr_reader topic: String
+      attr_reader payload: untyped
+      attr_reader timestamp: String
+      attr_reader source: String?
+
+      def to_h: () -> { id: Integer, topic: String, payload: untyped, timestamp: String, source: String? }
+    end
+
+    class Subscription
+      attr_reader id: Integer
+      attr_reader name: String?
+      attr_reader pattern: String | Regexp
+      attr_reader once: bool
+      attr_reader call_count: Integer
+      attr_reader last_error: String?
+
+      def active?: () -> bool
+      def matches?: (String topic) -> bool
+      def unsubscribe!: () -> bool
+      def to_h: () -> { id: Integer, name: String?, pattern: String, once: bool, active: bool, call_count: Integer, last_error: String? }
+    end
+
+    # Subscribe to events matching `pattern` (`"nvda:tick"`, `"nvda:*"`, `"market:**"`, `"*"`, or Regexp).
+    def self.subscribe: (String | Regexp pattern, ?name: String?, ?once: bool, ?replace: bool) { (Event event) -> untyped } -> Subscription
+
+    # Subscribe once to the next matching event, then auto-unsubscribe.
+    def self.once: (String | Regexp pattern, ?name: String?, ?replace: bool) { (Event event) -> untyped } -> Subscription
+
+    # Remove a subscription by `Subscription`, numeric `id`, or `name`.
+    def self.unsubscribe: (Subscription | Integer | String target) -> bool
+
+    # List active subscriptions.
+    def self.subscriptions: () -> Array[Subscription]
+
+    # Inspect recent events from the in-memory ring buffer.
+    def self.history: (?(String | Regexp)? pattern, ?limit: Integer) -> Array[Event]
+
+    # Publish asynchronously: inside `Rgr::Loop.run`, each matching subscriber runs on a detached Fiber.
+    def self.publish: (String topic, ?untyped payload, ?source: String?) -> Event
+
+    # Publish synchronously, running all matching subscribers inline before returning.
+    def self.publish_sync: (String topic, ?untyped payload, ?source: String?) -> Event
+
+    # Clear all active subscriptions (and optionally event history).
+    def self.clear!: (?clear_history: bool) -> nil
+  end
+end

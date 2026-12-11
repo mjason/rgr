@@ -11,7 +11,8 @@ use std::fs;
 use std::path::Path;
 use std::ptr;
 use std::slice;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Process-wide lock around mruby 4.1.0's Prism compiler (`mrc_presym.c` uses a
@@ -27,6 +28,31 @@ fn lock_compiler() -> std::sync::MutexGuard<'static, ()> {
 
 pub use rgr_mruby_sys as sys;
 pub use rgr_mruby_sys::args;
+
+/// Thread-safe cancellation handle for interrupting a guarded mruby evaluation
+/// (including pure-Ruby infinite loops) from another thread.
+#[derive(Clone, Debug, Default)]
+pub struct EvalCancelHandle(Arc<AtomicBool>);
+
+impl EvalCancelHandle {
+    /// Create a new uncancelled handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Signal cancellation; the guarded mruby VM will raise
+    /// `Rgr::EvalCancelledError` within at most 1024 bytecode operations.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Return `true` if [`Self::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 /// Errors returned by the embedded mruby runtime.
 #[derive(Debug)]
@@ -742,6 +768,27 @@ impl Context {
     /// triggered guard and raises `Rgr::EvalTimeoutError` or
     /// `Rgr::EvalStepLimitError` (falling back to `RuntimeError` if undefined).
     pub fn arm_eval_guard(self, timeout_ms: Option<u64>, max_steps: Option<u64>) {
+        self.arm_eval_guard_inner(timeout_ms, max_steps, None);
+    }
+
+    /// Arm a bytecode-level execution guard with an external [`EvalCancelHandle`]
+    /// (checked every 1024 bytecode ops so pure-Ruby infinite loops abort in
+    /// sub-millisecond time when cancelled from another thread).
+    pub fn arm_eval_guard_with_cancel(
+        self,
+        timeout_ms: Option<u64>,
+        max_steps: Option<u64>,
+        cancel: EvalCancelHandle,
+    ) {
+        self.arm_eval_guard_inner(timeout_ms, max_steps, Some(cancel));
+    }
+
+    fn arm_eval_guard_inner(
+        self,
+        timeout_ms: Option<u64>,
+        max_steps: Option<u64>,
+        cancel: Option<EvalCancelHandle>,
+    ) {
         let deadline_ns = timeout_ms.map_or(0, |ms| {
             monotonic_now_ns().saturating_add(ms.saturating_mul(1_000_000))
         });
@@ -751,6 +798,7 @@ impl Context {
             max_steps: max_steps.unwrap_or(0),
             steps: 0,
             paused: false,
+            cancel,
         };
         EVAL_GUARDS.with(|stack| stack.borrow_mut().push(state));
         // SAFETY: `self.raw` is live; `eval_guard_hook` is a valid C hook function.
@@ -1181,13 +1229,14 @@ impl Drop for Vm {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct EvalGuardState {
     mrb_addr: usize,
     deadline_ns: u64,
     max_steps: u64,
     steps: u64,
     paused: bool,
+    cancel: Option<EvalCancelHandle>,
 }
 
 static MONOTONIC_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -1216,6 +1265,15 @@ unsafe extern "C" fn eval_guard_hook(
             return None;
         }
         st.steps = st.steps.saturating_add(1);
+        if st.steps.is_multiple_of(1024)
+            && st
+                .cancel
+                .as_ref()
+                .is_some_and(EvalCancelHandle::is_cancelled)
+        {
+            st.paused = true;
+            return Some((c"EvalCancelledError", c"eval cancelled by host"));
+        }
         if st.max_steps > 0 && st.steps >= st.max_steps {
             st.paused = true;
             return Some((
@@ -1338,5 +1396,36 @@ mod tests {
             .expect_err("outer guard should still stop infinite loop");
         assert!(err.to_string().contains("maximum bytecode steps"));
         ctx.disarm_eval_guard();
+    }
+
+    #[test]
+    fn eval_guard_with_cancel_interrupts_infinite_loop_from_another_thread() {
+        let vm = Vm::new().expect("open mruby VM");
+        let ctx = vm.ctx();
+        let cancel = EvalCancelHandle::new();
+        let trigger = cancel.clone();
+
+        let join = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            trigger.cancel();
+        });
+
+        let start = Instant::now();
+        ctx.arm_eval_guard_with_cancel(Some(5_000), None, cancel);
+        let err = vm
+            .eval("while true; end")
+            .expect_err("external cancel handle should interrupt infinite loop");
+        ctx.disarm_eval_guard();
+        join.join().expect("cancel thread finished");
+
+        assert!(
+            err.to_string().contains("eval cancelled by host"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "cancel took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

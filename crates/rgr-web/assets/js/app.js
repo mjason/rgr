@@ -44,6 +44,7 @@ const ICON_SUN = () =>
     "M19.07 4.93l-1.41 1.41",
   ]);
 const ICON_CLOSE = () => iconSvg(["M18 6L6 18", "M6 6l12 12"]);
+const ICON_TRASH = () => iconSvg(["M3 6h18", "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6", "M10 11v6", "M14 11v6"]);
 const ICON_TERMINAL = () => iconSvg(["M4 17l6-5-6-5", "M12 19h8"]);
 const ICON_LAYERS = () => iconSvg(["M12 2L2 7l10 5 10-5-10-5z", "M2 17l10 5 10-5", "M2 12l10 5 10-5"]);
 const ICON_BOX = () =>
@@ -403,23 +404,55 @@ class RgrApp extends RgrElement {
       headerTitleEl.textContent = active?.title || "New Chat";
 
       sessionListEl.replaceChildren(
-        ...list.map((sess) =>
-          h(
-            "button",
+        ...list.map((sess) => {
+          const isConfirming = this._confirmDeleteSid === sess.id;
+          return h(
+            "div",
             {
-              type: "button",
-              class: "rgr-session-item",
+              class: "rgr-session-row",
               "data-active": String(sess.id === activeId),
-              onClick: () => {
-                this.dataset.mobileSidebar = "closed";
-                this.loadSession(sess.id);
-              },
+              "data-confirming": String(isConfirming),
             },
-            h("span", { class: "rgr-session-icon" }, ICON_CHAT()),
-            h("span", { class: "rgr-session-title" }, sess.title || sess.id),
-            sess.messageCount ? h("span", { class: "rgr-session-meta" }, `${sess.messageCount}`) : null,
-          ),
-        ),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "rgr-session-item",
+                "data-active": String(sess.id === activeId),
+                onClick: () => {
+                  this._clearDeleteConfirm();
+                  this.dataset.mobileSidebar = "closed";
+                  this.loadSession(sess.id);
+                },
+              },
+              h("span", { class: "rgr-session-icon" }, ICON_CHAT()),
+              h("span", { class: "rgr-session-title" }, sess.title || sess.id),
+              sess.messageCount && !isConfirming
+                ? h("span", { class: "rgr-session-meta" }, `${sess.messageCount}`)
+                : null,
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                class: "rgr-session-delete",
+                "data-confirm": String(isConfirming),
+                title: isConfirming ? "Click again to confirm delete" : "Delete session",
+                "aria-label": isConfirming ? "Confirm delete session" : "Delete session",
+                onClick: (e) => {
+                  e.stopPropagation();
+                  if (this._confirmDeleteSid === sess.id) {
+                    this._clearDeleteConfirm();
+                    this.deleteSession(sess.id);
+                  } else {
+                    this._armDeleteConfirm(sess.id);
+                  }
+                },
+              },
+              isConfirming ? h("span", { class: "rgr-session-delete-label" }, "Delete?") : ICON_TRASH(),
+            ),
+          );
+        }),
       );
     });
 
@@ -477,8 +510,13 @@ class RgrApp extends RgrElement {
       }
     });
 
-    acp.on("rgr/sessions/updated", () => {
-      this.refreshSessions();
+    acp.on("rgr/sessions/updated", async (params) => {
+      const list = await this.refreshSessions();
+      const deletedSid = params?.deletedSessionId;
+      const activeId = store.activeSessionId.peek();
+      if (deletedSid && deletedSid === activeId && !this._deletingSid) {
+        await this._switchAfterDelete(list);
+      }
     });
 
     acp.onConnect(() => this.bootstrapConnection());
@@ -537,6 +575,56 @@ class RgrApp extends RgrElement {
     }
   }
 
+  _armDeleteConfirm(sid) {
+    this._clearDeleteConfirm();
+    this._confirmDeleteSid = sid;
+    store.sessions.value = [...store.sessions.peek()];
+    this._confirmDeleteTimer = setTimeout(() => {
+      this._clearDeleteConfirm();
+    }, 3000);
+  }
+
+  _clearDeleteConfirm() {
+    if (this._confirmDeleteTimer) {
+      clearTimeout(this._confirmDeleteTimer);
+      this._confirmDeleteTimer = 0;
+    }
+    if (this._confirmDeleteSid) {
+      this._confirmDeleteSid = null;
+      store.sessions.value = [...store.sessions.peek()];
+    }
+  }
+
+  async _switchAfterDelete(remainingList) {
+    const list = Array.isArray(remainingList) ? remainingList : await this.refreshSessions();
+    if (list.length > 0) {
+      await this.loadSession(list[0].id);
+    } else {
+      const created = await acp.call("session/new", { cwd: "." });
+      await this.refreshSessions();
+      await this.loadSession(created.sessionId);
+    }
+  }
+
+  async deleteSession(sessionId) {
+    if (!sessionId || this._deletingSid === sessionId) return;
+    const wasActive = store.activeSessionId.peek() === sessionId;
+    this._deletingSid = sessionId;
+    try {
+      await acp.call("rgr/session/delete", { sessionId });
+      const list = await this.refreshSessions();
+      if (wasActive) {
+        store.streaming.value = false;
+        await this._switchAfterDelete(list);
+      }
+      showToast("Session deleted", "info");
+    } catch (err) {
+      showToast(err?.message || "Failed to delete session", "danger");
+    } finally {
+      this._deletingSid = null;
+    }
+  }
+
   async loadSession(sessionId) {
     store.activeSessionId.value = sessionId;
     try {
@@ -577,13 +665,13 @@ class RgrApp extends RgrElement {
         break;
       }
       case "thought_chunk":
-        this.ensureAssistantMessage().appendThought(ev.text || "");
+        this.ensureAssistantMessage({ replay: true }).appendThought(ev.text || "");
         break;
       case "text_chunk":
-        this.ensureAssistantMessage().appendText(ev.text || "");
+        this.ensureAssistantMessage({ replay: true }).appendText(ev.text || "");
         break;
       case "tool_call":
-        this.ensureAssistantMessage().upsertToolCall({
+        this.ensureAssistantMessage({ replay: true }).upsertToolCall({
           toolCallId: ev.toolCallId,
           title: ev.title,
           kind: ev.kind,
@@ -592,20 +680,20 @@ class RgrApp extends RgrElement {
         });
         break;
       case "tool_call_update":
-        this.ensureAssistantMessage().upsertToolCall({
+        this.ensureAssistantMessage({ replay: true }).upsertToolCall({
           toolCallId: ev.toolCallId,
           status: ev.status,
           rawOutput: ev.rawOutput,
         });
         break;
       case "ui_card":
-        this.ensureAssistantMessage().appendUiCard(ev.html || "");
+        this.ensureAssistantMessage({ replay: true }).appendUiCard(ev.html || "");
         break;
       case "compaction":
-        this.ensureAssistantMessage().appendCompaction(ev.summary || "Context compacted");
+        this.ensureAssistantMessage({ replay: true }).appendCompaction(ev.summary || "Context compacted");
         break;
       case "turn_end":
-        this.finalizeCurrentAssistant();
+        this.finalizeCurrentAssistant(true);
         break;
       default:
         break;
@@ -648,10 +736,10 @@ class RgrApp extends RgrElement {
     if (this._autoScroll) this.scrollToBottom();
   }
 
-  ensureAssistantMessage() {
+  ensureAssistantMessage(opts = {}) {
     if (!this._currentAssistantMsg) {
       const el = document.createElement("rgr-message");
-      el.initAssistant();
+      el.initAssistant(opts);
       this._transcript.appendChild(el);
       this._currentAssistantMsg = el;
       store.hasMessages.value = true;
@@ -659,9 +747,9 @@ class RgrApp extends RgrElement {
     return this._currentAssistantMsg;
   }
 
-  finalizeCurrentAssistant() {
+  finalizeCurrentAssistant(isReplay = false) {
     if (this._currentAssistantMsg) {
-      this._currentAssistantMsg.finalize();
+      this._currentAssistantMsg.finalize(isReplay);
       this._currentAssistantMsg = null;
     }
   }

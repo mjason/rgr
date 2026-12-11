@@ -569,6 +569,187 @@ fn prompt_text_output(
         .collect()
 }
 
+fn verify_pubsub_cron_and_replay(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid: &str,
+) {
+    let _ = prompt_text_output(
+        stdin,
+        stdout,
+        8,
+        sid,
+        "/eval publish('demo:trigger', 'PubSub')",
+    );
+    thread::sleep(Duration::from_millis(120));
+
+    let bus_text = prompt_text_output(stdin, stdout, 9, sid, "/bus");
+    assert!(
+        bus_text.contains("demo_sub")
+            && bus_text.contains("demo:trigger")
+            && bus_text.contains("tool:completed"),
+        "unexpected /bus output:\n{bus_text}"
+    );
+
+    let timers_text = prompt_text_output(stdin, stdout, 10, sid, "/timers");
+    assert!(
+        timers_text.contains("patch_cron")
+            && timers_text.contains("*/5 * * * *")
+            && timers_text.contains("patch_heartbeat"),
+        "unexpected /timers output:\n{timers_text}"
+    );
+
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "rgr/ui/action",
+            "params": { "action": "bus:inspect", "params": {}, "sessionId": sid }
+        }),
+    );
+    let (bus_ui_resp, _) = read_until_response(stdout, 11);
+    assert_eq!(bus_ui_resp["result"]["ok"], true);
+
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "rgr/ui/action",
+            "params": { "action": "custom:ping", "params": { "v": 99 }, "sessionId": sid }
+        }),
+    );
+    let (act_resp, _) = read_until_response(stdout, 6);
+    assert_eq!(act_resp["result"]["ok"], true);
+    assert_eq!(act_resp["result"]["result"]["pong"], 99);
+
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "rgr/session/replay",
+            "params": { "sessionId": sid, "afterSeq": 0 }
+        }),
+    );
+    let (rep_resp, _) = read_until_response(stdout, 7);
+    let rep_json = rep_resp["result"].to_string();
+    assert!(
+        rep_json.contains("custom_badge")
+            && rep_json.contains("patched")
+            && rep_json.contains("Hello, PubSub!")
+            && rep_json.contains("SandboxCard"),
+        "expected declarative slot, sandbox card, and background triggered turn output in replay: {rep_json}"
+    );
+}
+
+fn verify_sandbox_isolation_and_instant_cancel(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid: &str,
+) {
+    // Persistent locals inside isolated Sandbox VM + Ruby `#{...}` interpolation + backslashes + proxied ui.emit_card
+    let _ = prompt_text_output(stdin, stdout, 20, sid, "/eval sandbox_x = 19");
+    let sum_out = prompt_text_output(
+        stdin,
+        stdout,
+        21,
+        sid,
+        r#"/eval ui.emit_card(session_id) { card(title: "SandboxCard") { text("v=#{sandbox_x + 23}\\ok") } }; "sum=#{sandbox_x + 23}""#,
+    );
+    assert!(
+        sum_out.contains("sum=42"),
+        "expected persistent binding + interpolation sum=42, got: {sum_out}"
+    );
+
+    // Pure-Ruby infinite loop cancelled instantly via `session/cancel` (Stop button)
+    let t0 = std::time::Instant::now();
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "session/prompt",
+            "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "/eval while true; end" }] }
+        }),
+    );
+    thread::sleep(Duration::from_millis(60));
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": sid }
+        }),
+    );
+    let (cancel_resp, _) = read_until_response(stdout, 22);
+    assert_eq!(cancel_resp["result"]["stopReason"], "cancelled");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "expected instant cancel of pure-Ruby infinite loop, took {:?}",
+        t0.elapsed()
+    );
+
+    // Async Fiber I/O inside sandbox is also cancelled instantly via `session/cancel`
+    let t1 = std::time::Instant::now();
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 27,
+            "method": "session/prompt",
+            "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "/eval Rgr::Loop.sleep(5000)" }] }
+        }),
+    );
+    thread::sleep(Duration::from_millis(40));
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "session/cancel",
+            "params": { "sessionId": sid }
+        }),
+    );
+    let (async_cancel_resp, _) = read_until_response(stdout, 27);
+    assert_eq!(async_cancel_resp["result"]["stopReason"], "cancelled");
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "expected instant cancel of async Fiber sleep, took {:?}",
+        t1.elapsed()
+    );
+
+    // Sandbox VM survives, monkey-patching stays isolated from Main VM, and `/reset-eval` cleanly wipes it
+    let _ = prompt_text_output(
+        stdin,
+        stdout,
+        23,
+        sid,
+        "/eval $sandbox_poison = :dirty; class String; def rgr_sandbox_only; :yes; end; end",
+    );
+    let status_out = prompt_text_output(stdin, stdout, 26, sid, "/status");
+    assert!(
+        status_out.contains("Rgr::Agent") || status_out.contains("Agent"),
+        "expected Main VM /status to remain unaffected by sandbox monkey-patching: {status_out}"
+    );
+    let reset_out = prompt_text_output(stdin, stdout, 24, sid, "/reset-eval");
+    assert!(
+        reset_out.contains("restarted"),
+        "unexpected /reset-eval: {reset_out}"
+    );
+    let after_reset = prompt_text_output(
+        stdin,
+        stdout,
+        25,
+        sid,
+        "/eval [defined?($sandbox_poison), ''.respond_to?(:rgr_sandbox_only)]",
+    );
+    assert!(
+        after_reset.contains("[nil, false]"),
+        "expected fresh sandbox VM after /reset-eval: {after_reset}"
+    );
+}
+
 fn verify_dsl_patches_and_source(tmp: &std::path::Path) {
     let mut child = spawn_acp_child(tmp);
     let mut stdin = child.stdin.take().expect("stdin");
@@ -591,10 +772,23 @@ fn verify_dsl_patches_and_source(tmp: &std::path::Path) {
         .expect("sessionId")
         .to_owned();
 
-    // 1. Custom `command "/hello"` works even though 02_broken.rb failed!
+    // 1. Custom `command "/hello"` (patch) and `command "/greet"` (Rails Concern mixin) both work!
     assert_eq!(
         prompt_text_output(&mut stdin, &mut stdout, 3, &sid, "/hello Ruby"),
         "Hello, Ruby!"
+    );
+    assert_eq!(
+        prompt_text_output(&mut stdin, &mut stdout, 12, &sid, "/greet Rails"),
+        "Hi from concern, Rails!"
+    );
+
+    // 1b. SyntaxError (`ScriptError < Exception`, not `StandardError`) inside `code_eval`
+    //     must be caught cleanly without crashing the Fiber or hanging `session/prompt`!
+    let syntax_err_text =
+        prompt_text_output(&mut stdin, &mut stdout, 13, &sid, "/eval def broken(");
+    assert!(
+        syntax_err_text.contains("SyntaxError"),
+        "expected SyntaxError tool failure instead of crash/hang, got:\n{syntax_err_text}"
     );
 
     // 2. `/patches` reports both the loaded patch and the isolated error.
@@ -606,50 +800,21 @@ fn verify_dsl_patches_and_source(tmp: &std::path::Path) {
         "unexpected /patches output:\n{patches_text}"
     );
 
-    // 3. `eval_helper`, `Rgr::Source.method_source`, and declarative `every` timer all work!
+    // 3. `eval_helper` (proxied across sandbox), `Rgr::Source.method_source` work inside isolated Sandbox VM!
     let eval_text = prompt_text_output(
         &mut stdin,
         &mut stdout,
         5,
         &sid,
-        "/eval [double_it(21), Rgr::Source.method_source('Rgr::Agent::Base#setup_timers')[:name], Rgr::Loop.timers.map(&:name)]",
+        "/eval [double_it(21), Rgr::Source.method_source('Rgr::Agent::Base#setup_timers')[:name]]",
     );
     assert!(
-        eval_text.contains("42")
-            && eval_text.contains("agent/base")
-            && eval_text.contains("patch_heartbeat"),
+        eval_text.contains("42") && eval_text.contains("agent/base"),
         "unexpected /eval output:\n{eval_text}"
     );
 
-    // 4. Declarative `action` and `slot` work over custom RPC.
-    send_rpc(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 6,
-            "method": "rgr/ui/action",
-            "params": { "action": "custom:ping", "params": { "v": 99 }, "sessionId": sid }
-        }),
-    );
-    let (act_resp, _) = read_until_response(&mut stdout, 6);
-    assert_eq!(act_resp["result"]["ok"], true);
-    assert_eq!(act_resp["result"]["result"]["pong"], 99);
-
-    send_rpc(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": "rgr/session/replay",
-            "params": { "sessionId": sid, "afterSeq": 0 }
-        }),
-    );
-    let (rep_resp, _) = read_until_response(&mut stdout, 7);
-    let slots_json = rep_resp["result"]["slots"].to_string();
-    assert!(
-        slots_json.contains("custom_badge") && slots_json.contains("patched"),
-        "expected declarative slot in snapshot: {slots_json}"
-    );
+    verify_sandbox_isolation_and_instant_cancel(&mut stdin, &mut stdout, &sid);
+    verify_pubsub_cron_and_replay(&mut stdin, &mut stdout, &sid);
 
     drop(stdin);
     let exit_status = child.wait().expect("wait for first child");
@@ -686,6 +851,18 @@ fn verify_cold_boot_fallback(tmp: &std::path::Path) {
         "expected fallback Base status with last_boot_error, got:\n{status}"
     );
 
+    let host_mirror = prompt_text_output(
+        &mut stdin,
+        &mut stdout,
+        4,
+        &sid,
+        "/eval [Rgr::Host.boot_count, !Rgr::Host.last_boot_error.nil?]",
+    );
+    assert!(
+        host_mirror.contains("[2, true]"),
+        "expected sandbox Rgr::Host snapshot to mirror boot_count=2 and last_boot_error, got:\n{host_mirror}"
+    );
+
     drop(stdin);
     let exit = child.wait().expect("wait for fallback child");
     assert!(exit.success());
@@ -707,6 +884,44 @@ fn rails_style_subclass_dsl_source_introspection_patch_isolation_and_cold_fallba
         entry_src.contains("class Agent < Rgr::Agent::Base") && entry_src.lines().count() < 80,
         "expected thin Rails-style Agent < Rgr::Agent::Base template"
     );
+
+    let concerns_dir = tmp.join(".rgr/concerns");
+    fs::create_dir_all(&concerns_dir).expect("create concerns dir");
+    fs::write(
+        concerns_dir.join("greeter.rb"),
+        r#"
+module GreeterConcern
+  extend Rgr::Agent::Concern
+
+  included do
+    command "/greet", desc: "Concern greeting" do |args|
+      format_greeting(args)
+    end
+  end
+
+  private
+
+  def format_greeting(who)
+    "Hi from concern, #{who.empty? ? 'friend' : who}!"
+  end
+end
+"#,
+    )
+    .expect("write concerns/greeter.rb");
+    fs::write(
+        tmp.join(".rgr/agent.rb"),
+        r#"
+require_relative "concerns/greeter"
+
+class Agent < Rgr::Agent::Base
+  include GreeterConcern
+end
+
+Rgr::Agent.load_patches!
+Agent.run!
+"#,
+    )
+    .expect("update agent.rb with concern include");
 
     let patches_dir = tmp.join(".rgr/patches");
     fs::create_dir_all(&patches_dir).expect("create patches dir");
@@ -733,6 +948,14 @@ class Agent
   every 60, name: "patch_heartbeat", immediate: true do |_timer|
     # no-op background tick
   end
+
+  cron "*/5 * * * *", name: "patch_cron" do |_timer|
+    publish("cron:tick")
+  end
+
+  on "demo:trigger", name: "demo_sub" do |ev|
+    trigger_turn("/hello #{ev.payload}", session_id: current_session&.id)
+  end
 end
 "#,
     )
@@ -747,4 +970,176 @@ end
     verify_cold_boot_fallback(&tmp);
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sqlite_store_legacy_jsonl_import_fts5_search_and_session_delete() {
+    let tmp = unique_tmp_dir("rgr_sqlite_sessions");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+
+    let init_out = Command::new(rgr_bin())
+        .args(["init", tmp.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    // Plant a legacy JSONL session before first SQLite boot to verify one-time import.
+    let legacy_dir = tmp.join(".rgr/sessions");
+    fs::create_dir_all(&legacy_dir).expect("create legacy sessions dir");
+    let legacy_file = legacy_dir.join("legacy-01.jsonl");
+    fs::write(
+        &legacy_file,
+        concat!(
+            r#"{"seq":1,"type":"user_message","ts":"2026-12-10T10:00:00Z","text":"Legacy Quantum Memo"}"#,
+            "\n",
+            r#"{"seq":2,"type":"text_chunk","ts":"2026-12-10T10:00:01Z","text":"Imported from old jsonl"}"#,
+            "\n",
+            r#"{"seq":3,"type":"turn_end","ts":"2026-12-10T10:00:02Z","stopReason":"end_turn"}"#,
+            "\n"
+        ),
+    )
+    .expect("write legacy jsonl");
+
+    // 1. First boot: auto-opens `.rgr/rgr.db`, imports `legacy-01`, supports FTS5 + KV in Sandbox + session delete.
+    {
+        let mut child = spawn_acp_child(&tmp);
+        let mut stdin = child.stdin.take().expect("stdin");
+        let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+        send_rpc(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        );
+        let _ = read_until_response(&mut stdout, 1);
+
+        send_rpc(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "id": 2, "method": "rgr/session/list", "params": {} }),
+        );
+        let (list_resp, _) = read_until_response(&mut stdout, 2);
+        let list_str = list_resp["result"].to_string();
+        assert!(
+            list_str.contains("legacy-01") && list_str.contains("Legacy Quantum Memo"),
+            "expected imported legacy session in list: {list_str}"
+        );
+
+        // Create a second session and test Sandbox KV + FTS5 `/search`
+        send_rpc(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "id": 3, "method": "session/new", "params": { "cwd": tmp.to_str().unwrap() } }),
+        );
+        let (sess_resp, _) = read_until_response(&mut stdout, 3);
+        let sid2 = sess_resp["result"]["sessionId"]
+            .as_str()
+            .expect("sid2")
+            .to_owned();
+
+        let kv_out = prompt_text_output(
+            &mut stdin,
+            &mut stdout,
+            4,
+            &sid2,
+            r#"/eval b = Rgr::Store.bucket("demo"); b.set("k1", { "v" => 77 }); b.get("k1")["v"]"#,
+        );
+        assert!(
+            kv_out.contains("77"),
+            "expected sandbox Rgr::Store KV roundtrip 77, got: {kv_out}"
+        );
+
+        let search_out = prompt_text_output(&mut stdin, &mut stdout, 5, &sid2, "/search Quantum");
+        assert!(
+            search_out.contains("legacy-01") && search_out.contains("Quantum"),
+            "expected FTS5 /search hit on imported legacy session: {search_out}"
+        );
+
+        verify_session_delete_and_fts_cleanup(&mut stdin, &mut stdout, &legacy_file);
+
+        drop(stdin);
+        assert!(child.wait().expect("wait child 1").success());
+    }
+
+    assert!(tmp.join(".rgr/rgr.db").exists(), "expected .rgr/rgr.db");
+    verify_sqlite_persistence_after_restart(&tmp);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_session_delete_and_fts_cleanup(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    legacy_file: &std::path::Path,
+) {
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "rgr/session/delete",
+            "params": { "sessionId": "legacy-01" }
+        }),
+    );
+    let (del_resp, _) = read_until_response(stdout, 6);
+    assert_eq!(del_resp["result"]["ok"], true);
+    assert_eq!(del_resp["result"]["deleted"], true);
+    assert!(
+        !legacy_file.exists(),
+        "deleting an imported session should remove legacy jsonl so it never resurrects"
+    );
+
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "rgr/session/search",
+            "params": { "query": "Quantum", "sessionId": "legacy-01" }
+        }),
+    );
+    let (search_after_resp, _) = read_until_response(stdout, 7);
+    assert_eq!(
+        search_after_resp["result"]["hits"].as_array().map(Vec::len),
+        Some(0),
+        "expected deleted session to be removed from FTS5 index: {search_after_resp}"
+    );
+}
+
+fn verify_sqlite_persistence_after_restart(tmp: &std::path::Path) {
+    let mut child = spawn_acp_child(tmp);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "rgr/session/list", "params": {} }),
+    );
+    let (list_resp, _) = read_until_response(&mut stdout, 2);
+    let list_str = list_resp["result"].to_string();
+    assert!(
+        !list_str.contains("legacy-01"),
+        "deleted session should not reappear after restart: {list_str}"
+    );
+
+    let remaining_sid = list_resp["result"]["sessions"][0]["id"]
+        .as_str()
+        .expect("remaining session id")
+        .to_owned();
+    let persisted_kv = prompt_text_output(
+        &mut stdin,
+        &mut stdout,
+        3,
+        &remaining_sid,
+        r#"/eval Rgr::Store.bucket("demo").get("k1")["v"]"#,
+    );
+    assert!(
+        persisted_kv.contains("77"),
+        "expected SQLite KV value 77 to survive restart: {persisted_kv}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child 2").success());
 }

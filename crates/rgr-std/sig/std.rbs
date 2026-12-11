@@ -46,6 +46,9 @@ module Rgr
   class EvalStepLimitError < EvalError
   end
 
+  class EvalCancelledError < EvalError
+  end
+
   def self.version: () -> String
   def self.log: (String message) -> nil
 

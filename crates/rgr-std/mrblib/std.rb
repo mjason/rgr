@@ -14,6 +14,7 @@ module Rgr
   class EvalError < StandardError; end
   class EvalTimeoutError < EvalError; end
   class EvalStepLimitError < EvalError; end
+  class EvalCancelledError < EvalError; end
 
   # Execute a block under a bytecode-level instruction/time guard to prevent
   # runaway pure-Ruby loops (e.g. `while true; end`) from freezing the VM.

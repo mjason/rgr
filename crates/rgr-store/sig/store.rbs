@@ -1,0 +1,35 @@
+# RBS type signatures for `rgr-store` (`Rgr::Store` — embedded SQLite WAL + FTS5 + zero-schema KV).
+
+module Rgr
+  module Store
+    # Namespaced zero-schema KV bucket backed by SQLite `kv_store`.
+    class Bucket
+      attr_reader name: String
+      def initialize: (String | Symbol name) -> void
+      def get: (String | Symbol key, ?untyped default) -> untyped
+      def set: (String | Symbol key, untyped value) -> untyped
+      def delete: (String | Symbol key) -> bool
+      def scan: (?prefix: String, ?limit: Integer) -> Array[Array[untyped]]
+      def keys: (?prefix: String, ?limit: Integer) -> Array[String]
+      def clear!: () -> Integer
+      def count: () -> Integer
+    end
+
+    def self.open: (String path) -> String
+    def self.path: () -> String?
+    def self.open?: () -> bool
+    def self.close: () -> nil
+
+    def self.bucket: (String | Symbol name) -> Bucket
+    def self.buckets: () -> Array[Array[untyped]]
+
+    # Parameterized SQLite queries (auto-migrated tables: `sessions`, `session_events`,
+    # `session_events_fts` (FTS5), and `kv_store`).
+    def self.query: (String sql, ?Array[untyped] params) -> Array[Hash[String, untyped]]
+    def self.exec: (String sql, ?Array[untyped] params) -> Integer
+    def self.transaction: [T] () { () -> T } -> T
+
+    # Full-text search across persisted session history via SQLite FTS5.
+    def self.search_events: (String query_str, ?session_id: String?, ?limit: Integer) -> Array[Hash[String, untyped]]
+  end
+end

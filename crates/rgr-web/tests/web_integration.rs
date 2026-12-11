@@ -39,6 +39,11 @@ fn ruby_ui_helper_builds_safe_semantic_web_components_and_dispatches_actions() {
                     row(btn("Compact", action: "mem:compact", params: { force: true }, variant: :primary),
                         btn("Inspect", action: "mem:open", variant: :ghost))
                     kv_list("Model" => "deepseek-flash", "XSS" => "<script>alert(1)</script>")
+                    safe_join([
+                      link("News", "https://example.com/a?x=1&y=2"),
+                      link_to("Bad", "javascript:alert(1)"),
+                      "<b>plain</b>"
+                    ], " | ")
                   end
                 end.to_s
               end
@@ -51,6 +56,10 @@ fn ruby_ui_helper_builds_safe_semantic_web_components_and_dispatches_actions() {
             raise "missing action attr: #{html}" unless html.include?('data-rgr-action="mem:compact"')
             # Ensure positional children inside row(...) were not duplicated into stack
             raise "duplicate Compact button: #{html}" unless html.scan("Compact").length == 1
+            raise "missing safe link: #{html}" unless html.include?('<a href="https://example.com/a?x=1&amp;y=2" class="rgr-link" target="_blank" rel="noopener noreferrer">News</a>')
+            raise "javascript url leaked: #{html}" if html.include?("javascript:")
+            raise "safe_join failed to escape plain string: #{html}" unless html.include?("&lt;b&gt;plain&lt;/b&gt;")
+            raise "duplicate News link: #{html}" unless html.scan(">News</a>").length == 1
 
             agent = Rgr::Acp::Agent.new
             surface = Rgr::UI::Surface.new(agent)

@@ -18,8 +18,14 @@ pub use crate::loop_state::{CancelSignal, EventLoop, TaskHandle, shared_tokio};
 /// Embedded Ruby source for `Rgr::Loop`.
 pub const LOOP_RB_SOURCE: &str = include_str!("../mrblib/loop.rb");
 
-/// RBS signature text for `rgr-rt`.
+/// Embedded Ruby source for `Rgr::Bus` (async Pub/Sub event bus).
+pub const BUS_RB_SOURCE: &str = include_str!("../mrblib/bus.rb");
+
+/// RBS signature text for `rgr-rt` (`Rgr::Loop`).
 pub const LOOP_RBS: &str = include_str!("../sig/loop.rbs");
+
+/// RBS signature text for `Rgr::Bus`.
+pub const BUS_RBS: &str = include_str!("../sig/bus.rbs");
 
 struct LoopHolder {
     event_loop: Arc<EventLoop>,
@@ -76,6 +82,7 @@ impl HostModule for RtModule {
         native.define_module_function(c"active_tasks", native_active_tasks, args::none());
 
         ctx.eval_named(LOOP_RB_SOURCE.as_bytes(), c"<rgr-rt>/loop.rb")?;
+        ctx.eval_named(BUS_RB_SOURCE.as_bytes(), c"<rgr-rt>/bus.rb")?;
         Ok(())
     }
 }
@@ -269,5 +276,79 @@ mod tests {
             .unwrap_or_else(|e| panic!("mruby timers test failed:\n{}", e.format_with_backtrace()));
 
         assert_eq!(out.to_string_lossy().as_deref(), Some("timers_ok"));
+    }
+
+    #[test]
+    fn supports_pubsub_wildcards_error_isolation_and_cron_schedule() {
+        let vm = Vm::new().expect("open mruby VM");
+        vm.mount(&RtModule).expect("mount RtModule");
+
+        let out = vm
+            .eval(
+                r#"
+                Rgr::Bus.clear!(clear_history: true)
+
+                # 1. CronSchedule parsing & next_time
+                sched = Rgr::Loop::CronSchedule.new("30 9 * * 1-5")
+                # 2026-12-10 is Thursday
+                thu_early = Time.local(2026, 12, 10, 8, 15, 0)
+                nxt = sched.next_time(thu_early)
+                raise "bad next thu: #{nxt}" unless nxt.year == 2026 && nxt.month == 12 && nxt.day == 10 && nxt.hour == 9 && nxt.min == 30
+
+                # Friday after 09:30 skips Sat/Sun to Monday 2026-12-14 09:30
+                fri_late = Time.local(2026, 12, 11, 10, 0, 0)
+                mon = sched.next_time(fri_late)
+                raise "bad next mon: #{mon}" unless mon.year == 2026 && mon.month == 12 && mon.day == 14 && mon.hour == 9 && mon.min == 30
+
+                step_sched = Rgr::Loop::CronSchedule.new("*/15 * * * *")
+                t1 = step_sched.next_time(Time.local(2026, 12, 10, 10, 16, 0))
+                raise "bad step cron: #{t1}" unless t1.hour == 10 && t1.min == 30
+
+                # 2. Async Rgr::Bus Pub/Sub, wildcards, once, replace, error isolation & history
+                Rgr::Loop.run do
+                  ticks = []
+                  all_nvda = []
+                  deep_events = []
+                  once_hits = []
+                  bus_errors = []
+
+                  Rgr::Bus.subscribe("nvda:tick", name: "t1") { |ev| ticks << ev.payload[:price] }
+                  # Same name replaces cleanly
+                  Rgr::Bus.subscribe("nvda:tick", name: "t1") { |ev| ticks << (ev.payload[:price] * 10) }
+                  Rgr::Bus.subscribe("nvda:*", name: "wild") { |ev| all_nvda << ev.topic }
+                  Rgr::Bus.subscribe("market:**", name: "deep") { |ev| deep_events << ev.topic }
+                  Rgr::Bus.once("nvda:alert", name: "once_alert") { |ev| once_hits << ev.payload }
+                  Rgr::Bus.subscribe("nvda:alert", name: "bad_sub") { |_ev| raise "sub_boom" }
+                  Rgr::Bus.subscribe("bus:error", name: "err_watch") { |ev| bus_errors << ev.payload[:error] }
+
+                  # Register a cron timer and verify it appears in Rgr::Loop.timers and clears cleanly
+                  c = Rgr::Loop.cron("*/5 * * * *", name: "demo_cron") { |_t| }
+                  raise "cron handle missing expr" unless c.kind == :cron && c.cron_expr == "*/5 * * * *" && c.next_run_at
+                  raise "cron not in timers" unless Rgr::Loop.timers.any? { |x| x.name == "demo_cron" }
+                  raise "clear_cron failed" unless Rgr::Loop.clear_cron("demo_cron")
+
+                  Rgr::Bus.publish("nvda:tick", { price: 13 })
+                  Rgr::Bus.publish("nvda:alert", "spike1")
+                  Rgr::Bus.publish("nvda:alert", "spike2")
+                  Rgr::Bus.publish("market:us:nvda", "deep_ok")
+
+                  # Yield to let detached subscriber Fibers complete
+                  Rgr::Loop.sleep(30)
+
+                  raise "replace failed: #{ticks.inspect}" unless ticks == [130]
+                  raise "wildcard failed: #{all_nvda.inspect}" unless all_nvda.sort == ["nvda:alert", "nvda:alert", "nvda:tick"]
+                  raise "deep wildcard failed: #{deep_events.inspect}" unless deep_events == ["market:us:nvda"]
+                  raise "once failed: #{once_hits.inspect}" unless once_hits == ["spike1"]
+                  raise "error isolation failed: #{bus_errors.inspect}" unless bus_errors.length == 2 && bus_errors.first.include?("sub_boom")
+                  raise "history filter failed" unless Rgr::Bus.history("nvda:*").length == 3
+
+                  Rgr::Bus.clear!
+                  "bus_and_cron_ok"
+                end
+                "#,
+            )
+            .unwrap_or_else(|e| panic!("bus/cron test failed:\n{}", e.format_with_backtrace()));
+
+        assert_eq!(out.to_string_lossy().as_deref(), Some("bus_and_cron_ok"));
     }
 }

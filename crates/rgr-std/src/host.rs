@@ -119,4 +119,24 @@ impl HostBridge {
     pub fn last_boot_error(&self) -> Option<BootFailure> {
         self.lock().last_boot_error.clone()
     }
+
+    /// Create a detached snapshot of `boot_count` and `last_boot_error` for an
+    /// isolated child VM (such as a `code_eval` sandbox), so read-only queries
+    /// like `Rgr::Host.boot_count` match the main host without sharing mutable
+    /// reboot state.
+    ///
+    /// # Panics
+    /// Panics if the internal mutex is poisoned.
+    #[must_use]
+    pub fn snapshot_for_sandbox(&self) -> Self {
+        let inner = self.lock();
+        Self {
+            inner: Arc::new(Mutex::new(BridgeInner {
+                boot_count: inner.boot_count,
+                restored_state: None,
+                pending_reboot: None,
+                last_boot_error: inner.last_boot_error.clone(),
+            })),
+        }
+    }
 }

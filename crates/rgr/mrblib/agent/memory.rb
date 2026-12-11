@@ -261,15 +261,11 @@ module Rgr
         ltm = read_long_term
         daily = list_daily_files
         lines = [
-          "## RSI Memory System (`Rgr::Agent::Memory`)",
-          "- Long-term memory file: `#{Rgr::Agent.long_term_memory_file}` (durable facts, user preferences, project conventions, accumulated tools).",
-          "- Temporary daily chunks: `#{Rgr::Agent.daily_dir}/YYYY-MM-DD.md` (auto-pruned after #{@config.memory_retention_days} days; current: #{daily.empty? ? 'none' : daily.join(', ')}).",
-          "- Two-stage compaction: Stage 1 trims old oversized tool outputs for free; Stage 2 compacts via DeepSeek JSON mode at #{(@config.compact_ratio * 100).round}% of the #{@config.context_window}-token context window (~#{@config.compact_tokens} tokens), or anytime via `compact_memory!(reason:)` / `/compact`.",
-          "- Call `remember!(fact)` to persist durable insights, or customize `Rgr::Agent::Memory#compaction_prompt` via subclassing / `.rgr/patches/*.rb`."
+          "## Memory",
+          "- Long-term: `#{Rgr::Agent.long_term_memory_file}` (`remember!(fact)`) | Daily (#{@config.memory_retention_days}d TTL): #{daily.empty? ? 'none' : daily.join(', ')} | Auto-compact: #{(@config.compact_ratio * 100).round}% (`compact_memory!`)."
         ]
         unless ltm.empty?
           lines << ""
-          lines << "### Loaded Long-Term Memory (`MEMORY.md`)"
           lines << ltm
         end
         lines.join("\n")
