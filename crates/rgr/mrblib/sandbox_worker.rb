@@ -46,6 +46,38 @@ module Rgr
         nil
       end
 
+      def open_app(id, session_id: @session_id)
+        Rgr::Sandbox::WorkerNative.proxy_notify(
+          "ui_open_app",
+          JSON.generate({ "id" => id.to_s, "session_id" => session_id.to_s })
+        )
+        nil
+      end
+
+      def refresh_app(id, session_id: @session_id, open: false)
+        Rgr::Sandbox::WorkerNative.proxy_notify(
+          "ui_refresh_app",
+          JSON.generate({ "id" => id.to_s, "session_id" => session_id.to_s, "open" => !!open })
+        )
+        nil
+      end
+
+      def stream(action, target:, html: nil, &block)
+        act = action.to_s.downcase
+        payload = { "action" => act, "target" => target.to_s }
+        payload["html"] = render_html(html, &block) if act != "remove"
+        Rgr::Sandbox::WorkerNative.proxy_notify("ui_stream", JSON.generate(payload))
+        nil
+      end
+
+      def reload_plugins!(force: false)
+        Rgr::Sandbox::WorkerNative.proxy_notify(
+          "ui_reload_plugins",
+          JSON.generate({ "force" => !!force })
+        )
+        nil
+      end
+
       def render_slot(area, id:, title: nil, order: 50, notify: true, &block)
         html_str = render_html(nil, &block)
         Rgr::Sandbox::WorkerNative.proxy_notify(

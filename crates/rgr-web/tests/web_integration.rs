@@ -75,6 +75,16 @@ fn ruby_ui_helper_builds_safe_semantic_web_components_and_dispatches_actions() {
             raise "missing sidebar slot: #{snap.inspect}" unless snap["sidebar"].length == 1
             res = surface.dispatch_action("mem:compact", { "force" => true }, session_id: "s1")
             raise "bad dispatch: #{res.inspect}" unless res[:ok] && called == [true, "s1"]
+            surface.stream(:morph, target: "live-price") { |u| u.badge("128.40", tone: :success) }
+            surface.stream(:remove, target: "old-banner")
+            surface.reload_plugins!
+            bad_stream = begin
+              surface.stream(:bogus, target: "x") { |u| u.text("nope") }
+              false
+            rescue ArgumentError
+              true
+            end
+            raise "expected ArgumentError on bogus stream action" unless bad_stream
             "ui_dsl_ok"
             "#,
         )

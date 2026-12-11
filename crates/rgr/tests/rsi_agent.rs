@@ -639,8 +639,75 @@ fn verify_pubsub_cron_and_replay(
         rep_json.contains("custom_badge")
             && rep_json.contains("patched")
             && rep_json.contains("Hello, PubSub!")
-            && rep_json.contains("SandboxCard"),
-        "expected declarative slot, sandbox card, and background triggered turn output in replay: {rep_json}"
+            && rep_json.contains("SandboxCard")
+            && rep_json.contains("apps_launcher")
+            && rep_json.contains("demo_app")
+            && rep_json.contains("+3.5%"),
+        "expected declarative slot, mini-app manifest, sandbox card, and background triggered turn output in replay: {rep_json}"
+    );
+
+    verify_mini_app_and_turbo_stream(stdin, stdout, sid);
+}
+
+fn verify_mini_app_and_turbo_stream(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid: &str,
+) {
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "rgr/ui/action",
+            "params": { "action": "app:open", "params": { "id": "demo_app" }, "sessionId": sid }
+        }),
+    );
+    let (app_resp, app_notifs) = read_until_response(stdout, 14);
+    assert_eq!(app_resp["result"]["ok"], true);
+    let opened_app = app_notifs.iter().any(|n| {
+        n.get("method").and_then(Value::as_str) == Some("rgr/ui/inspector")
+            && n.pointer("/params/appId").and_then(Value::as_str) == Some("demo_app")
+            && n.pointer("/params/html")
+                .and_then(Value::as_str)
+                .is_some_and(|h| h.contains("Demo Mini-App Body"))
+    });
+    assert!(
+        opened_app,
+        "expected rgr/ui/inspector notification for demo_app: {app_notifs:?}"
+    );
+
+    // Sandbox `ui.stream` & `ui.reload_plugins!` proxy cleanly as JSON-RPC notifications
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [{
+                    "type": "text",
+                    "text": "/eval ui.stream(:morph, target: 'price-box') { badge('130.0', tone: :success) }; ui.reload_plugins!; :streamed"
+                }]
+            }
+        }),
+    );
+    let (_stream_resp, stream_notifs) = read_until_response(stdout, 15);
+    let saw_stream = stream_notifs.iter().any(|n| {
+        n.get("method").and_then(Value::as_str) == Some("rgr/ui/stream")
+            && n.pointer("/params/action").and_then(Value::as_str) == Some("morph")
+            && n.pointer("/params/target").and_then(Value::as_str) == Some("price-box")
+            && n.pointer("/params/html")
+                .and_then(Value::as_str)
+                .is_some_and(|h| h.contains("130.0"))
+    });
+    let saw_reload = stream_notifs
+        .iter()
+        .any(|n| n.get("method").and_then(Value::as_str) == Some("rgr/ui/reload_plugins"));
+    assert!(
+        saw_stream && saw_reload,
+        "expected rgr/ui/stream & rgr/ui/reload_plugins notifications: {stream_notifs:?}"
     );
 }
 
@@ -896,6 +963,14 @@ module GreeterConcern
   included do
     command "/greet", desc: "Concern greeting" do |args|
       format_greeting(args)
+    end
+
+    app :demo_app,
+        title: "Demo App",
+        subtitle: "Live Panel",
+        icon: :chart,
+        badge: ->(_sess) { ["+3.5%", :success] } do |_sess|
+      card(title: "Demo Mini-App Body") { text("hello workbench") }
     end
   end
 

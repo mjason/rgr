@@ -116,9 +116,13 @@ export const store = {
     sidebar_footer: [],
     composer_top: [],
   }),
+  apps: signal([]), // [{ id, title, subtitle, icon, order, badge, badgeTone }]
   inspector: signal({
     open: false,
+    expanded: false,
     title: "Inspector",
+    subtitle: "",
+    appId: null,
     html: "",
   }),
   pluginErrors: signal([]),

@@ -63,6 +63,7 @@ module Rgr
       @registered_commands = {}
       @registered_actions = {}
       @registered_slots = []
+      @registered_apps = []
       @registered_timers = []
       @registered_crons = []
       @registered_subscriptions = []
@@ -79,6 +80,7 @@ module Rgr
           subclass.instance_variable_set(:@registered_commands, registered_commands.dup)
           subclass.instance_variable_set(:@registered_actions, registered_actions.dup)
           subclass.instance_variable_set(:@registered_slots, registered_slots.dup)
+          subclass.instance_variable_set(:@registered_apps, registered_apps.dup)
           subclass.instance_variable_set(:@registered_timers, registered_timers.dup)
           subclass.instance_variable_set(:@registered_crons, registered_crons.dup)
           subclass.instance_variable_set(:@registered_subscriptions, registered_subscriptions.dup)
@@ -100,6 +102,10 @@ module Rgr
 
         def registered_slots
           @registered_slots ||= []
+        end
+
+        def registered_apps
+          @registered_apps ||= []
         end
 
         def registered_timers
@@ -165,6 +171,34 @@ module Rgr
           else
             registered_slots << spec
           end
+        end
+
+        # Declare an RSI Mini-App rendered in the collapsible / fullscreen Right Workbench
+        # with a compact 1-line launcher entry (title + live badge) in the left sidebar.
+        #
+        #   app :stock_tech, title: "科大讯飞 002230", subtitle: "日线技术面",
+        #       icon: :chart, badge: ->(_s) { ["-1.60%", :danger] } do |session|
+        #     card { ... }
+        #   end
+        def app(id, title:, subtitle: nil, icon: :grid, order: 50, badge: nil, badge_tone: :neutral, &block)
+          raise ArgumentError, "app requires a block" unless block
+          spec = {
+            id: id.to_s,
+            title: title.to_s,
+            subtitle: subtitle ? subtitle.to_s : nil,
+            icon: icon ? icon.to_sym : :grid,
+            order: order.to_i,
+            badge: badge,
+            badge_tone: badge_tone ? badge_tone.to_sym : :neutral,
+            block: block
+          }
+          idx = registered_apps.index { |a| a[:id] == spec[:id] }
+          if idx
+            registered_apps[idx] = spec
+          else
+            registered_apps << spec
+          end
+          spec
         end
 
         # Declare a non-blocking repeating background timer auto-started inside `Rgr::Loop.run`.
@@ -268,6 +302,7 @@ module Rgr
         @ui = Rgr::UI::Surface.new(@agent)
         @sessions = {}
         @active_sid = nil
+        @open_app_id = nil
         @pending_reboot = nil
         @bg_cancels = {}
         @last_boot_error = Rgr::Host.last_boot_error
@@ -371,6 +406,16 @@ module Rgr
           },
           source: "Rgr::Agent::Base"
         )
+        if Rgr::Host.boot_count > 1
+          sess = current_session
+          refresh_workspace_slot(sess, notify: false)
+          @ui.sync_ui!(
+            apps: apps_manifest(sess),
+            status: build_status_hash(sess),
+            rebooted: true
+          )
+          @agent.notify("rgr/sessions/updated", {})
+        end
         @agent.serve
       end
 
@@ -806,6 +851,23 @@ module Rgr
         when "ui_clear_slot"
           @ui.clear_slot((p["area"] || "sidebar").to_sym, id: p["id"].to_s)
           nil
+        when "ui_open_app"
+          open_app(p["id"].to_s, session_id: p["session_id"] || sid)
+          nil
+        when "ui_refresh_app"
+          refresh_app(p["id"].to_s, session_id: p["session_id"] || sid, open: !!p["open"])
+          nil
+        when "ui_stream"
+          act = p["action"].to_s
+          if act == "remove"
+            @ui.stream(:remove, target: p["target"].to_s)
+          else
+            @ui.stream(act, target: p["target"].to_s, html: Rgr::UI::SafeHtml.new(p["html"].to_s))
+          end
+          nil
+        when "ui_reload_plugins"
+          @ui.reload_plugins!(force: !!p["force"])
+          nil
         when "bus_publish"
           publish(p["topic"].to_s, p["payload"], source: p["source"] || "code_eval")
           nil
@@ -1225,6 +1287,10 @@ module Rgr
           cancel_background_turns(sid)
         end
 
+        @agent.on_custom_notification do |method, _params|
+          @open_app_id = nil if method == "rgr/ui/inspector_closed"
+        end
+
         @agent.on_custom_request do |method, params|
           case method
           when "rgr/status"
@@ -1245,6 +1311,7 @@ module Rgr
               sessionId: sess.id,
               events: sess.replay_since(after_seq),
               slots: @ui.snapshot,
+              apps: apps_manifest(sess),
               status: build_status_hash(sess)
             }
           when "rgr/session/delete"

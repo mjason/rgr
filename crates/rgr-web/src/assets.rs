@@ -144,22 +144,57 @@ pub(crate) async fn resolve_overlay_file_async(root: PathBuf, rel_path: String) 
         .unwrap_or(OverlayLookup::Missing)
 }
 
-/// List zero-build ESM plugin filenames (`*.js` / `*.mjs`) under `<web_dir>/plugins/`.
-#[must_use]
-pub(crate) fn list_plugin_files(web_dir: &Path) -> Vec<String> {
-    let plugins_dir = web_dir.join("plugins");
-    let Ok(entries) = fs::read_dir(plugins_dir) else {
-        return Vec::new();
+/// Versioned metadata for a zero-build ESM plugin under `<web_dir>/plugins/`.
+#[derive(Debug, Clone)]
+pub(crate) struct PluginManifestEntry {
+    pub(crate) file: String,
+    pub(crate) version: String,
+}
+
+/// Snapshot returned by `/api/plugins` so the browser can hot-reload only
+/// changed ESM plugins and `custom.css` without a full page refresh.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PluginManifest {
+    pub(crate) entries: Vec<PluginManifestEntry>,
+    pub(crate) custom_css_version: Option<String>,
+}
+
+fn file_version_stamp(path: &Path) -> String {
+    let Ok(meta) = fs::metadata(path) else {
+        return "0".to_owned();
     };
-    let mut names: Vec<String> = entries
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis());
+    format!("{mtime_ms}-{}", meta.len())
+}
+
+/// List zero-build ESM plugin filenames + version stamps under `<web_dir>/plugins/`.
+#[must_use]
+pub(crate) fn read_plugin_manifest(web_dir: &Path) -> PluginManifest {
+    let custom_css = web_dir.join("custom.css");
+    let custom_css_version = custom_css
+        .is_file()
+        .then(|| file_version_stamp(&custom_css));
+
+    let plugins_dir = web_dir.join("plugins");
+    let Ok(entries_iter) = fs::read_dir(plugins_dir) else {
+        return PluginManifest {
+            entries: Vec::new(),
+            custom_css_version,
+        };
+    };
+    let mut entries: Vec<PluginManifestEntry> = entries_iter
         .filter_map(Result::ok)
         .filter_map(|e| {
             let path = e.path();
             if !path.is_file() {
                 return None;
             }
-            let name = e.file_name().to_str()?.to_owned();
-            if name.starts_with('.') {
+            let file = e.file_name().to_str()?.to_owned();
+            if file.starts_with('.') {
                 return None;
             }
             let is_js = path
@@ -168,16 +203,22 @@ pub(crate) fn list_plugin_files(web_dir: &Path) -> Vec<String> {
                 .is_some_and(|ext| {
                     ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs")
                 });
-            is_js.then_some(name)
+            is_js.then(|| PluginManifestEntry {
+                version: file_version_stamp(&path),
+                file,
+            })
         })
         .collect();
-    names.sort();
-    names
+    entries.sort_by(|a, b| a.file.cmp(&b.file));
+    PluginManifest {
+        entries,
+        custom_css_version,
+    }
 }
 
-/// Non-blocking wrapper around [`list_plugin_files`] for async Axum handlers.
-pub(crate) async fn list_plugin_files_async(web_dir: PathBuf) -> Vec<String> {
-    tokio::task::spawn_blocking(move || list_plugin_files(&web_dir))
+/// Non-blocking wrapper around [`read_plugin_manifest`] for async Axum handlers.
+pub(crate) async fn read_plugin_manifest_async(web_dir: PathBuf) -> PluginManifest {
+    tokio::task::spawn_blocking(move || read_plugin_manifest(&web_dir))
         .await
         .unwrap_or_default()
 }

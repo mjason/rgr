@@ -328,7 +328,9 @@ module Rgr
         package: '<svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96L12 12.01l8.73-5.05"/><path d="M12 22.08V12"/></svg>',
         sparkles: '<svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7L12 3z"/></svg>',
         refresh: '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
-        file: '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>'
+        file: '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
+        chart: '<svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 6-7"/></svg>',
+        grid: '<svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>'
       }.freeze
 
       # Titled sidebar navigation section (`section(title: "Workspace") { nav_item(...) }`).
@@ -480,15 +482,60 @@ module Rgr
       end
 
       # Open the right-hand Inspector drawer with Ruby-rendered HTML.
-      def open_inspector(title:, html: nil, &block)
+      def open_inspector(title:, html: nil, app_id: nil, subtitle: nil, &block)
         rendered = block ? capture(self, &block) : html
         html_str = rendered.is_a?(SafeHtml) ? rendered.raw : UI.escape_html(rendered)
-        @agent.notify("rgr/ui/inspector", { "open" => true, "title" => title.to_s, "html" => html_str })
+        payload = { "open" => true, "title" => title.to_s, "html" => html_str }
+        payload["appId"] = app_id.to_s if app_id && !app_id.to_s.empty?
+        payload["subtitle"] = subtitle.to_s if subtitle && !subtitle.to_s.empty?
+        @agent.notify("rgr/ui/inspector", payload)
         nil
       end
 
       def close_inspector
         @agent.notify("rgr/ui/inspector", { "open" => false })
+        nil
+      end
+
+      # Broadcast the current Mini-Apps manifest to connected Web UI clients.
+      def push_apps(apps)
+        @agent.notify("rgr/ui/apps", { "apps" => Array(apps) })
+        nil
+      end
+
+      STREAM_ACTIONS = %w[morph update replace append prepend before after remove].freeze
+
+      # Turbo Streams-style targeted partial DOM update (`morph`, `update`, `replace`,
+      # `append`, `prepend`, `before`, `after`, `remove`) on any `#target` element.
+      def stream(action, target:, html: nil, &block)
+        act = action.to_s.downcase
+        unless STREAM_ACTIONS.include?(act)
+          raise ArgumentError, "unsupported ui.stream action `#{action}` (expected #{STREAM_ACTIONS.join(', ')})"
+        end
+        payload = { "action" => act, "target" => target.to_s }
+        if act != "remove"
+          rendered = block ? capture(self, &block) : html
+          payload["html"] = rendered.is_a?(SafeHtml) ? rendered.raw : UI.escape_html(rendered)
+        end
+        @agent.notify("rgr/ui/stream", payload)
+        nil
+      end
+
+      # Ask connected browsers to hot-reload changed `.rgr/web/plugins/*.js` and `custom.css` without F5.
+      def reload_plugins!(force: false)
+        @agent.notify("rgr/ui/reload_plugins", { "force" => !!force })
+        nil
+      end
+
+      # Push full live UI state (slots, apps, status, and plugin hot-reload) to connected clients.
+      def sync_ui!(apps: [], status: nil, rebooted: false)
+        payload = {
+          "slots" => snapshot,
+          "apps" => Array(apps),
+          "rebooted" => !!rebooted
+        }
+        payload["status"] = status if status
+        @agent.notify("rgr/ui/sync", payload)
         nil
       end
 

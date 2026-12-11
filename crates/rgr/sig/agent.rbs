@@ -42,6 +42,7 @@ module Rgr
       def self.command: (String name, ?desc: String?) { (String args, String sid, Session session) -> untyped } -> untyped
       def self.action: (String name) { (Hash[String, untyped] params, String? sid) -> untyped } -> untyped
       def self.slot: (Symbol slot_name, id: String, ?title: String?, ?order: Integer) { (Session? session) -> untyped } -> untyped
+      def self.app: (Symbol | String id, title: String, ?subtitle: String?, ?icon: Symbol, ?order: Integer, ?badge: (String | Proc)?, ?badge_tone: Symbol) { (Session? session) -> untyped } -> untyped
       def self.every: (Integer interval_ms, ?name: String?, ?immediate: bool) { (Rgr::Loop::TimerHandle timer) -> untyped } -> untyped
       def self.cron: (String expression, ?name: String?) { (Rgr::Loop::TimerHandle timer) -> untyped } -> untyped
       def self.on: (String | Regexp pattern, ?name: String?, ?once: bool) { (Rgr::Bus::Event event) -> untyped } -> untyped
@@ -58,6 +59,9 @@ module Rgr
       def build_llm: (Config config) -> DeepSeekClient
       def build_memory: (config: Config, llm: DeepSeekClient) -> Memory
       def setup_ui: () -> void
+      def open_app: (Symbol | String id, ?session_id: String?) -> String
+      def refresh_app: (Symbol | String id, ?session_id: String?, ?open: bool) -> String
+      def apps_manifest: (?Session? session) -> Array[Hash[String, untyped]]
       def setup_subscriptions: () -> void
       def setup_timers: () -> void
       def publish: (String topic, ?untyped payload, ?source: String?) -> Rgr::Bus::Event

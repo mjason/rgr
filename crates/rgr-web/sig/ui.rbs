@@ -57,8 +57,14 @@ module Rgr
       def dispatch_action: (String | Symbol action_name, ?Hash[String, untyped] params, ?session_id: String?) -> Hash[Symbol, untyped]
       def render_slot: (Symbol | String area, id: String | Symbol, ?html: SafeHtml | String | nil, ?title: String?, ?order: Integer, ?notify: bool) ?{ () -> untyped } -> Hash[String, untyped]
       def clear_slot: (Symbol | String area, id: String | Symbol) -> nil
-      def open_inspector: (title: String, ?html: SafeHtml | String | nil) ?{ () -> untyped } -> nil
+      def open_inspector: (title: String, ?html: SafeHtml | String | nil, ?app_id: String?, ?subtitle: String?) ?{ () -> untyped } -> nil
       def close_inspector: () -> nil
+      def push_apps: (Array[Hash[String, untyped]] apps) -> nil
+      # Turbo Streams-style partial DOM update on `#target` (`morph`, `update`, `replace`, `append`, `prepend`, `before`, `after`, `remove`).
+      def stream: (Symbol | String action, target: String, ?html: SafeHtml | String | nil) ?{ () -> untyped } -> nil
+      # Hot-reload changed `.rgr/web/plugins/*.js` and `custom.css` in connected browsers without page refresh.
+      def reload_plugins!: (?force: bool) -> nil
+      def sync_ui!: (?apps: Array[Hash[String, untyped]], ?status: Hash[String, untyped]?, ?rebooted: bool) -> nil
       def toast: (untyped message, ?level: Symbol | String) -> nil
       def emit_card: (String session_id, ?SafeHtml | String | nil html, ?title: String?) ?{ () -> untyped } -> nil
       def snapshot: () -> Hash[String, Array[Hash[String, untyped]]]

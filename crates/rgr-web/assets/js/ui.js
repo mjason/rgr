@@ -2,10 +2,12 @@
 // DOM-morphed slot renderer, toast manager, and isolated optional JS plugin loader.
 
 import { acp } from "rgr/acp";
-import { h, morphHtml } from "rgr/element";
+import { h, morphHtml, sanitizeHtmlToFragment } from "rgr/element";
 import { store } from "rgr/store";
 
 const customToolRenderers = new Map();
+const loadedPlugins = new Map(); // file -> { version, mod, cleanup }
+let loadedCustomCssVersion = null;
 const localSlotItems = {
   header: new Map(),
   sidebar: new Map(),
@@ -65,18 +67,79 @@ export function showToast(message, level = "info", durationMs = 3600) {
   }, durationMs);
 }
 
-export function openInspector(title, html) {
+export function applyAppsManifest(apps) {
+  if (!Array.isArray(apps)) return;
+  store.apps.value = apps;
+}
+
+export function openInspector(title, html, opts = {}) {
+  const cur = store.inspector.peek();
   store.inspector.value = {
     open: true,
+    expanded: opts.expanded !== undefined ? Boolean(opts.expanded) : Boolean(cur.expanded),
     title: String(title || "Inspector"),
+    subtitle: String(opts.subtitle || ""),
+    appId: opts.appId ? String(opts.appId) : null,
     html: String(html || ""),
   };
+}
+
+export function toggleInspectorExpanded() {
+  const cur = store.inspector.peek();
+  if (!cur.open) return;
+  store.inspector.value = { ...cur, expanded: !cur.expanded };
 }
 
 export function closeInspector() {
   const cur = store.inspector.peek();
   if (!cur.open) return;
-  store.inspector.value = { ...cur, open: false };
+  store.inspector.value = { ...cur, open: false, expanded: false, appId: null };
+  try {
+    acp.notify("rgr/ui/inspector_closed", {});
+  } catch (_) {}
+}
+
+export function applyTurboStream(op) {
+  if (!op || typeof op !== "object") return false;
+  const action = String(op.action || "morph").toLowerCase();
+  const rawTarget = String(op.target || "").trim();
+  if (!rawTarget) return false;
+
+  const targetId = rawTarget.startsWith("#") ? rawTarget.slice(1) : rawTarget;
+  const el = document.getElementById(targetId);
+  if (!el) return false;
+
+  const html = String(op.html || "");
+  switch (action) {
+    case "morph":
+      morphHtml(el, html);
+      return true;
+    case "update":
+      el.replaceChildren(sanitizeHtmlToFragment(html));
+      return true;
+    case "replace": {
+      const frag = sanitizeHtmlToFragment(html);
+      el.replaceWith(frag);
+      return true;
+    }
+    case "append":
+      el.appendChild(sanitizeHtmlToFragment(html));
+      return true;
+    case "prepend":
+      el.prepend(sanitizeHtmlToFragment(html));
+      return true;
+    case "before":
+      el.before(sanitizeHtmlToFragment(html));
+      return true;
+    case "after":
+      el.after(sanitizeHtmlToFragment(html));
+      return true;
+    case "remove":
+      el.remove();
+      return true;
+    default:
+      return false;
+  }
 }
 
 export function renderSlotArea(container, items) {
@@ -120,12 +183,43 @@ export function initUiBridge(sendPromptFn) {
   // ACP push notifications from Ruby `Rgr::UI::Surface`
   acp.on("rgr/ui/slot", (item) => upsertSlotItem(item));
   acp.on("rgr/ui/slot_remove", (p) => removeSlotItem(p.area, p.id));
+  acp.on("rgr/ui/apps", (p) => applyAppsManifest(p?.apps));
   acp.on("rgr/ui/toast", (p) => showToast(p.message, p.level || "info"));
+  acp.on("rgr/ui/stream", (p) => {
+    if (Array.isArray(p?.ops)) {
+      for (const op of p.ops) applyTurboStream(op);
+    } else {
+      applyTurboStream(p);
+    }
+  });
+  acp.on("rgr/ui/reload_plugins", (p) => {
+    loadOptionalPlugins({ forceReload: Boolean(p?.force) });
+  });
+  acp.on("rgr/ui/sync", async (p) => {
+    if (p?.slots) applySlotSnapshot(p.slots);
+    if (p?.apps) applyAppsManifest(p.apps);
+    if (p?.status && typeof p.status === "object") {
+      store.status.value = { ...store.status.peek(), ...p.status };
+    }
+    const { reloaded } = await loadOptionalPlugins();
+    const openAppId = store.inspector.peek().open ? store.inspector.peek().appId : null;
+    if (openAppId && Array.isArray(p?.apps) && p.apps.some((a) => a.id === openAppId)) {
+      dispatchRubyAction("app:open", { id: openAppId }, null);
+    }
+    if (p?.rebooted) {
+      const bootLabel = p?.status?.bootCount ? `boot #${p.status.bootCount}` : "reloaded";
+      const extra = reloaded.length > 0 ? ` · hot-reloaded ${reloaded.join(", ")}` : "";
+      showToast(`Agent ${bootLabel}${extra}`, "info");
+    }
+  });
   acp.on("rgr/ui/inspector", (p) => {
     if (p.open === false) {
       closeInspector();
     } else {
-      openInspector(p.title || "Inspector", p.html || "");
+      openInspector(p.title || "Inspector", p.html || "", {
+        appId: p.appId || null,
+        subtitle: p.subtitle || "",
+      });
     }
   });
 
@@ -169,6 +263,9 @@ export function initUiBridge(sendPromptFn) {
     toast: showToast,
     openInspector,
     closeInspector,
+    toggleInspectorExpanded,
+    applyStream: applyTurboStream,
+    reloadPlugins: loadOptionalPlugins,
     sendPrompt: sendPromptFn,
     registerSlot(area, { id, title, order = 100, html }) {
       const item = { id: String(id), area: String(area), title: title || id, order, html: String(html || "") };
@@ -181,27 +278,98 @@ export function initUiBridge(sendPromptFn) {
   };
 }
 
-export async function loadOptionalPlugins() {
+function reloadCustomCss(version) {
+  if (!version) return false;
+  if (loadedCustomCssVersion === version) return false;
+  const hadPrev = loadedCustomCssVersion !== null;
+  loadedCustomCssVersion = version;
+  if (!hadPrev) return false;
+
+  const existing = document.querySelector('link[rel="stylesheet"][href^="/custom.css"]');
+  const nextLink = document.createElement("link");
+  nextLink.rel = "stylesheet";
+  nextLink.href = `/custom.css?v=${encodeURIComponent(version)}`;
+  nextLink.onload = () => {
+    if (existing && existing.parentNode) existing.remove();
+  };
+  document.head.appendChild(nextLink);
+  return true;
+}
+
+async function teardownPlugin(entry) {
+  if (!entry) return;
+  try {
+    if (typeof entry.cleanup === "function") await entry.cleanup();
+  } catch (err) {
+    console.warn("[rgr/plugin] cleanup error:", err);
+  }
+  try {
+    if (typeof entry.mod?.teardown === "function") await entry.mod.teardown();
+  } catch (err) {
+    console.warn("[rgr/plugin] teardown error:", err);
+  }
+}
+
+export async function loadOptionalPlugins({ forceReload = false } = {}) {
+  const reloaded = [];
   try {
     const resp = await fetch("/api/plugins", { cache: "no-store" });
-    if (!resp.ok) return;
+    if (!resp.ok) return { reloaded };
     const data = await resp.json();
-    const files = Array.isArray(data?.plugins) ? data.plugins : [];
-    for (const file of files) {
+
+    if (reloadCustomCss(data?.customCssVersion || null)) {
+      reloaded.push("custom.css");
+    }
+
+    const entries = Array.isArray(data?.entries)
+      ? data.entries
+      : (Array.isArray(data?.plugins) ? data.plugins : []).map((file) => ({ file, version: "0" }));
+    const activeFiles = new Set(entries.map((e) => e.file));
+
+    // Clean up removed plugins
+    for (const [file, prev] of Array.from(loadedPlugins.entries())) {
+      if (!activeFiles.has(file)) {
+        await teardownPlugin(prev);
+        loadedPlugins.delete(file);
+      }
+    }
+
+    const errs = store.pluginErrors.peek().filter((e) => !activeFiles.has(e.file));
+    let errsChanged = errs.length !== store.pluginErrors.peek().length;
+
+    for (const { file, version } of entries) {
+      const prev = loadedPlugins.get(file);
+      if (prev && prev.version === version && !forceReload) {
+        continue;
+      }
+      if (prev) {
+        await teardownPlugin(prev);
+      }
+      const cacheKey = forceReload ? `${version}-${Date.now()}` : version;
       try {
-        const mod = await import(`/plugins/${encodeURIComponent(file)}`);
+        const mod = await import(`/plugins/${encodeURIComponent(file)}?v=${encodeURIComponent(cacheKey)}`);
+        let cleanup = null;
         if (typeof mod.register === "function") {
-          await mod.register(window.RgrUI);
+          const ret = await mod.register(window.RgrUI);
+          if (typeof ret === "function") cleanup = ret;
         }
+        loadedPlugins.set(file, { version, mod, cleanup });
+        if (prev) reloaded.push(file);
       } catch (err) {
         console.error(`[rgr/plugin] failed to load ${file}:`, err);
-        store.pluginErrors.value = [
-          ...store.pluginErrors.peek(),
-          { file, message: err?.message || String(err) },
-        ];
+        errs.push({ file, message: err?.message || String(err) });
+        errsChanged = true;
       }
+    }
+
+    if (errsChanged) {
+      store.pluginErrors.value = errs;
+    }
+    if (reloaded.length > 0) {
+      window.dispatchEvent(new CustomEvent("rgr:plugins-reloaded", { detail: { reloaded } }));
     }
   } catch (_) {
     // Non-fatal: optional plugins manifest unavailable
   }
+  return { reloaded };
 }

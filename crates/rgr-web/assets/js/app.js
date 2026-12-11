@@ -6,12 +6,14 @@ import { registerComponents } from "rgr/components";
 import { RgrElement, h, morphHtml } from "rgr/element";
 import { store } from "rgr/store";
 import {
+  applyAppsManifest,
   applySlotSnapshot,
   closeInspector,
   initUiBridge,
   loadOptionalPlugins,
   renderSlotArea,
   showToast,
+  toggleInspectorExpanded,
 } from "rgr/ui";
 
 function iconSvg(paths) {
@@ -54,6 +56,11 @@ const ICON_BOX = () =>
     "M12 22.08V12",
   ]);
 const ICON_SPARK = () => iconSvg("M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7L12 3z");
+const ICON_GRID = () => iconSvg(["M3 3h7v7H3z", "M14 3h7v7h-7z", "M3 14h7v7H3z", "M14 14h7v7h-7z"]);
+const ICON_EXPAND = () => iconSvg(["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"]);
+const ICON_COMPRESS = () => iconSvg(["M4 14h6v6", "M20 10h-6V4", "M14 10l7-7", "M10 14l-7 7"]);
+const ICON_REFRESH = () => iconSvg(["M21 12a9 9 0 1 1-2.64-6.36", "M21 3v6h-6"]);
+const ICON_CHEVRON = () => iconSvg("M6 9l6 6 6-6");
 
 const HERO_CARDS = [
   {
@@ -154,10 +161,15 @@ class RgrApp extends RgrElement {
     const connPill = h("span", { class: "rgr-conn-pill" }, connDotEl, connLabelEl);
     const headerSlotsEl = h("div", { class: "rgr-header-slots" });
 
-    // Quick 1-click Inspector triggers in Header (useful when sidebar is collapsed)
+    // Quick 1-click Workbench / Mini-Apps triggers in Header (useful when sidebar is collapsed)
     const headerQuickActions = h(
       "div",
       { class: "rgr-header-quick-actions" },
+      h(
+        "button",
+        { type: "button", class: "rgr-icon-btn", title: "Mini-Apps", "aria-label": "Mini-Apps", "data-rgr-action": "app:launcher" },
+        ICON_GRID(),
+      ),
       h(
         "button",
         { type: "button", class: "rgr-icon-btn", title: "Inspect Memory", "data-rgr-action": "memory:inspect" },
@@ -272,24 +284,220 @@ class RgrApp extends RgrElement {
 
     const main = h("main", { class: "rgr-main" }, header, bannerLayer, workspaceBody);
 
-    // 5. Right Inspector Drawer
+    // 5. Unified Right Workbench Drawer (Mini-Apps + System Inspectors, resizable + fullscreen)
+    const resizerEl = h("div", {
+      class: "rgr-inspector-resizer",
+      title: "Drag to resize panel",
+      "aria-hidden": "true",
+    });
+
     const inspectorTitleEl = h("span", { class: "rgr-inspector-title" }, "Inspector");
+    const inspectorSubtitleEl = h("span", { class: "rgr-inspector-subtitle", hidden: true }, "");
+    const switcherBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "rgr-switcher-btn",
+        title: "Switch Mini-App or Inspector",
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+      },
+      h("span", { class: "rgr-switcher-text" }, inspectorTitleEl, inspectorSubtitleEl),
+      h("span", { class: "rgr-switcher-caret" }, ICON_CHEVRON()),
+    );
+    const switcherMenuEl = h("div", { class: "rgr-switcher-menu", role: "menu", hidden: true });
+    const switcherWrap = h("div", { class: "rgr-switcher-wrap" }, switcherBtn, switcherMenuEl);
+
+    const inspectorRefreshBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "rgr-capsule-btn",
+        title: "Refresh Mini-App",
+        "aria-label": "Refresh Mini-App",
+        hidden: true,
+      },
+      ICON_REFRESH(),
+    );
+    const inspectorExpandBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "rgr-capsule-btn",
+        title: "Expand full width",
+        "aria-label": "Expand full width",
+      },
+      ICON_EXPAND(),
+    );
     const inspectorCloseBtn = h(
       "button",
-      { type: "button", class: "rgr-icon-btn", title: "Close inspector", "aria-label": "Close inspector" },
+      {
+        type: "button",
+        class: "rgr-capsule-btn",
+        title: "Close panel",
+        "aria-label": "Close panel",
+      },
       ICON_CLOSE(),
     );
+    const capsuleEl = h(
+      "div",
+      { class: "rgr-capsule" },
+      inspectorRefreshBtn,
+      inspectorExpandBtn,
+      inspectorCloseBtn,
+    );
+
     const inspectorBodyEl = h("div", { class: "rgr-inspector-body" });
     const inspector = h(
       "aside",
-      { class: "rgr-inspector", "aria-label": "Inspector" },
-      h("div", { class: "rgr-inspector-head" }, inspectorTitleEl, inspectorCloseBtn),
+      { class: "rgr-inspector", "aria-label": "Workbench" },
+      resizerEl,
+      h("div", { class: "rgr-inspector-head" }, switcherWrap, capsuleEl),
       inspectorBodyEl,
     );
 
     const scrim = h("div", { class: "rgr-scrim" });
 
     this.replaceChildren(sidebar, main, inspector, scrim);
+
+    // Restore persisted workbench width
+    try {
+      const savedW = Number(localStorage.getItem("rgr-workbench-width"));
+      if (Number.isFinite(savedW) && savedW >= 340 && savedW <= 1200) {
+        this.style.setProperty("--inspector-width", `${savedW}px`);
+      }
+    } catch (_) {}
+
+    // Drag-to-resize Left Edge of Right Workbench
+    this.listen(resizerEl, "pointerdown", (ev) => {
+      if (window.innerWidth < 1024 || store.inspector.peek().expanded) return;
+      ev.preventDefault();
+      resizerEl.setPointerCapture(ev.pointerId);
+      this.dataset.resizing = "true";
+      const onMove = (moveEv) => {
+        const minW = 340;
+        const maxW = Math.min(Math.floor(window.innerWidth * 0.78), 1100);
+        const nextW = Math.max(minW, Math.min(maxW, Math.round(window.innerWidth - moveEv.clientX)));
+        this.style.setProperty("--inspector-width", `${nextW}px`);
+      };
+      const onUp = () => {
+        delete this.dataset.resizing;
+        resizerEl.removeEventListener("pointermove", onMove);
+        resizerEl.removeEventListener("pointerup", onUp);
+        resizerEl.removeEventListener("pointercancel", onUp);
+        const curW = parseInt(this.style.getPropertyValue("--inspector-width"), 10);
+        if (Number.isFinite(curW) && curW >= 340) {
+          try {
+            localStorage.setItem("rgr-workbench-width", String(curW));
+          } catch (_) {}
+        }
+      };
+      resizerEl.addEventListener("pointermove", onMove);
+      resizerEl.addEventListener("pointerup", onUp);
+      resizerEl.addEventListener("pointercancel", onUp);
+    });
+
+    const closeSwitcherMenu = () => {
+      if (!switcherMenuEl.hidden) {
+        switcherMenuEl.hidden = true;
+        switcherBtn.setAttribute("aria-expanded", "false");
+      }
+    };
+
+    const renderSwitcherMenu = () => {
+      const apps = store.apps.peek();
+      const activeAppId = store.inspector.peek().appId;
+      const items = [];
+      if (apps.length > 0) {
+        items.push(h("div", { class: "rgr-switcher-section" }, "Mini-Apps"));
+        for (const app of apps) {
+          items.push(
+            h(
+              "button",
+              {
+                type: "button",
+                class: "rgr-switcher-item",
+                role: "menuitem",
+                "data-active": String(app.id === activeAppId),
+                "data-rgr-action": "app:open",
+                "data-rgr-params": JSON.stringify({ id: app.id }),
+                onClick: () => closeSwitcherMenu(),
+              },
+              h("span", { class: "rgr-switcher-item-title" }, app.title || app.id),
+              app.badge
+                ? h(
+                    "rgr-badge",
+                    { "data-tone": app.badgeTone || "neutral" },
+                    String(app.badge),
+                  )
+                : null,
+            ),
+          );
+        }
+        items.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "rgr-switcher-item rgr-switcher-item--muted",
+              role: "menuitem",
+              "data-rgr-action": "app:launcher",
+              onClick: () => closeSwitcherMenu(),
+            },
+            h("span", { class: "rgr-switcher-item-title" }, "All Mini-Apps…"),
+          ),
+        );
+      }
+      items.push(h("div", { class: "rgr-switcher-section" }, "System Inspectors"));
+      for (const [label, action] of [
+        ["Memory", "memory:inspect"],
+        ["Shell Env", "env:inspect"],
+        ["RSI Extensions", "libs:inspect"],
+        ["Event Bus & Schedules", "bus:inspect"],
+        ["Kernel Source", "source:inspect"],
+      ]) {
+        items.push(
+          h(
+            "button",
+            {
+              type: "button",
+              class: "rgr-switcher-item",
+              role: "menuitem",
+              "data-rgr-action": action,
+              onClick: () => closeSwitcherMenu(),
+            },
+            h("span", { class: "rgr-switcher-item-title" }, label),
+          ),
+        );
+      }
+      switcherMenuEl.replaceChildren(...items);
+    };
+
+    this.listen(switcherBtn, "click", (ev) => {
+      ev.stopPropagation();
+      if (switcherMenuEl.hidden) {
+        renderSwitcherMenu();
+        switcherMenuEl.hidden = false;
+        switcherBtn.setAttribute("aria-expanded", "true");
+      } else {
+        closeSwitcherMenu();
+      }
+    });
+    this.listen(document, "click", (ev) => {
+      if (!switcherWrap.contains(ev.target)) closeSwitcherMenu();
+    });
+    this.listen(inspectorExpandBtn, "click", () => toggleInspectorExpanded());
+    this.listen(inspectorRefreshBtn, "click", () => {
+      const appId = store.inspector.peek().appId;
+      if (!appId) return;
+      acp
+        .call("rgr/ui/action", {
+          action: "app:refresh",
+          params: { id: appId },
+          sessionId: store.activeSessionId.peek(),
+        })
+        .catch((err) => showToast(err?.message || "Refresh failed", "danger"));
+    });
 
     // ---------- Interactions & Shortcuts ----------
     const toggleSidebar = () => {
@@ -467,9 +675,21 @@ class RgrApp extends RgrElement {
     this.watch(() => {
       const insp = store.inspector.value;
       this.dataset.inspector = insp.open ? "open" : "closed";
+      this.dataset.inspectorExpanded = insp.open && insp.expanded ? "true" : "false";
       inspectorTitleEl.textContent = insp.title || "Inspector";
+      inspectorSubtitleEl.textContent = insp.subtitle || "";
+      inspectorSubtitleEl.hidden = !insp.subtitle;
+      inspectorRefreshBtn.hidden = !insp.appId;
+      inspectorExpandBtn.replaceChildren(insp.expanded ? ICON_COMPRESS() : ICON_EXPAND());
+      inspectorExpandBtn.title = insp.expanded ? "Restore split view" : "Expand full width";
+      inspectorExpandBtn.setAttribute(
+        "aria-label",
+        insp.expanded ? "Restore split view" : "Expand full width",
+      );
       if (insp.open) {
         morphHtml(inspectorBodyEl, insp.html || "");
+      } else {
+        closeSwitcherMenu();
       }
     });
 
@@ -637,6 +857,7 @@ class RgrApp extends RgrElement {
     try {
       const res = await acp.call("rgr/session/replay", { sessionId, afterSeq: 0 });
       if (res?.slots) applySlotSnapshot(res.slots);
+      if (res?.apps) applyAppsManifest(res.apps);
       if (res?.status) store.status.value = { ...store.status.peek(), ...res.status };
 
       const events = Array.isArray(res?.events) ? res.events : [];

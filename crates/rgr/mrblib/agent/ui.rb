@@ -23,16 +23,19 @@ module Rgr
         end
         refresh_workspace_slot(nil, notify: false)
 
-        @ui.on_action("memory:inspect") { |_params, sid| render_memory_inspector(sid) }
+        @ui.on_action("memory:inspect") { |_params, sid| @open_app_id = nil; render_memory_inspector(sid) }
         @ui.on_action("memory:compact") { |_params, sid| handle_ui_compact(sid) }
-        @ui.on_action("env:inspect") { |_params, sid| render_env_inspector(sid) }
-        @ui.on_action("libs:inspect") { |_params, _sid| render_libs_inspector }
-        @ui.on_action("libs:view") { |params, _sid| render_lib_file_inspector(params) }
-        @ui.on_action("concerns:view") { |params, _sid| render_concern_file_inspector(params) }
-        @ui.on_action("patches:view") { |params, _sid| render_patch_file_inspector(params) }
-        @ui.on_action("bus:inspect") { |_params, _sid| render_bus_inspector }
-        @ui.on_action("source:inspect") { |_params, _sid| render_source_inspector }
-        @ui.on_action("source:view") { |params, _sid| render_source_module_inspector(params) }
+        @ui.on_action("env:inspect") { |_params, sid| @open_app_id = nil; render_env_inspector(sid) }
+        @ui.on_action("libs:inspect") { |_params, _sid| @open_app_id = nil; render_libs_inspector }
+        @ui.on_action("libs:view") { |params, _sid| @open_app_id = nil; render_lib_file_inspector(params) }
+        @ui.on_action("concerns:view") { |params, _sid| @open_app_id = nil; render_concern_file_inspector(params) }
+        @ui.on_action("patches:view") { |params, _sid| @open_app_id = nil; render_patch_file_inspector(params) }
+        @ui.on_action("bus:inspect") { |_params, _sid| @open_app_id = nil; render_bus_inspector }
+        @ui.on_action("source:inspect") { |_params, _sid| @open_app_id = nil; render_source_inspector }
+        @ui.on_action("source:view") { |params, _sid| @open_app_id = nil; render_source_module_inspector(params) }
+        @ui.on_action("app:open") { |params, sid| open_app(params["id"].to_s, session_id: sid) }
+        @ui.on_action("app:refresh") { |params, sid| refresh_app(params["id"].to_s, session_id: sid, open: true) }
+        @ui.on_action("app:launcher") { |_params, sid| @open_app_id = nil; render_apps_launcher(sid) }
 
         @ui.on_action("agent:reboot") do |_params, _sid|
           msg = schedule_reboot(note: "UI reboot button")
@@ -72,6 +75,8 @@ module Rgr
           end
         end
 
+        refresh_apps_launcher_slot(sess, notify: notify)
+
         @ui.render_slot(:sidebar_footer, id: "runtime_footer", title: "Runtime", order: 10, notify: notify) do
           card(compact: true) do
             stack(gap: :xs) do
@@ -102,6 +107,131 @@ module Rgr
             instance_exec(sess, &spec[:block])
           end
         end
+      end
+
+      # Evaluate live badge metadata for all registered Mini-Apps.
+      def apps_manifest(session = nil)
+        sess = session || current_session
+        self.class.registered_apps
+          .sort_by { |a| [a[:order].to_i, a[:id].to_s] }
+          .map do |spec|
+            badge_text, badge_tone = resolve_app_badge(spec, sess)
+            {
+              "id" => spec[:id],
+              "title" => spec[:title],
+              "subtitle" => spec[:subtitle],
+              "icon" => spec[:icon].to_s,
+              "order" => spec[:order],
+              "badge" => badge_text,
+              "badgeTone" => badge_tone.to_s
+            }
+          end
+      end
+
+      def refresh_apps_launcher_slot(session = nil, notify: true)
+        manifest = apps_manifest(session)
+        if manifest.empty?
+          @ui.clear_slot(:sidebar, id: "apps_launcher") if notify
+          @ui.push_apps([]) if notify
+          return
+        end
+
+        @ui.render_slot(:sidebar, id: "apps_launcher", title: "Apps", order: 5, notify: notify) do
+          section(title: "Apps") do
+            manifest.each do |item|
+              nav_item(
+                item["title"],
+                action: "app:open",
+                params: { id: item["id"] },
+                icon: item["icon"].to_sym,
+                badge: item["badge"],
+                tone: item["badgeTone"].to_sym
+              )
+            end
+          end
+        end
+        @ui.push_apps(manifest) if notify
+      end
+
+      # Open a registered Mini-App inside the unified Right Workbench.
+      def open_app(id, session_id: nil)
+        app_id = id.to_s
+        spec = self.class.registered_apps.find { |a| a[:id] == app_id }
+        unless spec
+          @ui.toast("Unknown app: #{app_id}", level: :warn)
+          return "missing"
+        end
+        sess = current_session(session_id)
+        @open_app_id = app_id
+        @ui.open_inspector(title: spec[:title], subtitle: spec[:subtitle], app_id: app_id) do
+          instance_exec(sess, &spec[:block])
+        end
+        refresh_apps_launcher_slot(sess, notify: true)
+        "ok"
+      end
+
+      # Refresh a Mini-App's sidebar badge, and live-update the Right Workbench if currently open (or `open: true`).
+      def refresh_app(id, session_id: nil, open: false)
+        app_id = id.to_s
+        sess = current_session(session_id)
+        refresh_apps_launcher_slot(sess, notify: true)
+        if open || @open_app_id == app_id
+          open_app(app_id, session_id: session_id)
+        end
+        "ok"
+      end
+
+      # Render the "All Mini-Apps" hub inside the Right Workbench (WeChat Mini-Program grid style).
+      def render_apps_launcher(sid = nil)
+        sess = current_session(sid)
+        manifest = apps_manifest(sess)
+        @ui.open_inspector(title: "Mini-Apps", subtitle: "#{manifest.length} installed") do
+          stack(gap: :md) do
+            if manifest.empty?
+              card(title: "No Mini-Apps yet", compact: true) do
+                markdown_block(
+                  "Ask the agent to build a dashboard or tool using the `app` DSL in `.rgr/concerns/*.rb`.\n\n" \
+                  "```ruby\napp :my_tool, title: \"My Tool\", icon: :chart do |sess|\n  card { text(\"Hello from Right Workbench\") }\nend\n```"
+                )
+              end
+            else
+              stack(gap: :sm) do
+                manifest.each do |item|
+                  card(
+                    title: item["title"],
+                    subtitle: item["subtitle"],
+                    badge: item["badge"],
+                    badge_tone: item["badgeTone"].to_sym,
+                    compact: true
+                  ) do
+                    row(justify: :end, gap: :xs) do
+                      btn("Open", action: "app:open", params: { id: item["id"] }, variant: :primary, size: :xs)
+                    end
+                  end
+                end
+              end
+            end
+            divider
+            text("System Inspectors", muted: true)
+            inspector_tabs(:apps)
+          end
+        end
+        "ok"
+      end
+
+      def resolve_app_badge(spec, sess)
+        raw = spec[:badge]
+        val = raw.respond_to?(:call) ? instance_exec(sess, &raw) : raw
+        if val.is_a?(Array)
+          [val[0] ? val[0].to_s : nil, (val[1] || spec[:badge_tone] || :neutral).to_sym]
+        elsif val.nil? || val.to_s.empty?
+          [nil, (spec[:badge_tone] || :neutral).to_sym]
+        else
+          [val.to_s, (spec[:badge_tone] || :neutral).to_sym]
+        end
+      rescue StandardError => e
+        Rgr.log("app badge error (#{spec[:id]}): #{e.message}")
+        [nil, :neutral]
       end
 
       def render_memory_inspector(sid)

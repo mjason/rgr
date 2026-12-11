@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use crate::assets::{
-    OverlayLookup, embedded_asset, list_plugin_files_async, mime_for_path,
+    OverlayLookup, embedded_asset, mime_for_path, read_plugin_manifest_async,
     resolve_overlay_file_async,
 };
 use crate::auth::{AuthToken, is_valid_origin};
@@ -378,8 +378,19 @@ async fn handle_plugins_manifest(State(state): State<AppState>, headers: HeaderM
     if !state.token.is_authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let plugins = list_plugin_files_async(state.web_dir).await;
-    let body = serde_json::json!({ "plugins": plugins }).to_string();
+    let manifest = read_plugin_manifest_async(state.web_dir).await;
+    let plugins: Vec<&str> = manifest.entries.iter().map(|e| e.file.as_str()).collect();
+    let entries: Vec<_> = manifest
+        .entries
+        .iter()
+        .map(|e| serde_json::json!({ "file": e.file, "version": e.version }))
+        .collect();
+    let body = serde_json::json!({
+        "plugins": plugins,
+        "entries": entries,
+        "customCssVersion": manifest.custom_css_version,
+    })
+    .to_string();
     text_response(
         StatusCode::OK,
         "application/json; charset=utf-8",
