@@ -21,6 +21,7 @@
 - **`pi`-Style KV-Cache-Friendly Memory** — Append-only history preserves DeepSeek's 99%+ prefix KV Cache until `context_window - reserve_tokens` (default 85% / 850K on 1M context), keeps a verbatim `keep_recent_tokens` (20K) tail without splitting tool call pairs, auto-recovers from API context-overflow errors, supports manual `/compact [instruction]`, and is customizable by subclassing `Rgr::Agent::Memory`.
 - **Embedded SQLite Store (`rgr-store`)** — Single `.rgr/rgr.db` in WAL mode with full-text search (FTS5 `/search`), session persistence & deletion, and zero-schema KV buckets (`Rgr::Store.bucket("name")`) for your agent's tools.
 - **Async Pub/Sub + Cron + Timers (`rgr-rt`)** — Non-blocking Fibers over shared Tokio with JS-style `set_timeout`/`set_interval`, 5-field `cron`, wildcard `Rgr::Bus` Pub/Sub, and `http.rb`-compatible async HTTP/SSE (`wreq`).
+- **Rails-Style Encrypted Secrets & Multi-Project Config** — `rgr init` generates `.rgr/.gitignore`, `.rgr/config.toml` with a deterministic 5-digit Web UI port (`10000–49151`), and `XChaCha20-Poly1305` encrypted `.rgr/secrets.enc` backed by `~/.config/rgr/master.key`. Manage keys via `rgr secrets unlock`/`lock`/`set`/`list` (`--global` supported); Ruby accesses secrets via `Rgr::Secrets` without polluting OS `ENV`, mruby blocks reading `master.key` and `.secrets.unlocked`, and `code_eval` auto-redacts loaded secrets to `[REDACTED:KEY]`.
 - **Standalone Ruby CLI & `irb` REPL** — Also works as a single-binary mruby 4.1.0 runtime (`rgr script.rb`, `rgr -e '...'`, `rgr irb`, `rgr --acp`).
 
 ---
@@ -38,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh 
 Pin a specific version or install directory:
 
 ```sh
-RGR_VERSION=v0.1.0 RGR_INSTALL_DIR="$HOME/.local/bin" \
+RGR_VERSION=v0.2.0 RGR_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh | sh
 ```
 
@@ -83,29 +84,36 @@ Or build a distributable release tarball locally:
 ## Quick Start
 
 ```bash
-# 1. Initialize `.rgr/` in your project directory (creates `.rgr/.env` and `.rgr/agent.rb`)
+# 1. Initialize `.rgr/` in your project directory
+#    Creates `.rgr/.gitignore`, `.rgr/config.toml` (auto-assigned 5-digit port 10000-49151),
+#    `.rgr/secrets.enc` (XChaCha20-Poly1305 encrypted), and `.rgr/agent.rb`
 cd /path/to/your-project
 rgr init
 
-# 2. Add your DeepSeek API key in `.rgr/.env`
-#    DEEPSEEK_API_KEY=sk-...
-#    DEEPSEEK_MODEL=deepseek-flash   # or deepseek-v4-pro (both 1M context)
+# 2. Store your DeepSeek API key ONCE globally in encrypted `~/.config/rgr/secrets.enc`:
+rgr secrets --global set DEEPSEEK_API_KEY sk-...
 
-# 3. Launch the embedded Web UI (opens browser automatically on desktop)
+#    Or edit project secrets in any editor via Rails-style unlock -> edit -> lock:
+rgr secrets unlock     # decrypts to `.rgr/.secrets.unlocked` (0600, gitignored)
+rgr secrets lock       # re-encrypts into `.rgr/secrets.enc` and shreds plaintext
+
+# 3. Launch the embedded Web UI on this project's assigned 5-digit port
 rgr
 
-# Optional: expose on your local network (LAN)
-rgr web --lan -p 7878
+# Optional: expose on your local network (LAN) or override the port
+rgr web --lan
+rgr web -p 24817
 ```
 
 ### Other CLI Modes
 
 ```bash
-rgr web [--lan] [--host IP] [-p PORT] [--no-open]   # Launch Web UI + Agent
-rgr --acp [agent.rb]                                # Run as ACP JSON-RPC 2.0 server over stdio
-rgr script.rb [args...]                             # Run a Ruby script on embedded mruby 4.1.0
-rgr -e 'puts Rgr.version'                           # Evaluate inline Ruby
-rgr irb                                             # Interactive multiline Ruby REPL
+rgr secrets [list|set|unset|unlock|lock|key] [--global]  # Rails-style encrypted secrets
+rgr web [--lan] [--host IP] [-p PORT] [--no-open]        # Launch Web UI + Agent
+rgr --acp [agent.rb]                                     # Run as ACP JSON-RPC 2.0 server over stdio
+rgr script.rb [args...]                                  # Run a Ruby script on embedded mruby 4.1.0
+rgr -e 'puts Rgr.version'                                # Evaluate inline Ruby
+rgr irb                                                  # Interactive multiline Ruby REPL
 ```
 
 ---
@@ -207,21 +215,33 @@ Browser (Web Components + Turbo Streams + Plugin HMR)
 
 ---
 
-## Configuration (`.rgr/.env`)
+## Configuration & Encrypted Secrets
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `DEEPSEEK_API_KEY` | *(required)* | DeepSeek API key |
-| `DEEPSEEK_MODEL` | `deepseek-flash` | `deepseek-flash` or `deepseek-v4-pro` (both 1M context) |
-| `DEEPSEEK_THINKING` | `enabled` | `enabled` or `disabled` |
-| `DEEPSEEK_REASONING_EFFORT` | `high` | `low`, `high`, or `max` |
-| `DEEPSEEK_MAX_TOKENS` | `65536` | Per-turn output token budget (thinking + content) |
-| `DEEPSEEK_CONTEXT_WINDOW` | `1000000` | Model context window size |
-| `RGR_AUTO_COMPACT` | `true` | Enable proactive `pi`-style auto-compaction |
-| `RGR_RESERVE_TOKENS` | `150000` | Headroom reserved before auto-compact (85% / 850K on 1M ctx) |
-| `RGR_KEEP_RECENT_TOKENS` | `20000` | Verbatim recent tail token budget kept during compaction |
-| `RGR_MEMORY_RETENTION_DAYS` | `3` | Daily log retention TTL (`.rgr/memory/daily/`) |
-| `RGR_WEB_HOST` / `RGR_WEB_PORT` | `127.0.0.1` / `7878` | Default Web UI bind host and port |
+`rgr init` separates non-sensitive project configuration (`.rgr/config.toml`) from Rails-style encrypted secrets (`.rgr/secrets.enc`), writes `.rgr/.gitignore` automatically, and assigns each project a deterministic, available **5-digit Web UI port (`10000–49151`)** so multiple projects can run side by side without colliding.
+
+- **Encrypted Secrets (`secrets.enc` + `master.key`)**: Authenticated `XChaCha20-Poly1305` encryption. Safe to commit `.rgr/secrets.enc` to Git — just distribute `~/.config/rgr/master.key` (or set `RGR_MASTER_KEY`) across machines.
+- **Zero-leak Ruby API (`Rgr::Secrets`)**: Secrets are **never** injected into OS `ENV`. Access them in Ruby via `Rgr::Secrets.keys`, `Rgr::Secrets.key?(name)`, `Rgr::Secrets[name]`, `Rgr::Secrets.set(k, v)`. mruby `IO.sysopen` blocks reading `master.key` and `.secrets.unlocked`, and `code_eval` automatically redacts loaded secrets to `[REDACTED:KEY]` before returning to the LLM.
+- **Plain `.env`**: Standard dotenv (optional; loads into `ENV` if you use `.env` for non-secret local overrides).
+
+**Config precedence (highest → lowest):**
+`CLI flags` → `process ENV` → `.rgr/.env` → `.rgr/config.toml` → `~/.config/rgr/.env` → `~/.config/rgr/config.toml` → built-in defaults (override global dir via `RGR_CONFIG_DIR`; on Windows defaults to `%APPDATA%\rgr`).
+
+| Setting (`config.toml`) | ENV / Secrets Override | Default | Description |
+| --- | --- | --- | --- |
+| *(encrypted vault)* | `rgr secrets set DEEPSEEK_API_KEY` | *(required)* | DeepSeek API key (`secrets.enc` + `master.key`, global or project) |
+| `[web].port` | `RGR_WEB_PORT` | auto `10000–49151` | Project Web UI port (fallback `7878` when unconfigured) |
+| `[web].host` / `[web].lan` | `RGR_WEB_HOST` | `127.0.0.1` / `false` | Web UI bind address (`lan = true` binds `0.0.0.0`) |
+| `[model].name` | `DEEPSEEK_MODEL` | `deepseek-flash` | `deepseek-flash` or `deepseek-v4-pro` (both 1M context) |
+| `[model].thinking` | `DEEPSEEK_THINKING` | `enabled` | `enabled` or `disabled` |
+| `[model].reasoning_effort` | `DEEPSEEK_REASONING_EFFORT` | `high` | `low`, `high`, or `max` |
+| `[model].max_tokens` | `DEEPSEEK_MAX_TOKENS` | `65536` | Per-turn output token budget (thinking + content) |
+| `[model].context_window` | `DEEPSEEK_CONTEXT_WINDOW` | `1000000` | Model context window size |
+| `[memory].auto_compact` | `RGR_AUTO_COMPACT` | `true` | Enable proactive `pi`-style auto-compaction |
+| `[memory].reserve_tokens` | `RGR_RESERVE_TOKENS` | `150000` | Headroom reserved before auto-compact (85% / 850K on 1M ctx) |
+| `[memory].keep_recent_tokens` | `RGR_KEEP_RECENT_TOKENS` | `20000` | Verbatim recent tail token budget kept during compaction |
+| `[memory].retention_days` | `RGR_MEMORY_RETENTION_DAYS` | `3` | Daily log retention TTL (`.rgr/memory/daily/`) |
+| `[runtime].max_tool_rounds` | `RGR_MAX_TOOL_ROUNDS` | `0` | `0` = unlimited per-turn tool rounds |
+| `[runtime].eval_timeout_ms` | `RGR_EVAL_TIMEOUT_MS` | `30000` | Default `code_eval` sandbox timeout (ms) |
 
 ---
 

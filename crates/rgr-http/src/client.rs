@@ -344,12 +344,10 @@ fn build_multipart_form(
         let filename = hash_get_str(ctx, part_hash, "filename").and_then(Value::to_string_lossy);
         let content_type =
             hash_get_str(ctx, part_hash, "content_type").and_then(Value::to_string_lossy);
-        let data = hash_get_str(ctx, part_hash, "data")
-            .map(|v| {
-                v.as_bytes()
-                    .unwrap_or_else(|| ctx.value_to_string(v).into_bytes())
-            })
-            .unwrap_or_default();
+        let data = hash_get_str(ctx, part_hash, "data").map_or_default(|v| {
+            v.as_bytes()
+                .unwrap_or_else(|| ctx.value_to_string(v).into_bytes())
+        });
 
         let mut part = multipart::Part::bytes(data);
         if let Some(fname) = filename {

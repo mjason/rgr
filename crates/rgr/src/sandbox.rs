@@ -12,6 +12,7 @@
 //!   over a typed channel to the main Agent VM without blocking the event loop.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread;
@@ -29,7 +30,7 @@ use rgr_web::WebModule;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::agent_kernel;
+use crate::{agent_kernel, secrets};
 
 /// Embedded Ruby source for the host-side `Rgr::Sandbox` client API.
 pub(crate) const SANDBOX_RB_SOURCE: &str = include_str!("../mrblib/sandbox.rb");
@@ -272,6 +273,7 @@ fn boot_worker_vm(
     vm.mount(&ExecModule)?;
     vm.mount(&StoreModule::new(store))?;
     vm.mount(&WebModule)?;
+    vm.mount(&secrets::SecretsModule)?;
 
     let ctx = vm.ctx();
     let event_loop = rgr_rt::event_loop(ctx).ok_or_else(|| RuntimeError::Ruby {
@@ -320,6 +322,26 @@ fn boot_worker_vm(
     ctx.set_global(c"$__rgr_init_entry", Value::nil());
 
     Ok((vm, event_loop))
+}
+
+fn redact_eval_payload(raw_json: &str, rgr_dir: &Path) -> String {
+    let pairs = secrets::collect_redaction_pairs(rgr_dir);
+    if pairs.is_empty() {
+        return raw_json.to_owned();
+    }
+    if let Ok(mut val) = serde_json::from_str::<JsonValue>(raw_json)
+        && let Some(output) = val.get("output").and_then(JsonValue::as_str)
+    {
+        let redacted = secrets::redact_secrets(output, &pairs);
+        if redacted != output {
+            val["output"] = JsonValue::String(redacted);
+            if let Ok(encoded) = serde_json::to_string(&val) {
+                return encoded;
+            }
+        }
+        return raw_json.to_owned();
+    }
+    secrets::redact_secrets(raw_json, &pairs)
 }
 
 fn execute_worker_eval(
@@ -450,8 +472,9 @@ fn run_worker_thread(
                     if let Ok(mut g) = active_state.out_tx.lock() {
                         *g = Some(out_tx.clone());
                     }
-                    let res =
+                    let raw_res =
                         execute_worker_eval(&vm, &code, timeout_ms, &helper_names, tainted_bg);
+                    let res = redact_eval_payload(&raw_res, Path::new(&cfg.rgr_dir));
                     if let Ok(mut g) = active_state.out_tx.lock() {
                         *g = None;
                     }

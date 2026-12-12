@@ -8,6 +8,11 @@ module Rgr
     def self.entry_file: () -> String
     def self.rgr_dir: () -> String
     def self.env_file: () -> String
+    def self.config_file: () -> String
+    def self.global_config_dir: () -> String?
+    def self.global_env_file: () -> String?
+    def self.global_config_file: () -> String?
+    def self.load_toml: (String? path) -> Hash[String, untyped]
     def self.memory_dir: () -> String
     def self.daily_dir: () -> String
     def self.long_term_memory_file: () -> String

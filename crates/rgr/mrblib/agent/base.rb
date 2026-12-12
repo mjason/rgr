@@ -733,8 +733,8 @@ module Rgr
           emit_text(
             sid,
             session,
-            "DEEPSEEK_API_KEY is not configured in `#{Rgr::Agent.env_file}`.\n" \
-            "Set `DEEPSEEK_API_KEY=...` in `.rgr/.env` and restart (or run `/eval 1 + 1` or `/status`)."
+            "DEEPSEEK_API_KEY is not configured.\n" \
+            "Run `rgr secrets --global set DEEPSEEK_API_KEY sk-...` (or `rgr secrets unlock`, edit `.rgr/.secrets.unlocked`, then `rgr secrets lock`) and restart (or run `/eval 1 + 1` or `/status`)."
           )
           return "end_turn"
         end

@@ -1,0 +1,31 @@
+# rgr project configuration (non-sensitive; safe to commit to Git).
+# Store encrypted API keys in `.rgr/secrets.enc` (`rgr secrets unlock` / `rgr secrets set`)
+# or globally in `~/.config/rgr/secrets.enc` (`rgr secrets --global set DEEPSEEK_API_KEY ...`).
+#
+# Precedence (highest -> lowest):
+#   CLI flags > process ENV > .rgr/.env > .rgr/config.toml > ~/.config/rgr/.env > ~/.config/rgr/config.toml
+
+[web]
+# Auto-assigned 5-digit port (10000-49151) unique to this project.
+port = {{WEB_PORT}}
+# host = "127.0.0.1"
+# lan = false
+
+[model]
+# base_url = "https://api.deepseek.com"
+# name = "deepseek-flash"            # deepseek-flash | deepseek-v4-pro
+# thinking = "enabled"               # enabled | disabled
+# reasoning_effort = "high"          # low | high | max
+# max_tokens = 65536
+# temperature = 0.2                  # Only effective when thinking = "disabled"
+# context_window = 1000000
+
+[memory]
+# auto_compact = true                # Set false to disable auto-compact (manual /compact still works)
+# reserve_tokens = 150000            # Headroom reserved before auto-compact (85% / 850K on 1M ctx)
+# keep_recent_tokens = 20000         # Verbatim recent tail token budget kept during compaction
+# retention_days = 3
+
+[runtime]
+# max_tool_rounds = 0                # 0 = unlimited (set > 0 to enforce a hard per-turn cap)
+# eval_timeout_ms = 30000

@@ -34,6 +34,32 @@ module Rgr
         File.join(rgr_dir, ".env")
       end
 
+      def config_file
+        File.join(rgr_dir, "config.toml")
+      end
+
+      def global_config_dir
+        _global_config_dir
+      end
+
+      def global_env_file
+        dir = global_config_dir
+        dir ? File.join(dir, ".env") : nil
+      end
+
+      def global_config_file
+        dir = global_config_dir
+        dir ? File.join(dir, "config.toml") : nil
+      end
+
+      def load_toml(path)
+        return {} if path.nil? || path.to_s.empty?
+        raw = _load_toml_json(path.to_s)
+        return {} if raw.nil? || raw.empty?
+        parsed = JSON.parse(raw)
+        parsed.is_a?(Hash) ? parsed : {}
+      end
+
       def memory_dir
         File.join(rgr_dir, "memory")
       end
@@ -105,35 +131,47 @@ module Rgr
       end
     end
 
-    # Minimal `.env` loader (does not overwrite already-set ENV vars).
+    # `.env` bridge backed by the Rust host parser (single source of truth for
+    # both Rust CLI and embedded Ruby VM; never overwrites process ENV).
     module Dotenv
-      def self.load(path)
-        return {} unless File.exist?(path)
+      @injected_env = {}
 
-        loaded = {}
-        File.readlines(path, chomp: true).each do |raw|
-          line = raw.strip
-          next if line.empty? || line.start_with?("#")
-          line = line[7..-1].to_s.strip if line.start_with?("export ")
-          idx = line.index("=")
-          next unless idx && idx > 0
+      def self.parse(path)
+        return {} if path.nil? || path.to_s.empty?
+        raw = Rgr::Agent._load_dotenv_json(path.to_s)
+        return {} if raw.nil? || raw.empty?
+        parsed = JSON.parse(raw)
+        parsed.is_a?(Hash) ? parsed : {}
+      end
 
-          key = line[0, idx].strip
-          val = line[(idx + 1)..-1].to_s.strip
-          if (val.start_with?('"') && val.end_with?('"')) || (val.start_with?("'") && val.end_with?("'"))
-            val = val[1...-1].to_s
-          elsif (hash_idx = val.index(" #"))
-            val = val[0, hash_idx].rstrip
+      def self.apply_to_env(entries)
+        @injected_env ||= {}
+        entries.each do |key, val|
+          next if val.nil? || val.empty?
+          if ENV[key].nil? || ENV[key].empty?
+            ENV[key] = val
+            @injected_env[key] = val
           end
-
-          loaded[key] = val
-          ENV[key] = val if ENV[key].nil? || ENV[key].empty?
         end
-        loaded
+        entries
+      end
+
+      def self.load(path)
+        apply_to_env(parse(path))
+      end
+
+      def self.process_env(key)
+        raw = ENV[key]
+        return "" if raw.nil? || raw.empty?
+        @injected_env ||= {}
+        return "" if @injected_env[key] == raw
+        raw.strip
       end
     end
 
-    # DeepSeek V4 runtime configuration.
+    # DeepSeek V4 & runtime configuration.
+    # Precedence (highest -> lowest):
+    #   process ENV > .rgr/.env > .rgr/config.toml > ~/.config/rgr/.env > ~/.config/rgr/config.toml > defaults
     class Config
       DEFAULT_BASE_URL           = "https://api.deepseek.com"
       DEFAULT_MODEL              = "deepseek-flash"
@@ -158,34 +196,46 @@ module Rgr
         [[raw, 1024].max, max_reserve].min
       end
 
-      def initialize(env_path: Rgr::Agent.env_file)
-        Dotenv.load(env_path)
+      def initialize(
+        env_path: Rgr::Agent.env_file,
+        config_path: Rgr::Agent.config_file,
+        global_env_path: Rgr::Agent.global_env_file,
+        global_config_path: Rgr::Agent.global_config_file
+      )
+        @rgr_dir = config_path ? File.dirname(config_path) : Rgr::Agent.rgr_dir
+        @project_env = Dotenv.parse(env_path)
+        @global_env = Dotenv.parse(global_env_path)
+        Dotenv.apply_to_env(@project_env)
+        Dotenv.apply_to_env(@global_env)
 
-        @api_key = env_str("DEEPSEEK_API_KEY")
-        @base_url = env_str("DEEPSEEK_BASE_URL", DEFAULT_BASE_URL).sub(%r{/+\z}, "")
-        @model = env_str("DEEPSEEK_MODEL", DEFAULT_MODEL)
+        @project_toml = Rgr::Agent.load_toml(config_path)
+        @global_toml = Rgr::Agent.load_toml(global_config_path)
 
-        thinking = env_str("DEEPSEEK_THINKING").downcase
+        @api_key = resolve_secret("DEEPSEEK_API_KEY")
+        @base_url = resolve_str(["DEEPSEEK_BASE_URL"], "model", "base_url", DEFAULT_BASE_URL).sub(%r{/+\z}, "")
+        @model = resolve_str(["DEEPSEEK_MODEL"], "model", "name", DEFAULT_MODEL)
+
+        thinking = resolve_str(["DEEPSEEK_THINKING"], "model", "thinking", "").downcase
         @thinking = thinking.empty? ? nil : thinking
-        effort = env_str("DEEPSEEK_REASONING_EFFORT").downcase
+        effort = resolve_str(["DEEPSEEK_REASONING_EFFORT"], "model", "reasoning_effort", "").downcase
         @reasoning_effort = effort.empty? ? nil : effort
 
-        @max_tokens = env_int("DEEPSEEK_MAX_TOKENS", env_int("LLM_MAX_TOKENS", DEFAULT_MAX_TOKENS))
-        temp = env_str("DEEPSEEK_TEMPERATURE", env_str("LLM_TEMPERATURE"))
-        @temperature = temp.empty? ? nil : temp.to_f
+        @max_tokens = resolve_int(["DEEPSEEK_MAX_TOKENS", "LLM_MAX_TOKENS"], "model", "max_tokens", DEFAULT_MAX_TOKENS)
+        temp = resolve_raw(["DEEPSEEK_TEMPERATURE", "LLM_TEMPERATURE"], "model", "temperature")
+        @temperature = temp.nil? || temp.to_s.strip.empty? ? nil : temp.to_f
 
-        @context_window = env_int("DEEPSEEK_CONTEXT_WINDOW", env_int("LLM_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW))
-        @auto_compact = env_bool("RGR_AUTO_COMPACT", DEFAULT_AUTO_COMPACT)
+        @context_window = resolve_int(["DEEPSEEK_CONTEXT_WINDOW", "LLM_CONTEXT_WINDOW"], "model", "context_window", DEFAULT_CONTEXT_WINDOW)
+        @auto_compact = resolve_bool(["RGR_AUTO_COMPACT"], "memory", "auto_compact", DEFAULT_AUTO_COMPACT)
 
-        raw_reserve = env_int("RGR_RESERVE_TOKENS", DEFAULT_RESERVE_TOKENS)
+        raw_reserve = resolve_int(["RGR_RESERVE_TOKENS"], "memory", "reserve_tokens", DEFAULT_RESERVE_TOKENS)
         @reserve_tokens = self.class.clamp_reserve_tokens(raw_reserve, @context_window)
         @compact_tokens = [@context_window - @reserve_tokens, 1024].max
         @compact_ratio = @context_window > 0 ? (@compact_tokens.to_f / @context_window).round(4) : 0.85
 
-        @keep_recent_tokens = [env_int("RGR_KEEP_RECENT_TOKENS", DEFAULT_KEEP_RECENT_TOKENS), 512].max
-        @max_tool_rounds = env_int("RGR_MAX_TOOL_ROUNDS", 0) # 0 = unlimited
-        @eval_timeout_ms = env_int("RGR_EVAL_TIMEOUT_MS", 30_000)
-        @memory_retention_days = env_int("RGR_MEMORY_RETENTION_DAYS", 3)
+        @keep_recent_tokens = [resolve_int(["RGR_KEEP_RECENT_TOKENS"], "memory", "keep_recent_tokens", DEFAULT_KEEP_RECENT_TOKENS), 512].max
+        @max_tool_rounds = resolve_int(["RGR_MAX_TOOL_ROUNDS"], "runtime", "max_tool_rounds", 0) # 0 = unlimited
+        @eval_timeout_ms = resolve_int(["RGR_EVAL_TIMEOUT_MS"], "runtime", "eval_timeout_ms", 30_000)
+        @memory_retention_days = resolve_int(["RGR_MEMORY_RETENTION_DAYS"], "memory", "retention_days", 3)
       end
 
       def provider
@@ -198,20 +248,69 @@ module Rgr
 
       private
 
-      def env_str(name, fallback = "")
-        v = (ENV[name] || "").strip
-        v.empty? ? fallback : v
+      def resolve_secret(name)
+        v = Dotenv.process_env(name)
+        return v unless v.empty?
+        if defined?(Rgr::Secrets)
+          s = Rgr::Secrets.get(name, nil, rgr_dir: @rgr_dir)
+          return s.to_s.strip unless s.nil? || s.to_s.strip.empty?
+        end
+        v = (@project_env[name] || "").strip
+        return v unless v.empty?
+        (@global_env[name] || "").strip
       end
 
-      def env_int(name, fallback)
-        s = env_str(name)
+      def toml_lookup(tree, section, key)
+        return nil unless tree.is_a?(Hash)
+        sec = tree[section]
+        return nil unless sec.is_a?(Hash)
+        return nil unless sec.key?(key)
+        val = sec[key]
+        return nil if val.nil?
+        return nil if val.is_a?(String) && val.strip.empty?
+        val
+      end
+
+      def resolve_raw(env_names, section, key)
+        env_names.each do |name|
+          v = Dotenv.process_env(name)
+          return v unless v.empty?
+        end
+        env_names.each do |name|
+          v = (@project_env[name] || "").strip
+          return v unless v.empty?
+        end
+        v = toml_lookup(@project_toml, section, key)
+        return v unless v.nil?
+        env_names.each do |name|
+          v = (@global_env[name] || "").strip
+          return v unless v.empty?
+        end
+        toml_lookup(@global_toml, section, key)
+      end
+
+      def resolve_str(env_names, section, key, fallback = "")
+        v = resolve_raw(env_names, section, key)
+        return fallback if v.nil?
+        s = v.to_s.strip
+        s.empty? ? fallback : s
+      end
+
+      def resolve_int(env_names, section, key, fallback)
+        v = resolve_raw(env_names, section, key)
+        return fallback if v.nil?
+        return v if v.is_a?(Integer)
+        s = v.to_s.strip
         s.empty? ? fallback : s.to_i
       end
 
-      def env_bool(name, fallback)
-        s = env_str(name)
+      def resolve_bool(env_names, section, key, fallback)
+        v = resolve_raw(env_names, section, key)
+        return fallback if v.nil?
+        return v if v == true || v == false
+        s = v.to_s.strip.downcase
         return fallback if s.empty?
-        !%w[0 false no off].include?(s.downcase)
+        !%w[0 false no off].include?(s)
       end
     end
   end

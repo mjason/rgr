@@ -1,0 +1,19 @@
+# Managed by `rgr init` — keeps local plaintext secrets, keys, and runtime state out of Git.
+# Safe to commit: `config.toml`, `secrets.enc`, `agent.rb`, `concerns/`, `lib/`, `web/`.
+
+# Plaintext secrets & master key (NEVER commit)
+.secrets.unlocked
+master.key
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+# Local runtime state & databases
+.web_token
+rgr.db
+rgr.db-wal
+rgr.db-shm
+sessions/
+memory/daily/

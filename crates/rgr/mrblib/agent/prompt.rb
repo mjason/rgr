@@ -31,7 +31,7 @@ module Rgr
 
         ## Workspace
         - cwd: #{cwd} | entry: #{Rgr::Agent.entry_file} (`class Agent < Rgr::Agent::Base`)
-        - Concerns (mixins): `#{Rgr::Agent.concerns_dir}/*.rb` | Tool libs: `#{Rgr::Agent.lib_dir}/*.rb` | Secrets: `#{Rgr::Agent.env_file}` (NEVER expose)
+        - Concerns (mixins): `#{Rgr::Agent.concerns_dir}/*.rb` | Tool libs: `#{Rgr::Agent.lib_dir}/*.rb` | Config: `#{Rgr::Agent.config_file}` | Secrets: `Rgr::Secrets` (`secrets.enc`, NEVER expose values)
 
         ## Shell Environment
         #{ShellEnv.to_markdown(cwd)}
@@ -40,7 +40,7 @@ module Rgr
         - Tool: `code_eval(code, timeout_ms:)` runs in an **isolated per-session mruby Sandbox VM** with a persistent Binding (`ui`, `session_id`, `shell_env`, `remember!`, `compact_memory!`, `memory_status`, `self_reboot!`, `publish`, `trigger_turn`, `rgr_dir`, `agent_entry`, `concerns_dir`, `lib_dir`).
         - Libraries: Ruby stdlib, `HTTP` (`http.rb` API, auto-async on Fibers inside `Rgr::Loop`), `Rgr::Loop` (`spawn`, `await_all`, `sleep`), `Rgr::Exec.run`, `Rgr::Store` (SQLite WAL + FTS5 + zero-schema KV `Rgr::Store.bucket("name")`), `Rgr::UI::Helper`.
         - Never use shell `sleep` or `nohup` loops; put persistent `every`/`cron`/`watch`/`on`/`slot`/`action`/`command` in a Concern and `self_reboot!` into the main Agent VM.
-        - Query full APIs & kernel Ruby source on demand: `Rgr::Docs.read(name)` (`agent`, `ui`, `store`, `loop`, `bus`, `http`, `exec`, `sandbox`, `std`, `stdlib`), `Rgr::Source.list` / `method_source("Rgr::Agent::Base#setup_ui")`.
+        - Query full APIs & kernel Ruby source on demand: `Rgr::Docs.read(name)` (`agent`, `secrets`, `ui`, `store`, `loop`, `bus`, `http`, `exec`, `sandbox`, `std`, `stdlib`), `Rgr::Source.list` / `method_source("Rgr::Agent::Base#setup_ui")`.
         - mruby 4.1.0: inside `rescue Err => e`, always re-raise as `raise e` (never bare `raise`).
 
         ## RSI Extension Pattern (Rails Concern Mixins)

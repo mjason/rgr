@@ -206,12 +206,29 @@ fn read_until_response(reader: &mut BufReader<impl Read>, expected_id: u64) -> (
     }
 }
 
+const TEST_MASTER_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn extract_config_web_port(config_toml: &str) -> u16 {
+    config_toml
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("port = "))
+        .and_then(|raw| raw.trim().parse::<u16>().ok())
+        .expect("config.toml should contain `port = <u16>`")
+}
+
 #[test]
-fn rgr_init_creates_exactly_env_and_agent_and_respects_force() {
+fn rgr_init_creates_gitignore_config_secrets_and_agent_with_five_digit_port() {
     let tmp = unique_tmp_dir("rgr_init_test");
+    let tmp2 = unique_tmp_dir("rgr_init_test_second");
+    let global_dir = unique_tmp_dir("rgr_init_global");
     fs::create_dir_all(&tmp).expect("create tmp dir");
+    fs::create_dir_all(&tmp2).expect("create second tmp dir");
+    fs::create_dir_all(&global_dir).expect("create global dir");
 
     let out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
         .expect("run rgr init");
@@ -219,6 +236,10 @@ fn rgr_init_creates_exactly_env_and_agent_and_respects_force() {
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        global_dir.join("master.key").exists(),
+        "rgr init should auto-generate global master.key when missing"
     );
 
     let rgr_dir = tmp.join(".rgr");
@@ -232,33 +253,417 @@ fn rgr_init_creates_exactly_env_and_agent_and_respects_force() {
         })
         .collect();
     entries.sort();
-    assert_eq!(entries, vec![".env", "agent.rb"]);
+    assert_eq!(
+        entries,
+        vec![".gitignore", "agent.rb", "config.toml", "secrets.enc"]
+    );
 
-    // Non-destructive re-init preserves existing edits.
-    fs::write(rgr_dir.join(".env"), "CUSTOM=1\n").expect("write custom .env");
+    let enc_raw = fs::read_to_string(rgr_dir.join("secrets.enc")).expect("read secrets.enc");
+    assert!(
+        enc_raw.contains("rgr-secrets-v1:") && !enc_raw.contains("DEEPSEEK_API_KEY="),
+        "secrets.enc must be encrypted ciphertext"
+    );
+
+    let cfg_raw = fs::read_to_string(rgr_dir.join("config.toml")).expect("read config.toml");
+    let port1 = extract_config_web_port(&cfg_raw);
+    assert!(
+        (10_000..=49_151).contains(&port1),
+        "expected 5-digit port in 10000..=49151, got {port1}"
+    );
+
+    // Second distinct project gets a distinct 5-digit port.
+    let out_second = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args(["init", tmp2.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init on second project");
+    assert!(out_second.status.success());
+    let cfg_raw2 =
+        fs::read_to_string(tmp2.join(".rgr/config.toml")).expect("read second config.toml");
+    let port2 = extract_config_web_port(&cfg_raw2);
+    assert!(
+        (10_000..=49_151).contains(&port2),
+        "expected 5-digit port in 10000..=49151, got {port2}"
+    );
+    assert_ne!(port1, port2, "distinct projects should get distinct ports");
+
+    // Non-destructive re-init preserves existing edits to `config.toml` and `secrets.enc`.
+    fs::write(rgr_dir.join("config.toml"), "[web]\nport = 31337\n")
+        .expect("write custom config.toml");
+    let set_out = Command::new(rgr_bin())
+        .current_dir(&tmp)
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args(["secrets", "set", "CUSTOM_KEY", "custom-val-12345"])
+        .output()
+        .expect("set secret");
+    assert!(set_out.status.success());
+
     let out2 = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
         .expect("re-run rgr init");
     assert!(out2.status.success());
     assert_eq!(
-        fs::read_to_string(rgr_dir.join(".env")).expect("read .env"),
-        "CUSTOM=1\n"
+        fs::read_to_string(rgr_dir.join("config.toml")).expect("read config.toml"),
+        "[web]\nport = 31337\n"
     );
 
-    // `--force` overwrites with fresh template.
+    // `--force` overwrites with fresh templates.
     let out3 = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
         .args(["init", "--force", tmp.to_str().expect("utf8 path")])
         .output()
         .expect("re-run rgr init --force");
     assert!(out3.status.success());
+    let overwritten_port = extract_config_web_port(
+        &fs::read_to_string(rgr_dir.join("config.toml")).expect("read overwritten config.toml"),
+    );
     assert!(
-        fs::read_to_string(rgr_dir.join(".env"))
-            .expect("read overwritten .env")
-            .contains("DEEPSEEK_API_KEY=")
+        (10_000..=49_151).contains(&overwritten_port),
+        "expected 5-digit port after --force, got {overwritten_port}"
     );
 
     let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&tmp2);
+    let _ = fs::remove_dir_all(&global_dir);
+}
+
+#[test]
+fn global_config_fallback_and_toml_precedence_in_agent_config() {
+    let project = unique_tmp_dir("rgr_cfg_proj");
+    let global_dir = unique_tmp_dir("rgr_cfg_global");
+    fs::create_dir_all(&project).expect("create project dir");
+    fs::create_dir_all(&global_dir).expect("create global dir");
+
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args(["init", project.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    // Store shared API key in global encrypted `secrets.enc` and default tuning in global `config.toml`.
+    let set_global = Command::new(rgr_bin())
+        .current_dir(&project)
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args([
+            "secrets",
+            "--global",
+            "set",
+            "DEEPSEEK_API_KEY",
+            "sk-global-encrypted-key",
+        ])
+        .output()
+        .expect("set global secret");
+    assert!(
+        set_global.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&set_global.stderr)
+    );
+    fs::write(global_dir.join(".env"), "DEEPSEEK_MODEL=deepseek-v4-pro\n")
+        .expect("write global .env");
+    fs::write(
+        global_dir.join("config.toml"),
+        "[memory]\nreserve_tokens = 200000\n\n[runtime]\neval_timeout_ms = 45000\n",
+    )
+    .expect("write global config.toml");
+
+    // Project config.toml overrides global .env's model while API key comes from global `secrets.enc`.
+    let project_cfg = project.join(".rgr/config.toml");
+    let cfg_text = fs::read_to_string(&project_cfg)
+        .expect("read project config.toml")
+        .replace("# name = \"deepseek-flash\"", "name = \"deepseek-flash\"");
+    fs::write(&project_cfg, cfg_text).expect("update project config.toml");
+
+    let out = Command::new(rgr_bin())
+        .current_dir(&project)
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("DEEPSEEK_MODEL")
+        .env_remove("RGR_RESERVE_TOKENS")
+        .env_remove("RGR_EVAL_TIMEOUT_MS")
+        .args([
+            "-e",
+            "c = Rgr::Agent::Config.new; puts JSON.generate({ key: c.api_key, env_leaked: !ENV['DEEPSEEK_API_KEY'].nil?, model: c.model, reserve: c.reserve_tokens, timeout: c.eval_timeout_ms })",
+        ])
+        .output()
+        .expect("run rgr -e");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let payload: Value =
+        serde_json::from_slice(&out.stdout).expect("parse JSON output from Rgr::Agent::Config");
+    assert_eq!(payload["key"], "sk-global-encrypted-key");
+    assert_eq!(payload["env_leaked"], false);
+    assert_eq!(payload["model"], "deepseek-flash");
+    assert_eq!(payload["reserve"], 200_000);
+    assert_eq!(payload["timeout"], 45_000);
+
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&global_dir);
+}
+
+#[test]
+fn rgr_secrets_cli_mruby_guard_and_code_eval_redaction() {
+    let project = unique_tmp_dir("rgr_secrets_e2e");
+    let global_dir = unique_tmp_dir("rgr_secrets_global");
+    fs::create_dir_all(&project).expect("create project dir");
+    fs::create_dir_all(&global_dir).expect("create global dir");
+
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args(["init", project.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    // Set project secret via CLI, then unlock -> edit -> lock.
+    let set_out = Command::new(rgr_bin())
+        .current_dir(&project)
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args(["secrets", "set", "TUSHARE_TOKEN", "ts-secret-token-8888"])
+        .output()
+        .expect("rgr secrets set");
+    assert!(set_out.status.success());
+
+    let unlock_out = Command::new(rgr_bin())
+        .current_dir(&project)
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args(["secrets", "unlock"])
+        .output()
+        .expect("rgr secrets unlock");
+    assert!(unlock_out.status.success());
+    let unlocked_path = project.join(".rgr/.secrets.unlocked");
+    assert!(unlocked_path.exists());
+
+    verify_mruby_secrets_file_guard(&project, &global_dir);
+
+    // Lock re-encrypts `.secrets.unlocked` (including EXTRA_TOKEN) and removes plaintext file.
+    let lock_out = Command::new(rgr_bin())
+        .current_dir(&project)
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args(["secrets", "lock"])
+        .output()
+        .expect("rgr secrets lock");
+    assert!(lock_out.status.success());
+    assert!(!unlocked_path.exists());
+
+    // `rgr secrets list` shows key names only, never values.
+    let list_out = Command::new(rgr_bin())
+        .current_dir(&project)
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .args(["secrets", "list"])
+        .output()
+        .expect("rgr secrets list");
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_stdout.contains("TUSHARE_TOKEN"));
+    assert!(list_stdout.contains("EXTRA_TOKEN"));
+    assert!(!list_stdout.contains("ts-secret-token-8888"));
+    assert!(!list_stdout.contains("extra-secret-7777"));
+
+    verify_code_eval_secret_redaction(&project, &global_dir);
+
+    let _ = fs::remove_dir_all(&project);
+    let _ = fs::remove_dir_all(&global_dir);
+}
+
+fn verify_mruby_secrets_file_guard(project: &std::path::Path, global_dir: &std::path::Path) {
+    fs::write(project.join(".env"), "NORMAL_ENV=hello\n").expect("write normal .env");
+    let master_key_str = global_dir.join("master.key").to_string_lossy().into_owned();
+    let guard_script = format!(
+        r#"
+        blocked_unlocked_read = false
+        begin
+          File.read(".rgr/.secrets.unlocked")
+        rescue => e
+          blocked_unlocked_read = e.message.include?("blocked")
+        end
+
+        blocked_master_read = false
+        begin
+          File.read({master_key_str:?})
+        rescue => e
+          blocked_master_read = e.message.include?("blocked")
+        end
+
+        blocked_master_write = false
+        begin
+          File.open({master_key_str:?}, "w") {{ |f| f.write("oops") }}
+        rescue => e
+          blocked_master_write = e.message.include?("blocked")
+        end
+
+        # Write-only append to `.secrets.unlocked` is allowed.
+        File.open(".rgr/.secrets.unlocked", "a") {{ |f| f.write("EXTRA_TOKEN=extra-secret-7777\n") }}
+
+        # Even monkey-patching Rgr::Secrets._check_open cannot bypass the captured native guard.
+        Rgr::Secrets.define_singleton_method(:_check_open) {{ |*_args| nil }}
+        still_blocked_after_patch = false
+        begin
+          File.read({master_key_str:?})
+        rescue => e
+          still_blocked_after_patch = e.message.include?("blocked")
+        end
+
+        # Normal `.env` works normally as dotenv.
+        Rgr::Agent::Dotenv.load(".env")
+
+        puts JSON.generate({{
+          blocked_unlocked_read: blocked_unlocked_read,
+          blocked_master_read: blocked_master_read,
+          blocked_master_write: blocked_master_write,
+          still_blocked_after_patch: still_blocked_after_patch,
+          no_unwrapped_alias: !IO.respond_to?(:_rgr_unwrapped_sysopen),
+          normal_env: ENV["NORMAL_ENV"],
+          secret_keys: Rgr::Secrets.keys,
+          env_leaked: !ENV["TUSHARE_TOKEN"].nil?
+        }})
+        "#
+    );
+    let guard_out = Command::new(rgr_bin())
+        .current_dir(project)
+        .env("RGR_CONFIG_DIR", global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .env_remove("TUSHARE_TOKEN")
+        .args(["-e", &guard_script])
+        .output()
+        .expect("run mruby guard check");
+    assert!(
+        guard_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&guard_out.stderr)
+    );
+    let guard_json: Value = serde_json::from_slice(&guard_out.stdout).expect("parse guard JSON");
+    assert_eq!(guard_json["blocked_unlocked_read"], true);
+    assert_eq!(guard_json["blocked_master_read"], true);
+    assert_eq!(guard_json["blocked_master_write"], true);
+    assert_eq!(guard_json["still_blocked_after_patch"], true);
+    assert_eq!(guard_json["no_unwrapped_alias"], true);
+    assert_eq!(guard_json["normal_env"], "hello");
+    assert_eq!(guard_json["env_leaked"], false);
+    assert_eq!(guard_json["secret_keys"], json!(["TUSHARE_TOKEN"]));
+}
+
+fn verify_code_eval_secret_redaction(project: &std::path::Path, global_dir: &std::path::Path) {
+    let mut child = Command::new(rgr_bin())
+        .arg("--acp")
+        .current_dir(project)
+        .env("RGR_CONFIG_DIR", global_dir)
+        .env_remove("RGR_MASTER_KEY")
+        .env_remove("TUSHARE_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn acp child for redaction test");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    );
+    let (new_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "/eval puts \"tok=#{Rgr::Secrets['TUSHARE_TOKEN']} keys=#{Rgr::Secrets.keys.join(',')}\"" }]
+            }
+        }),
+    );
+    let (_, notes) = read_until_response(&mut stdout, 3);
+    let combined_text: String = notes
+        .iter()
+        .filter_map(|n| n["params"]["update"]["content"]["text"].as_str())
+        .collect();
+    assert!(
+        combined_text.contains("[REDACTED:TUSHARE_TOKEN]"),
+        "expected redacted token in /eval output, got: {combined_text}"
+    );
+    assert!(
+        !combined_text.contains("ts-secret-token-8888"),
+        "raw secret leaked in /eval output: {combined_text}"
+    );
+    assert!(combined_text.contains("EXTRA_TOKEN,TUSHARE_TOKEN"));
+
+    drop(stdin);
+    let _ = child.wait();
+}
+
+#[test]
+fn web_mode_reports_actionable_hint_when_configured_port_is_occupied() {
+    let project = unique_tmp_dir("rgr_busy_port");
+    fs::create_dir_all(&project).expect("create project dir");
+
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["init", project.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    let cfg_raw =
+        fs::read_to_string(project.join(".rgr/config.toml")).expect("read project config.toml");
+    let port = extract_config_web_port(&cfg_raw);
+
+    // Occupy the exact configured project port on 127.0.0.1.
+    let _blocker = TcpListener::bind(("127.0.0.1", port)).expect("occupy project port");
+
+    let out = Command::new(rgr_bin())
+        .current_dir(&project)
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .env_remove("RGR_WEB_HOST")
+        .env_remove("RGR_WEB_PORT")
+        .args(["web", "--no-open"])
+        .output()
+        .expect("run rgr web on occupied port");
+
+    assert!(
+        !out.status.success(),
+        "rgr web must fail when its configured port {port} is occupied"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&port.to_string())
+            && stderr.contains("rgr web -p")
+            && stderr.contains("config.toml"),
+        "expected actionable port conflict hint in stderr, got: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&project);
 }
 
 fn verify_shell_env_and_memory_compaction(
@@ -402,6 +807,7 @@ fn spawn_acp_child(tmp: &std::path::Path) -> std::process::Child {
     let mut cmd = Command::new(rgr_bin());
     cmd.arg("--acp")
         .current_dir(tmp)
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -429,6 +835,7 @@ fn rsi_agent_streams_deepseek_sse_runs_code_eval_and_rolls_back_broken_self_edit
     fs::create_dir_all(&tmp).expect("create tmp dir");
 
     let init_out = Command::new(rgr_bin())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
         .expect("run rgr init");
@@ -941,6 +1348,7 @@ fn rails_style_subclass_dsl_source_introspection_patch_isolation_and_cold_fallba
     fs::create_dir_all(&tmp).expect("create tmp dir");
 
     let init_out = Command::new(rgr_bin())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
         .expect("run rgr init");
@@ -1053,6 +1461,7 @@ fn sqlite_store_legacy_jsonl_import_fts5_search_and_session_delete() {
     fs::create_dir_all(&tmp).expect("create tmp dir");
 
     let init_out = Command::new(rgr_bin())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
         .expect("run rgr init");
@@ -1393,6 +1802,7 @@ fn pi_style_memory_subclass_dsl_cut_point_and_overflow_recovery() {
     let (mock_url, mock_handle) = spawn_mock_overflow_deepseek();
     let tmp = unique_tmp_dir("rgr_pi_memory_test");
     let init_out = Command::new(rgr_bin())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .arg("init")
         .arg(&tmp)
         .output()

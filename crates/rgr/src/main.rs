@@ -4,9 +4,11 @@
 //! interactive `irb`-style REPL (`irb` / `repl`), and ACP stdio server mode (`--acp`).
 
 mod agent_kernel;
+mod config;
 mod init;
 mod repl;
 mod sandbox;
+mod secrets;
 
 use std::env;
 use std::ffi::CString;
@@ -29,12 +31,13 @@ use rgr_std::{
 };
 use rgr_store::{STORE_RB_SOURCE, STORE_RBS, StoreHandle, StoreModule};
 use rgr_web::{
-    BrowserOpen, UI_HELPER_RB_SOURCE, WEB_RBS, WebModule, WebServerConfig, is_ssh_session,
-    maybe_open_browser, start_web_server,
+    BrowserOpen, UI_HELPER_RB_SOURCE, WEB_RBS, WebError, WebModule, WebServerConfig,
+    is_ssh_session, maybe_open_browser, start_web_server,
 };
 
 use crate::agent_kernel::AgentKernelModule;
 use crate::sandbox::SandboxModule;
+use crate::secrets::{SecretsCommand, SecretsModule, VaultScope};
 
 #[derive(Debug, Clone, Default)]
 struct RubyOpts {
@@ -66,6 +69,7 @@ enum Mode {
         dir: PathBuf,
         force: bool,
     },
+    Secrets(SecretsCommand),
     Web {
         agent_script: PathBuf,
         host: IpAddr,
@@ -137,55 +141,117 @@ fn parse_init_args(args: &mut impl Iterator<Item = String>) -> Result<Mode, Stri
     Ok(Mode::Init { dir, force })
 }
 
-fn read_rgr_env_var(env_path: &Path, name: &str) -> Option<String> {
-    if let Ok(val) = env::var(name)
-        && !val.trim().is_empty()
-    {
-        return Some(val.trim().to_owned());
-    }
-    let content = fs::read_to_string(env_path).ok()?;
-    for raw in content.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+fn parse_secrets_args(args: &mut impl Iterator<Item = String>) -> Result<Mode, String> {
+    let mut scope: Option<VaultScope> = None;
+    let mut force = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut end_of_opts = false;
+
+    for arg in args {
+        let expecting_set_value =
+            positional.first().map(String::as_str) == Some("set") && positional.len() == 2;
+        if end_of_opts || expecting_set_value {
+            positional.push(arg);
             continue;
         }
-        let line = line.strip_prefix("export ").map_or(line, str::trim);
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == name
-        {
-            let cleaned = v
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .split(" #")
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !cleaned.is_empty() {
-                return Some(cleaned.to_owned());
+        match arg.as_str() {
+            "--" => end_of_opts = true,
+            "-h" | "--help" => return Ok(Mode::Help),
+            "-g" | "--global" => scope = Some(VaultScope::Global),
+            "--project" => scope = Some(VaultScope::Project),
+            "-f" | "--force" => force = true,
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option `{s}` for `secrets`"));
             }
+            other => positional.push(other.to_owned()),
         }
     }
-    None
+
+    let Some(subcmd) = positional.first().map(String::as_str) else {
+        return Ok(Mode::Secrets(SecretsCommand::List { scope }));
+    };
+
+    match subcmd {
+        "list" | "ls" => {
+            if positional.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument `{}` for `rgr secrets list`",
+                    positional[1]
+                ));
+            }
+            Ok(Mode::Secrets(SecretsCommand::List { scope }))
+        }
+        "set" => {
+            let key = positional
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "usage: rgr secrets [--global] set <KEY> [VALUE]".to_owned())?;
+            let value = positional.get(2).cloned();
+            if positional.len() > 3 {
+                return Err("too many arguments for `rgr secrets set`".to_owned());
+            }
+            Ok(Mode::Secrets(SecretsCommand::Set {
+                scope: scope.unwrap_or(VaultScope::Project),
+                key,
+                value,
+            }))
+        }
+        "unset" | "rm" | "delete" => {
+            let key = positional
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "usage: rgr secrets [--global] unset <KEY>".to_owned())?;
+            if positional.len() > 2 {
+                return Err("too many arguments for `rgr secrets unset`".to_owned());
+            }
+            Ok(Mode::Secrets(SecretsCommand::Unset {
+                scope: scope.unwrap_or(VaultScope::Project),
+                key,
+            }))
+        }
+        "unlock" => {
+            if positional.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument `{}` for `rgr secrets unlock`",
+                    positional[1]
+                ));
+            }
+            Ok(Mode::Secrets(SecretsCommand::Unlock {
+                scope: scope.unwrap_or(VaultScope::Project),
+                force,
+            }))
+        }
+        "lock" => {
+            if positional.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument `{}` for `rgr secrets lock`",
+                    positional[1]
+                ));
+            }
+            Ok(Mode::Secrets(SecretsCommand::Lock {
+                scope: scope.unwrap_or(VaultScope::Project),
+            }))
+        }
+        "key" => {
+            if positional.len() > 1 {
+                return Err(format!(
+                    "unexpected extra argument `{}` for `rgr secrets key`",
+                    positional[1]
+                ));
+            }
+            Ok(Mode::Secrets(SecretsCommand::Key))
+        }
+        other => Err(format!(
+            "unknown `secrets` subcommand `{other}` (expected: list, set, unset, unlock, lock, key)"
+        )),
+    }
 }
 
-fn env_file_for_agent_script(agent_script: &Path) -> PathBuf {
+fn rgr_dir_for_agent_script(agent_script: &Path) -> PathBuf {
     agent_script
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from(".rgr/.env"), |dir| dir.join(".env"))
-}
-
-fn default_web_host(env_path: &Path) -> IpAddr {
-    read_rgr_env_var(env_path, "RGR_WEB_HOST")
-        .and_then(|raw| raw.parse::<IpAddr>().ok())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
-}
-
-fn default_web_port(env_path: &Path) -> u16 {
-    read_rgr_env_var(env_path, "RGR_WEB_PORT")
-        .and_then(|raw| raw.parse::<u16>().ok())
-        .unwrap_or(7878)
+        .map_or_else(|| PathBuf::from(".rgr"), Path::to_path_buf)
 }
 
 fn parse_web_args(args: &mut impl Iterator<Item = String>) -> Result<Mode, String> {
@@ -246,33 +312,35 @@ fn parse_web_args(args: &mut impl Iterator<Item = String>) -> Result<Mode, Strin
     }
 
     let resolved_script = agent_script.unwrap_or_else(default_agent_script);
-    let env_path = env_file_for_agent_script(&resolved_script);
+    let rgr_dir = rgr_dir_for_agent_script(&resolved_script);
+    let (resolved_host, resolved_port) = config::resolve_web_bind(&rgr_dir, host, port)?;
     Ok(Mode::Web {
         agent_script: resolved_script,
-        host: host.unwrap_or_else(|| default_web_host(&env_path)),
-        port: port.unwrap_or_else(|| default_web_port(&env_path)),
+        host: resolved_host,
+        port: resolved_port,
         rotate_token,
         browser_open,
     })
 }
 
-fn default_no_args_mode(config: &RuntimeConfig) -> Mode {
+fn default_no_args_mode(config: &RuntimeConfig) -> Result<Mode, String> {
     let rsi_agent = PathBuf::from(".rgr/agent.rb");
     if rsi_agent.exists() {
-        let env_path = env_file_for_agent_script(&rsi_agent);
-        return Mode::Web {
+        let rgr_dir = rgr_dir_for_agent_script(&rsi_agent);
+        let (host, port) = config::resolve_web_bind(&rgr_dir, None, None)?;
+        return Ok(Mode::Web {
             agent_script: rsi_agent,
-            host: default_web_host(&env_path),
-            port: default_web_port(&env_path),
+            host,
+            port,
             rotate_token: false,
             browser_open: BrowserOpen::Auto,
-        };
+        });
     }
-    Mode::File {
+    Ok(Mode::File {
         path: config.entry_script.clone(),
         acp_stdio: false,
         opts: RubyOpts::default(),
-    }
+    })
 }
 
 fn parse_args_from<I>(config: &RuntimeConfig, iter: I) -> Result<Mode, String>
@@ -281,7 +349,7 @@ where
 {
     let mut args = iter.into_iter().peekable();
     if args.peek().is_none() {
-        return Ok(default_no_args_mode(config));
+        return default_no_args_mode(config);
     }
 
     let mut opts = RubyOpts::default();
@@ -302,6 +370,7 @@ where
             "-h" | "--help" => return Ok(Mode::Help),
             "-v" | "--version" => return Ok(Mode::Version),
             "init" if is_first_subcmd => return parse_init_args(&mut args),
+            "secrets" if is_first_subcmd => return parse_secrets_args(&mut args),
             "web" | "--web" if is_first_subcmd => return parse_web_args(&mut args),
             "--acp" => acp_stdio = true,
             "irb" | "repl" | "--irb" | "--repl" if script_path.is_none() && snippets.is_empty() => {
@@ -372,7 +441,13 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  rgr                               Launch Web UI (when `.rgr/agent.rb` exists)");
-    println!("  rgr init [dir] [--force]          Initialize `.rgr/` with `.env` and `agent.rb`");
+    println!(
+        "  rgr init [dir] [--force]          Initialize `.rgr/` (`config.toml`, `secrets.enc`, `agent.rb`)"
+    );
+    println!("  rgr secrets [list|set|unset|unlock|lock|key] [--global]");
+    println!(
+        "                                    Manage encrypted secrets (`secrets.enc` + `master.key`)"
+    );
     println!("  rgr web [--lan] [--host IP] [-p PORT] [--no-open] [--agent-script P]");
     println!("                                    Start zero-build embedded Web UI + ACP Agent");
     println!("  rgr --acp [agent.rb]              Run as an ACP JSON-RPC 2.0 server over stdio");
@@ -456,6 +531,8 @@ fn boot_vm(
 
     register_builtin_docs_and_sources(vm.ctx()).map_err(|e| e.format_with_backtrace())?;
 
+    vm.mount(&SecretsModule)
+        .map_err(|e| e.format_with_backtrace())?;
     vm.mount(&AgentKernelModule)
         .map_err(|e| e.format_with_backtrace())?;
     vm.mount(&SandboxModule::new(bridge.clone(), store.clone()))
@@ -590,6 +667,19 @@ fn run_supervised(
     }
 }
 
+fn format_web_start_error(err: &WebError, config_path: &Path) -> String {
+    if let WebError::Bind { addr, source } = err
+        && source.kind() == io::ErrorKind::AddrInUse
+    {
+        return format!(
+            "{err}\nHint: port {} is already in use. Run with `rgr web -p <port>` or update `[web].port` in `{}`.",
+            addr.port(),
+            config_path.display()
+        );
+    }
+    err.to_string()
+}
+
 fn run_web_mode(
     agent_script: PathBuf,
     host: IpAddr,
@@ -604,17 +694,31 @@ fn run_web_mode(
         ));
     }
 
-    let rgr_dir = agent_script
-        .parent()
-        .map_or_else(|| PathBuf::from(".rgr"), Path::to_path_buf);
+    let rgr_dir = rgr_dir_for_agent_script(&agent_script);
+    let config_path = config::project_config_file(&rgr_dir);
     let web_dir = rgr_dir.join("web");
     let token_file = Some(rgr_dir.join(".web_token"));
 
     let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
     let default_opts = RubyOpts::default();
+    let agent_script_display = agent_script.display().to_string();
+
+    let rt = shared_tokio();
+    let server = rt
+        .block_on(start_web_server(
+            WebServerConfig {
+                host,
+                port,
+                web_dir,
+                token_file,
+                rotate_token,
+                browser_open,
+            },
+            client_ep.clone(),
+        ))
+        .map_err(|e| format_web_start_error(&e, &config_path))?;
 
     let agent_ep_for_thread = agent_ep.clone();
-    let agent_script_display = agent_script.display().to_string();
     let agent_handle = thread::Builder::new()
         .name("rgr-agent".to_owned())
         .spawn(move || {
@@ -629,50 +733,46 @@ fn run_web_mode(
                 &default_opts,
             )
         })
-        .map_err(|e| format!("failed to spawn agent thread: {e}"))?;
+        .map_err(|e| {
+            client_ep.close();
+            agent_ep.close();
+            format!("failed to spawn agent thread: {e}")
+        })?;
 
-    let rt = shared_tokio();
-    let web_res: Result<(), String> = rt.block_on(async {
-        let server = start_web_server(
-            WebServerConfig {
-                host,
-                port,
-                web_dir,
-                token_file,
-                rotate_token,
-                browser_open,
-            },
-            client_ep.clone(),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    let launch_url = server.launch_url();
+    println!("rgr {} Web UI ready", rgr_core::VERSION);
+    println!("  Agent:  {agent_script_display}");
+    println!("  Bind:   {}", server.addr());
+    println!("  Local:  {launch_url}");
+    let unlocked_path = secrets::secrets_unlocked_path(&rgr_dir);
+    if unlocked_path.exists() {
+        eprintln!(
+            "  Warn:   `{}` exists on disk; run `rgr secrets lock` when done editing",
+            unlocked_path.display()
+        );
+    }
+    if let Some(lan_url) = server.lan_launch_url() {
+        println!("  LAN:    {lan_url}");
+        println!("  Note:   LAN access enabled; keep the token URL private");
+    } else if !server.addr().ip().is_loopback() {
+        println!(
+            "  LAN:    http://<your-lan-ip>:{}/?token={}",
+            server.addr().port(),
+            server.token().as_str()
+        );
+    }
+    if is_ssh_session() && server.addr().ip().is_loopback() {
+        println!(
+            "  SSH:    detected remote session; forward port {} locally or pass `--lan`",
+            server.addr().port()
+        );
+    }
+    println!("  Stop:   Press Ctrl-C");
 
-        let launch_url = server.launch_url();
-        println!("rgr {} Web UI ready", rgr_core::VERSION);
-        println!("  Agent:  {agent_script_display}");
-        println!("  Bind:   {}", server.addr());
-        println!("  Local:  {launch_url}");
-        if let Some(lan_url) = server.lan_launch_url() {
-            println!("  LAN:    {lan_url}");
-            println!("  Note:   LAN access enabled; keep the token URL private");
-        } else if !server.addr().ip().is_loopback() {
-            println!(
-                "  LAN:    http://<your-lan-ip>:{}/?token={}",
-                server.addr().port(),
-                server.token().as_str()
-            );
-        }
-        if is_ssh_session() && server.addr().ip().is_loopback() {
-            println!(
-                "  SSH:    detected remote session; forward port {} locally or pass `--lan`",
-                server.addr().port()
-            );
-        }
-        println!("  Stop:   Press Ctrl-C");
-
-        maybe_open_browser(&launch_url, browser_open);
-        server.wait_until_ctrl_c().await.map_err(|e| e.to_string())
-    });
+    maybe_open_browser(&launch_url, browser_open);
+    let web_res: Result<(), String> = rt
+        .block_on(server.wait_until_ctrl_c())
+        .map_err(|e| e.to_string());
 
     client_ep.close();
     agent_ep.close();
@@ -699,6 +799,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Mode::Init { dir, force } => init::run_init(&dir, force),
+        Mode::Secrets(cmd) => secrets::run_cli(cmd),
         Mode::Web {
             agent_script,
             host,

@@ -21,6 +21,7 @@
 - **`pi` 风格缓存友好记忆系统** — 历史记录保持纯 append-only 以吃满 DeepSeek 99%+ 前缀 KV Cache，仅在超过 `context_window - reserve_tokens`（1M 窗口默认 85% / 850K）时自动压缩，按 `keep_recent_tokens`（默认 20K）从尾部保留原文且绝不拆散工具调用配对；支持 API 超限自动压缩重试、手工 `/compact [聚焦说明]`，并可通过继承 `Rgr::Agent::Memory` 自由定制。
 - **内嵌 SQLite 引擎（`rgr-store`）** — 单文件 `.rgr/rgr.db`（WAL 模式），内置 FTS5 全文检索（`/search`）、会话持久化与删除，以及面向 Agent 工具的零建表 KV Bucket（`Rgr::Store.bucket("name")`）。
 - **异步 Pub/Sub + Cron + 定时器（`rgr-rt`）** — 基于共享 Tokio 的非阻塞 Fiber 事件循环，支持 `set_timeout` / `set_interval`、5 字段 `cron`、通配符 `Rgr::Bus` 发布订阅及 `wreq` 驱动的异步 `http.rb` 客户端。
+- **Rails 风格加密密钥库与多项目端口隔离** — `rgr init` 自动生成 `.rgr/.gitignore`、带专属 5 位数空闲端口（`10000–49151`）的 `.rgr/config.toml` 以及 `XChaCha20-Poly1305` 加密的 `.rgr/secrets.enc`（由 `~/.config/rgr/master.key` 加密，支持多机分发）。通过 `rgr secrets unlock`/`lock`/`set`/`list`（支持 `--global`）管理密钥；Ruby 侧通过 `Rgr::Secrets` 读取且绝不污染 OS 进程 `ENV`，mruby 禁止读取 `master.key` 与 `.secrets.unlocked`，`code_eval` 输出自动将密钥脱敏为 `[REDACTED:KEY]`。
 - **独立 Ruby CLI 与 `irb` REPL** — 同时可直接作为单文件 mruby 4.1.0 运行时使用（`rgr script.rb`、`rgr -e '...'`、`rgr irb`、`rgr --acp`）。
 
 ---
@@ -38,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh 
 指定版本或安装路径：
 
 ```sh
-RGR_VERSION=v0.1.0 RGR_INSTALL_DIR="$HOME/.local/bin" \
+RGR_VERSION=v0.2.0 RGR_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh | sh
 ```
 
@@ -83,29 +84,36 @@ cargo build --release -p rgr
 ## 快速开始
 
 ```bash
-# 1. 在项目目录初始化 `.rgr/`（生成 `.rgr/.env` 与 `.rgr/agent.rb`）
+# 1. 在项目目录初始化 `.rgr/`
+#    自动生成 `.rgr/.gitignore`、`.rgr/config.toml`（专属 5 位数端口 10000-49151）、
+#    `.rgr/secrets.enc`（XChaCha20-Poly1305 加密）与 `.rgr/agent.rb`
 cd /path/to/your-project
 rgr init
 
-# 2. 在 `.rgr/.env` 填入 DeepSeek API Key
-#    DEEPSEEK_API_KEY=sk-...
-#    DEEPSEEK_MODEL=deepseek-flash   # 或 deepseek-v4-pro（均为 1M 上下文）
+# 2. 在全局加密密钥库一次性配置 DeepSeek API Key：
+rgr secrets --global set DEEPSEEK_API_KEY sk-...
 
-# 3. 启动内嵌 Web UI（桌面环境会自动打开浏览器）
+#    或使用 Rails 风格 unlock -> 编辑器修改 -> lock 编辑项目密钥：
+rgr secrets unlock     # 解密到 `.rgr/.secrets.unlocked`（0600，已自动 gitignore）
+rgr secrets lock       # 重新加密回 `.rgr/secrets.enc` 并覆零删除明文
+
+# 3. 启动内嵌 Web UI（自动使用该项目分配的 5 位数端口）
 rgr
 
-# 可选：局域网共享访问
-rgr web --lan -p 7878
+# 可选：局域网共享访问或临时覆盖端口
+rgr web --lan
+rgr web -p 24817
 ```
 
 ### 其他 CLI 用法
 
 ```bash
-rgr web [--lan] [--host IP] [-p PORT] [--no-open]   # 启动 Web UI + Agent
-rgr --acp [agent.rb]                                # 以 ACP JSON-RPC 2.0 (stdio) 模式运行
-rgr script.rb [args...]                             # 使用内嵌 mruby 4.1.0 执行 Ruby 脚本
-rgr -e 'puts Rgr.version'                           # 执行单行 Ruby 代码
-rgr irb                                             # 启动支持多行的交互式 Ruby REPL
+rgr secrets [list|set|unset|unlock|lock|key] [--global]  # Rails 风格加密密钥管理
+rgr web [--lan] [--host IP] [-p PORT] [--no-open]        # 启动 Web UI + Agent
+rgr --acp [agent.rb]                                     # 以 ACP JSON-RPC 2.0 (stdio) 模式运行
+rgr script.rb [args...]                                  # 使用内嵌 mruby 4.1.0 执行 Ruby 脚本
+rgr -e 'puts Rgr.version'                                # 执行单行 Ruby 代码
+rgr irb                                                  # 启动支持多行的交互式 Ruby REPL
 ```
 
 ---
@@ -207,21 +215,33 @@ export function register(ui) {
 
 ---
 
-## 常用环境变量（`.rgr/.env`）
+## 配置体系与 Rails 风格加密密钥库
 
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `DEEPSEEK_API_KEY` | *（必填）* | DeepSeek API Key |
-| `DEEPSEEK_MODEL` | `deepseek-flash` | `deepseek-flash` 或 `deepseek-v4-pro`（均为 1M 上下文） |
-| `DEEPSEEK_THINKING` | `enabled` | `enabled` 或 `disabled` |
-| `DEEPSEEK_REASONING_EFFORT` | `high` | `low`、`high` 或 `max` |
-| `DEEPSEEK_MAX_TOKENS` | `65536` | 单轮输出上限（含思考与正文） |
-| `DEEPSEEK_CONTEXT_WINDOW` | `1000000` | 模型上下文窗口大小 |
-| `RGR_AUTO_COMPACT` | `true` | 是否开启 `pi` 风格自动压缩（设为 `false` 仅保留手工 `/compact`） |
-| `RGR_RESERVE_TOKENS` | `150000` | 触发自动压缩前预留余量（1M 窗口默认 85% / 850K 触发） |
-| `RGR_KEEP_RECENT_TOKENS` | `20000` | 压缩时从尾部保留的原文 token 预算 |
-| `RGR_MEMORY_RETENTION_DAYS` | `3` | 每日日志 `.rgr/memory/daily/` 保留天数 |
-| `RGR_WEB_HOST` / `RGR_WEB_PORT` | `127.0.0.1` / `7878` | Web UI 默认监听地址与端口 |
+`rgr init` 将非敏感项目配置（`.rgr/config.toml`）与 Rails 风格加密密钥库（`.rgr/secrets.enc`）分离，自动生成 `.rgr/.gitignore`，并按项目路径稳定哈希 + 本地空闲探测自动分配一个 **5 位数专属端口（`10000–49151`）**，多项目并行互不冲突。
+
+- **加密密钥库（`secrets.enc` + `master.key`）**：采用 `XChaCha20-Poly1305` 认证加密。`.rgr/secrets.enc` 可安全提交 Git，跨机器只需分发 `~/.config/rgr/master.key`（或配置环境变量 `RGR_MASTER_KEY`）。
+- **防泄漏 Ruby API（`Rgr::Secrets`）**：密钥**绝不注入 OS 进程 `ENV`**，在 Ruby 中通过 `Rgr::Secrets.keys`、`Rgr::Secrets.key?(name)`、`Rgr::Secrets[name]`、`Rgr::Secrets.set(k, v)` 访问。mruby `IO.sysopen` 拦截读取 `master.key` 与 `.secrets.unlocked`，且 `code_eval` 返回给大模型前会自动将已加载密钥脱敏为 `[REDACTED:KEY]`。
+- **普通 `.env`**：保持标准 Dotenv 语义（可选，用于常规环境变量并正常写入 `ENV`）。
+
+**配置优先级（由高到低）：**
+`CLI 参数` → `进程环境变量` → `.rgr/.env` → `.rgr/config.toml` → `~/.config/rgr/.env` → `~/.config/rgr/config.toml` → 内置默认值（可用 `RGR_CONFIG_DIR` 自定义全局目录；Windows 默认 `%APPDATA%\rgr`）。
+
+| 配置项（`config.toml`） | 环境变量 / Secrets 覆盖 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| *（加密密钥库）* | `rgr secrets set DEEPSEEK_API_KEY` | *（必填）* | DeepSeek API Key（存放在全局或项目 `secrets.enc`） |
+| `[web].port` | `RGR_WEB_PORT` | 自动 `10000–49151` | 项目专属 Web UI 端口（未配置时回退 `7878`） |
+| `[web].host` / `[web].lan` | `RGR_WEB_HOST` | `127.0.0.1` / `false` | Web UI 监听地址（`lan = true` 监听 `0.0.0.0`） |
+| `[model].name` | `DEEPSEEK_MODEL` | `deepseek-flash` | `deepseek-flash` 或 `deepseek-v4-pro`（均为 1M 上下文） |
+| `[model].thinking` | `DEEPSEEK_THINKING` | `enabled` | `enabled` 或 `disabled` |
+| `[model].reasoning_effort` | `DEEPSEEK_REASONING_EFFORT` | `high` | `low`、`high` 或 `max` |
+| `[model].max_tokens` | `DEEPSEEK_MAX_TOKENS` | `65536` | 单轮输出上限（含思考与正文） |
+| `[model].context_window` | `DEEPSEEK_CONTEXT_WINDOW` | `1000000` | 模型上下文窗口大小 |
+| `[memory].auto_compact` | `RGR_AUTO_COMPACT` | `true` | 是否开启 `pi` 风格自动压缩（设为 `false` 仅保留手工 `/compact`） |
+| `[memory].reserve_tokens` | `RGR_RESERVE_TOKENS` | `150000` | 触发自动压缩前预留余量（1M 窗口默认 85% / 850K 触发） |
+| `[memory].keep_recent_tokens` | `RGR_KEEP_RECENT_TOKENS` | `20000` | 压缩时从尾部保留的原文 token 预算 |
+| `[memory].retention_days` | `RGR_MEMORY_RETENTION_DAYS` | `3` | 每日日志 `.rgr/memory/daily/` 保留天数 |
+| `[runtime].max_tool_rounds` | `RGR_MAX_TOOL_ROUNDS` | `0` | 单轮工具调用上限（`0` = 不限制） |
+| `[runtime].eval_timeout_ms` | `RGR_EVAL_TIMEOUT_MS` | `30000` | `code_eval` 沙箱默认超时（毫秒） |
 
 ---
 

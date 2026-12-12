@@ -12,3 +12,5 @@
 .rgr/rgr.db
 .rgr/rgr.db-wal
 .rgr/rgr.db-shm
+
+/.rgr
