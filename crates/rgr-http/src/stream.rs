@@ -1,4 +1,4 @@
-//! Streaming HTTP response body backed by `wreq::Response::bytes_stream()`.
+//! Streaming HTTP response body backed by `reqwest::Response::bytes_stream()`.
 //!
 //! Wrapped in an mruby `RData` object (`Rgr::Http::Native::Stream`) so GC
 //! automatically drops and cancels unread streams when no longer referenced.
@@ -10,9 +10,9 @@ use futures_util::{Stream, StreamExt};
 use rgr_mruby::{Context, ModuleHandle, Value, args, drop_boxed_data, sys};
 use rgr_rt::shared_tokio;
 
-use crate::error::{HttpErrorKind, raise_http_error};
+use crate::error::{HttpErrorKind, format_reqwest_error, raise_http_error};
 
-type BoxedByteStream = Pin<Box<dyn Stream<Item = wreq::Result<Bytes>> + Send + 'static>>;
+type BoxedByteStream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send + 'static>>;
 
 pub(crate) struct NativeStream {
     stream: Option<BoxedByteStream>,
@@ -79,8 +79,8 @@ impl NativeStream {
                     return Ok(Some(chunk.to_vec()));
                 }
                 Some(Err(err)) => {
-                    let kind = HttpErrorKind::from_wreq(&err);
-                    let msg = err.to_string();
+                    let kind = HttpErrorKind::from_reqwest(&err);
+                    let msg = format_reqwest_error(&err);
                     self.close();
                     return Err((kind, msg));
                 }
@@ -122,7 +122,10 @@ impl NativeStream {
         self.closed = true;
         match res {
             Ok(()) => Ok(out),
-            Err(err) => Err((HttpErrorKind::from_wreq(&err), err.to_string())),
+            Err(err) => Err((
+                HttpErrorKind::from_reqwest(&err),
+                format_reqwest_error(&err),
+            )),
         }
     }
 

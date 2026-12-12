@@ -1,29 +1,36 @@
-//! Native `wreq::Client` wrapper supporting both synchronous streaming
+//! Native `reqwest::Client` wrapper supporting both synchronous streaming
 //! requests and non-blocking `rgr-rt` event-loop requests.
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, Method, Proxy, RequestBuilder, Version, redirect};
 use rgr_mruby::{Context, ModuleHandle, Value, args, drop_boxed_data, sys};
 use rgr_rt::{HostEvent, shared_tokio};
 use rgr_std::mrb_to_json;
-use wreq::header::{HeaderMap, HeaderName, HeaderValue};
-use wreq::{Client, Method, Proxy, RequestBuilder, Version, multipart, redirect};
 
-use crate::error::{HttpErrorKind, raise_http_error};
+use crate::error::{HttpErrorKind, format_reqwest_error, raise_http_error};
 use crate::stream::{NativeStream, STREAM_DATA_TYPE};
 
 static DEFAULT_CLIENT: OnceLock<Client> = OnceLock::new();
 
-fn default_wreq_client() -> Result<Client, (HttpErrorKind, String)> {
+fn default_reqwest_client() -> Result<Client, (HttpErrorKind, String)> {
     if let Some(client) = DEFAULT_CLIENT.get() {
         return Ok(client.clone());
     }
+    let _guard = shared_tokio().enter();
     let client = Client::builder()
         .redirect(redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
         .build()
-        .map_err(|e| (HttpErrorKind::from_wreq(&e), e.to_string()))?;
+        .map_err(|e| (HttpErrorKind::from_reqwest(&e), format_reqwest_error(&e)))?;
     let _ = DEFAULT_CLIENT.set(client.clone());
     Ok(client)
 }
@@ -91,10 +98,15 @@ impl ClientConfig {
 
     fn build_client(&self) -> Result<Client, (HttpErrorKind, String)> {
         if self.is_default() {
-            return default_wreq_client();
+            return default_reqwest_client();
         }
 
-        let mut builder = Client::builder();
+        let mut builder = Client::builder()
+            .pool_idle_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(30))
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .http2_keep_alive_timeout(Duration::from_secs(10));
 
         builder = match self.redirect {
             RedirectMode::Limited(max_hops) => {
@@ -113,7 +125,7 @@ impl ClientConfig {
             builder = builder.read_timeout(d);
         }
         if self.tls == TlsVerification::Insecure {
-            builder = builder.tls_cert_verification(false);
+            builder = builder.danger_accept_invalid_certs(true);
         }
         if !self.auto_decompress {
             builder = builder.no_gzip().no_deflate().no_brotli().no_zstd();
@@ -138,13 +150,14 @@ impl ClientConfig {
             builder = builder.proxy(proxy);
         }
 
+        let _guard = shared_tokio().enter();
         builder
             .build()
-            .map_err(|e| (HttpErrorKind::from_wreq(&e), e.to_string()))
+            .map_err(|e| (HttpErrorKind::from_reqwest(&e), format_reqwest_error(&e)))
     }
 }
 
-/// Persistent `wreq::Client` handle exposed to Ruby (`Rgr::Http::Native::Client`).
+/// Persistent `reqwest::Client` handle exposed to Ruby (`Rgr::Http::Native::Client`).
 pub(crate) struct NativeClient {
     client: Option<Client>,
 }
@@ -280,6 +293,7 @@ fn apply_body(
     ctx: Context,
     mut req: RequestBuilder,
     spec: Value,
+    header_map: &mut HeaderMap,
 ) -> Result<RequestBuilder, (HttpErrorKind, String)> {
     let body_kind = hash_get_str(ctx, spec, "body_kind")
         .and_then(Value::to_string_lossy)
@@ -310,7 +324,10 @@ fn apply_body(
         }
         "multipart" => {
             if let Some(parts_val) = hash_get_str(ctx, spec, "body") {
-                req = req.multipart(build_multipart_form(ctx, parts_val)?);
+                let (content_type, body_bytes) = build_multipart_body(ctx, parts_val)?;
+                // Replace any caller-supplied Content-Type so we never emit duplicate headers.
+                header_map.insert(CONTENT_TYPE, content_type);
+                req = req.body(body_bytes);
             }
         }
         other => {
@@ -321,49 +338,154 @@ fn apply_body(
         }
     }
 
-    Ok(req)
+    Ok(req.headers(std::mem::take(header_map)))
 }
 
-fn build_multipart_form(
+static MULTIPART_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<HeaderValue>,
+    data: Vec<u8>,
+}
+
+fn escape_multipart_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("%22"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn pick_non_colliding_boundary(parts: &[MultipartPart]) -> String {
+    loop {
+        let seq = MULTIPART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let candidate = format!("----RgrFormBoundary{nanos:016x}{seq:04x}");
+        let needle = candidate.as_bytes();
+        let collides = parts
+            .iter()
+            .any(|p| p.data.windows(needle.len()).any(|w| w == needle));
+        if !collides {
+            return candidate;
+        }
+    }
+}
+
+fn serialize_multipart_parts(
+    parts: &[MultipartPart],
+) -> Result<(HeaderValue, Vec<u8>), (HttpErrorKind, String)> {
+    let boundary = pick_non_colliding_boundary(parts);
+    let ct_header = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}"))
+        .map_err(|e| {
+            (
+                HttpErrorKind::Request,
+                format!("invalid multipart boundary header: {e}"),
+            )
+        })?;
+
+    let b_bytes = boundary.as_bytes();
+    let total_len: usize = parts
+        .iter()
+        .map(|p| {
+            let fname_len = p.filename.as_ref().map_or(0, |f| 13 + f.len());
+            let ct_len = p
+                .content_type
+                .as_ref()
+                .map_or(0, |ct| 16 + ct.as_bytes().len());
+            2 + b_bytes.len() + 43 + p.name.len() + fname_len + ct_len + 4 + p.data.len() + 2
+        })
+        .sum::<usize>()
+        + 2
+        + b_bytes.len()
+        + 4;
+
+    let mut buf = Vec::with_capacity(total_len);
+    for p in parts {
+        buf.extend_from_slice(b"--");
+        buf.extend_from_slice(b_bytes);
+        buf.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
+        buf.extend_from_slice(p.name.as_bytes());
+        buf.push(b'"');
+        if let Some(ref fname) = p.filename {
+            buf.extend_from_slice(b"; filename=\"");
+            buf.extend_from_slice(fname.as_bytes());
+            buf.push(b'"');
+        }
+        buf.extend_from_slice(b"\r\n");
+        if let Some(ref valid_ct) = p.content_type {
+            buf.extend_from_slice(b"Content-Type: ");
+            buf.extend_from_slice(valid_ct.as_bytes());
+            buf.extend_from_slice(b"\r\n");
+        }
+        buf.extend_from_slice(b"\r\n");
+        buf.extend_from_slice(&p.data);
+        buf.extend_from_slice(b"\r\n");
+    }
+    buf.extend_from_slice(b"--");
+    buf.extend_from_slice(b_bytes);
+    buf.extend_from_slice(b"--\r\n");
+
+    Ok((ct_header, buf))
+}
+
+/// Serialize multipart/form-data into a single replayable byte buffer with an exact
+/// `Content-Length`. A buffered body allows Hyper's connection pool to cleanly retry
+/// on stale idle sockets and avoids streaming-body `SendRequest` failures.
+fn build_multipart_body(
     ctx: Context,
     parts_val: Value,
-) -> Result<multipart::Form, (HttpErrorKind, String)> {
+) -> Result<(HeaderValue, Vec<u8>), (HttpErrorKind, String)> {
     if !parts_val.is_array() {
         return Err((
             HttpErrorKind::Request,
             "multipart body must be an Array of parts".to_owned(),
         ));
     }
-    let mut form = multipart::Form::new();
+
     let len = ctx.array_len(parts_val);
+    let mut parts = Vec::with_capacity(len);
     for i in 0..len {
         let part_hash = ctx.array_get(parts_val, i);
-        let name = hash_get_str(ctx, part_hash, "name")
+        let name = escape_multipart_param(
+            &hash_get_str(ctx, part_hash, "name")
+                .and_then(Value::to_string_lossy)
+                .unwrap_or_default(),
+        );
+        let filename = hash_get_str(ctx, part_hash, "filename")
             .and_then(Value::to_string_lossy)
-            .unwrap_or_default();
-        let filename = hash_get_str(ctx, part_hash, "filename").and_then(Value::to_string_lossy);
+            .map(|f| escape_multipart_param(&f));
         let content_type =
-            hash_get_str(ctx, part_hash, "content_type").and_then(Value::to_string_lossy);
+            match hash_get_str(ctx, part_hash, "content_type").and_then(Value::to_string_lossy) {
+                Some(ct) => Some(HeaderValue::from_str(&ct).map_err(|e| {
+                    (
+                        HttpErrorKind::Request,
+                        format!("invalid multipart content_type `{ct}`: {e}"),
+                    )
+                })?),
+                None => None,
+            };
         let data = hash_get_str(ctx, part_hash, "data").map_or_default(|v| {
             v.as_bytes()
                 .unwrap_or_else(|| ctx.value_to_string(v).into_bytes())
         });
-
-        let mut part = multipart::Part::bytes(data);
-        if let Some(fname) = filename {
-            part = part.file_name(fname);
-        }
-        if let Some(ct) = content_type {
-            part = part.mime_str(&ct).map_err(|e| {
-                (
-                    HttpErrorKind::Request,
-                    format!("invalid multipart content_type `{ct}`: {e}"),
-                )
-            })?;
-        }
-        form = form.part(name, part);
+        parts.push(MultipartPart {
+            name,
+            filename,
+            content_type,
+            data,
+        });
     }
-    Ok(form)
+
+    serialize_multipart_parts(&parts)
 }
 
 fn build_request(
@@ -394,9 +516,9 @@ fn build_request(
 
     let mut req = client.request(method, &uri);
 
+    let mut header_map = HeaderMap::new();
     if let Some(headers_val) = hash_get_str(ctx, spec, "headers") {
         let pairs = parse_pairs(ctx, headers_val);
-        let mut header_map = HeaderMap::new();
         for (k, v) in pairs {
             let name = HeaderName::from_bytes(k.as_bytes()).map_err(|e| {
                 (
@@ -412,7 +534,6 @@ fn build_request(
             })?;
             header_map.append(name, value);
         }
-        req = req.headers(header_map);
     }
 
     if let Some(query_val) = hash_get_str(ctx, spec, "query") {
@@ -425,11 +546,8 @@ fn build_request(
     if let Some(v) = hash_get_str(ctx, spec, "timeout") {
         req = req.timeout(parse_duration(v, "timeout")?);
     }
-    if let Some(v) = hash_get_str(ctx, spec, "read_timeout") {
-        req = req.read_timeout(parse_duration(v, "read_timeout")?);
-    }
 
-    apply_body(ctx, req, spec)
+    apply_body(ctx, req, spec, &mut header_map)
 }
 
 pub(crate) fn execute_request_with_client(
@@ -440,14 +558,14 @@ pub(crate) fn execute_request_with_client(
     let req = build_request(ctx, client, spec)?;
 
     let response = shared_tokio()
-        .block_on(req.send())
-        .map_err(|e| (HttpErrorKind::from_wreq(&e), e.to_string()))?;
+        .block_on(async move { req.send().await })
+        .map_err(|e| (HttpErrorKind::from_reqwest(&e), format_reqwest_error(&e)))?;
 
     let status = response.status();
     let status_code = i64::from(status.as_u16());
     let reason = status.canonical_reason().unwrap_or("");
     let version = version_str(response.version());
-    let final_uri = response.uri().to_string();
+    let final_uri = response.url().as_str().to_owned();
 
     let headers_ary = ctx.new_array(response.headers().len());
     for (k, v) in response.headers() {
@@ -509,8 +627,8 @@ pub(crate) fn spawn_request_with_client(
             Err(err) => {
                 handle.finish_with(HostEvent::HttpError {
                     task_id: tid,
-                    error_kind: HttpErrorKind::from_wreq(&err).as_str(),
-                    message: err.to_string(),
+                    error_kind: HttpErrorKind::from_reqwest(&err).as_str(),
+                    message: format_reqwest_error(&err),
                 });
                 return;
             }
@@ -528,7 +646,7 @@ pub(crate) fn spawn_request_with_client(
             status: i64::from(status.as_u16()),
             reason: status.canonical_reason().unwrap_or("").to_owned(),
             version: version_str(response.version()).to_owned(),
-            uri: response.uri().to_string(),
+            uri: response.url().as_str().to_owned(),
             headers,
         }) {
             return;
@@ -556,8 +674,8 @@ pub(crate) fn spawn_request_with_client(
                 Some(Err(err)) => {
                     handle.finish_with(HostEvent::HttpError {
                         task_id: tid,
-                        error_kind: HttpErrorKind::from_wreq(&err).as_str(),
-                        message: err.to_string(),
+                        error_kind: HttpErrorKind::from_reqwest(&err).as_str(),
+                        message: format_reqwest_error(&err),
                     });
                     return;
                 }
@@ -582,7 +700,10 @@ fn one_shot_request_impl(ctx: Context) -> Result<Value, (HttpErrorKind, String)>
             "Native.request expects a spec Hash".to_owned(),
         )
     })?;
-    let cfg = parse_client_config(ctx, spec)?;
+    let mut cfg = parse_client_config(ctx, spec)?;
+    // Global per-request `timeout` is applied directly on `RequestBuilder` in `build_request`,
+    // so one-shot calls with only a global timeout can reuse `DEFAULT_CLIENT` and its pool.
+    cfg.timeout = None;
     let client = cfg.build_client()?;
     execute_request_with_client(ctx, &client, spec)
 }
@@ -607,7 +728,8 @@ fn one_shot_request_async_impl(ctx: Context) -> Result<Value, (HttpErrorKind, St
             "Native.request_async expects a spec Hash".to_owned(),
         )
     })?;
-    let cfg = parse_client_config(ctx, spec)?;
+    let mut cfg = parse_client_config(ctx, spec)?;
+    cfg.timeout = None;
     let client = cfg.build_client()?;
     spawn_request_with_client(ctx, &client, spec)
 }
@@ -761,4 +883,48 @@ unsafe extern "C" fn client_is_closed(
             .is_none_or(|c| c.client.is_none())
     };
     Value::bool(closed).into_raw()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multipart_serialization_escapes_params_and_preserves_binary_bytes() {
+        assert_eq!(escape_multipart_param("a\"b\r\nc"), "a%22b%0D%0Ac");
+
+        let parts = vec![
+            MultipartPart {
+                name: escape_multipart_param("purpose"),
+                filename: None,
+                content_type: None,
+                data: b"user_data".to_vec(),
+            },
+            MultipartPart {
+                name: escape_multipart_param("file"),
+                filename: Some(escape_multipart_param("a\"b.png")),
+                content_type: Some(HeaderValue::from_static("image/png")),
+                data: vec![0x89, b'P', b'N', b'G', 0x00, 0xFF],
+            },
+        ];
+
+        let (ct, body) = serialize_multipart_parts(&parts).expect("serialize multipart");
+        let ct_str = ct.to_str().expect("ct utf-8");
+        let boundary = ct_str
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("multipart boundary prefix");
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(body_str.starts_with(&format!("--{boundary}\r\n")));
+        assert!(body_str.ends_with(&format!("--{boundary}--\r\n")));
+        assert!(body_str.contains("name=\"purpose\"\r\n\r\nuser_data\r\n"));
+        assert!(
+            body_str.contains(
+                "name=\"file\"; filename=\"a%22b.png\"\r\nContent-Type: image/png\r\n\r\n"
+            )
+        );
+        assert!(
+            body.windows(6)
+                .any(|w| w == [0x89, b'P', b'N', b'G', 0x00, 0xFF])
+        );
+    }
 }

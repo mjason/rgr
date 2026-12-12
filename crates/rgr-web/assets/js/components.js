@@ -388,6 +388,7 @@ export class RgrMessage extends RgrElement {
     this._traceSummaryEl = null;
     this._traceStatusEl = null;
     this._traceBodyEl = null;
+    this._pendingEl = null;
     this._lastStepPreview = "";
     this._finalized = false;
     this._isReplay = false;
@@ -474,6 +475,30 @@ export class RgrMessage extends RgrElement {
       this._blocksEl = h("div", { class: "rgr-assistant-blocks" });
       this._actionsEl = h("div", { class: "rgr-msg-actions" });
       this.replaceChildren(this._blocksEl, this._actionsEl);
+    }
+  }
+
+  setPending(label = "Thinking…") {
+    this.initAssistant();
+    if (!this._pendingEl) {
+      this._pendingLabelEl = h("span", { class: "rgr-pending-label" }, label);
+      this._pendingEl = h(
+        "div",
+        { class: "rgr-pending-row" },
+        h("span", { class: "rgr-trace-dot", "data-status": "in_progress" }),
+        this._pendingLabelEl,
+      );
+      this._blocksEl.appendChild(this._pendingEl);
+    } else if (this._pendingLabelEl) {
+      this._pendingLabelEl.textContent = label;
+    }
+  }
+
+  _clearPending() {
+    if (this._pendingEl) {
+      this._pendingEl.remove();
+      this._pendingEl = null;
+      this._pendingLabelEl = null;
     }
   }
 
@@ -571,6 +596,7 @@ export class RgrMessage extends RgrElement {
 
   appendThought(chunk) {
     this.initAssistant();
+    this._clearPending();
     if (!this._traceStartedAt) this._traceStartedAt = Date.now();
     this._activeText = null;
 
@@ -598,6 +624,7 @@ export class RgrMessage extends RgrElement {
 
   appendText(chunk) {
     this.initAssistant();
+    this._clearPending();
     if (this._activeThought) {
       this._activeThought.finish(this._isReplay);
       this._activeThought = null;
@@ -615,6 +642,7 @@ export class RgrMessage extends RgrElement {
 
   upsertToolCall({ toolCallId, title, kind, status, rawInput, rawOutput }) {
     this.initAssistant();
+    this._clearPending();
     if (!this._traceStartedAt) this._traceStartedAt = Date.now();
     if (this._activeThought) {
       this._activeThought.finish(this._isReplay);
@@ -651,6 +679,7 @@ export class RgrMessage extends RgrElement {
 
   appendUiCard(html) {
     this.initAssistant();
+    this._clearPending();
     this._activeText = null;
     const card = document.createElement("rgr-ui-card");
     this._blocksEl.appendChild(card);
@@ -659,6 +688,7 @@ export class RgrMessage extends RgrElement {
 
   appendCompaction(summary) {
     this.initAssistant();
+    this._clearPending();
     this._activeText = null;
     const row = document.createElement("rgr-compaction-row");
     row.textContent = summary || "Context compacted";
@@ -668,6 +698,11 @@ export class RgrMessage extends RgrElement {
   finalize(isReplay = false) {
     const replay = isReplay || this._isReplay;
     this._finalized = true;
+    this._clearPending();
+    if (this._blocksEl && this._blocksEl.childElementCount === 0) {
+      this.remove();
+      return;
+    }
     if (this._activeThought) {
       this._activeThought.finish(replay);
       this._activeThought = null;
@@ -898,7 +933,7 @@ export class RgrComposer extends RgrElement {
           method: "POST",
           credentials: "same-origin",
           headers: {
-            "X-File-Name": encodeURIComponent(file.name || "upload"),
+            "X-File-Name": encodeURIComponent(file.name || item.name || "upload"),
             "Content-Type": file.type || "application/octet-stream",
           },
           body: file,

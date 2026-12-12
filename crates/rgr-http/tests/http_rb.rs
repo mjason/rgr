@@ -222,12 +222,22 @@ fn supports_full_http_rb_features() {
         data3 = res3.parse
         raise "bad form body: #{{data3['body']}}" unless data3["body"] == "a=1&b=two"
 
-        # 4. POST multipart FormData
+        # 4. POST multipart FormData (replaces any caller Content-Type and rejects CRLF injection)
         part = HTTP::FormData::Part.new("file-bytes", filename: "note.txt", content_type: "text/plain")
-        res4 = HTTP.post("#{{base}}/upload", form: {{ title: "doc", file: part }})
+        res4 = HTTP.headers("Content-Type" => "text/plain").post("#{{base}}/upload", form: {{ title: "doc", file: part }})
         data4 = res4.parse
-        raise "expected multipart ct" unless data4["headers"]["content-type"].include?("multipart/form-data")
+        ct4 = data4["headers"]["content-type"]
+        raise "expected single multipart ct, got #{{ct4.inspect}}" unless ct4.start_with?("multipart/form-data; boundary=") && !ct4.include?(",")
         raise "expected file content" unless data4["body"].include?("file-bytes") && data4["body"].include?("note.txt")
+
+        bad_part = HTTP::FormData::Part.new("x", filename: "x.txt", content_type: "text/plain\r\nX-Evil: 1")
+        crlf_rejected = false
+        begin
+          HTTP.post("#{{base}}/upload", form: {{ file: bad_part }})
+        rescue HTTP::RequestError
+          crlf_rejected = true
+        end
+        raise "expected CRLF content_type to be rejected" unless crlf_rejected
 
         # 5. Redirects: off by default, on with .follow, TooManyRedirectsError on loop
         r_no_follow = HTTP.get("#{{base}}/redirect")

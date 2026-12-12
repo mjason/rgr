@@ -1664,6 +1664,20 @@ rgr-composer {
   flex: none;
 }
 
+.rgr-pending-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-l1);
+  background: var(--bg-card-subtle);
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  line-height: 18px;
+  align-self: flex-start;
+}
+
 .rgr-effort-pill[data-effort="off"] {
   opacity: 0.72;
 }

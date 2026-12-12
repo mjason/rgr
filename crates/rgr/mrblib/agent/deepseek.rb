@@ -77,6 +77,8 @@ module Rgr
       # Upload a local file to `POST /files` and return its `file_id` (cached by SHA-256 + purpose).
       # Returns `nil` when Files API is unsupported/disabled, file exceeds limits, or upload fails.
       def upload_file(path, purpose: :auto, filename: nil, mime: nil, async: true, cancel: nil)
+        started_at = Time.now
+        raw = nil
         return nil unless supports_files_api?
         return nil unless path && File.file?(path)
 
@@ -125,13 +127,33 @@ module Rgr
         }
 
         url = "#{@config.base_url}/files"
-        client = HTTP.headers("Authorization" => "Bearer #{@config.api_key}")
-        resp =
-          if async
-            client.post_async(url, form: form, cancel: cancel)
-          else
-            client.post(url, form: form, sync: true)
+        is_doc = resolved_purpose == "rich_layout_recognition" || resolved_purpose == "text_recognition"
+        upload_timeout = is_doc ? 120 : 45
+
+        resp = nil
+        2.times do |attempt|
+          client = HTTP
+            .timeout(connect: 15, global: upload_timeout)
+            .headers(
+              "Authorization" => "Bearer #{@config.api_key}",
+              "User-Agent" => "rgr/#{Rgr::VERSION}"
+            )
+          begin
+            resp =
+              if async
+                client.post_async(url, form: form, cancel: cancel)
+              else
+                client.post(url, form: form, sync: true)
+              end
+            break
+          rescue Rgr::Loop::CancelledError => e
+            raise e
+          rescue HTTP::RequestError, HTTP::ConnectionError => e
+            raise e if attempt >= 1
+            elapsed = (Time.now - started_at).round(2)
+            Rgr.log("Files API upload transient error (#{raw.bytesize}B, #{elapsed}s, retrying): #{e.class}: #{e.message}")
           end
+        end
 
         if [404, 405, 501].include?(resp.code)
           @files_api_disabled = true
@@ -161,7 +183,9 @@ module Rgr
       rescue Rgr::Loop::CancelledError => e
         raise e
       rescue StandardError => e
-        Rgr.log("Files API upload error: #{e.class}: #{e.message}")
+        elapsed = (Time.now - started_at).round(2)
+        size_hint = raw ? "#{raw.bytesize}B, " : ""
+        Rgr.log("Files API upload error (#{size_hint}#{elapsed}s): #{e.class}: #{e.message}")
         nil
       end
 

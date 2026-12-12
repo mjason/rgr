@@ -1,9 +1,9 @@
 # frozen_string_literal: true
 #
-# Full http.rb-compatible client library for mruby, backed by Rust `wreq`.
+# Full http.rb-compatible client library for mruby, backed by Rust `reqwest`.
 
 module HTTP
-  VERSION = "5.2.0-rgr-wreq"
+  VERSION = "5.2.0-rgr-reqwest"
 
   # ---------- Exception Hierarchy ----------
 
@@ -582,11 +582,6 @@ module HTTP
     def content_length
       val = @headers[Headers::CONTENT_LENGTH]
       val ? val.to_i : nil
-    end
-
-    def chunked?
-      te = @headers[Headers::TRANSFER_ENCODING]
-      te ? te.to_s.downcase.include?("chunked") : false
     end
 
     def chunked?

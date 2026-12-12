@@ -1,4 +1,4 @@
-# RBS type signatures for `rgr-http` (`HTTP` — full http.rb client backed by Rust `wreq`).
+# RBS type signatures for `rgr-http` (`HTTP` — full http.rb client backed by Rust `reqwest`).
 
 module HTTP
   VERSION: String

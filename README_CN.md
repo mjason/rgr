@@ -20,7 +20,7 @@
 - **OS 原生文件监听与全自动 HMR** — 基于托管在共享 Tokio 上的进程级单例 `FsWatchHub`（Linux `inotify` / macOS `FSEvents` / Windows `ReadDirectoryChangesW`，空闲零轮询、全进程最多 1 条 OS 线程）。修改 `.rgr/web/plugins/*.js` 或 `custom.css` 自动热更新浏览器，同时通过 `Rgr::Loop.watch` 与 `watch` DSL 暴露给 Ruby。
 - **`pi` 风格缓存友好记忆系统** — 历史记录保持纯 append-only 以吃满 DeepSeek 99%+ 前缀 KV Cache，仅在超过 `context_window - reserve_tokens`（1M 窗口默认 85% / 850K）时自动压缩，按 `keep_recent_tokens`（默认 20K）从尾部保留原文且绝不拆散工具调用配对；支持 API 超限自动压缩重试、手工 `/compact [聚焦说明]`，并可通过继承 `Rgr::Agent::Memory` 自由定制。
 - **内嵌 SQLite 引擎（`rgr-store`）** — 单文件 `.rgr/rgr.db`（WAL 模式），内置 FTS5 全文检索（`/search`）、会话持久化与删除，以及面向 Agent 工具的零建表 KV Bucket（`Rgr::Store.bucket("name")`）。
-- **异步 Pub/Sub + Cron + 定时器（`rgr-rt`）** — 基于共享 Tokio 的非阻塞 Fiber 事件循环，支持 `set_timeout` / `set_interval`、5 字段 `cron`、通配符 `Rgr::Bus` 发布订阅及 `wreq` 驱动的异步 `http.rb` 客户端。
+- **异步 Pub/Sub + Cron + 定时器（`rgr-rt`）** — 基于共享 Tokio 的非阻塞 Fiber 事件循环，支持 `set_timeout` / `set_interval`、5 字段 `cron`、通配符 `Rgr::Bus` 发布订阅及 `reqwest` + `rustls` 驱动的异步 `http.rb` 客户端。
 - **Rails 风格加密密钥库与多项目端口隔离** — `rgr init` 自动生成 `.rgr/.gitignore`、带专属 5 位数空闲端口（`10000–49151`）的 `.rgr/config.toml` 以及 `XChaCha20-Poly1305` 加密的 `.rgr/secrets.enc`（由 `~/.config/rgr/master.key` 加密，支持多机分发）。通过 `rgr secrets unlock`/`lock`/`set`/`list`（支持 `--global`）管理密钥；Ruby 侧通过 `Rgr::Secrets` 读取且绝不污染 OS 进程 `ENV`，mruby 禁止读取 `master.key` 与 `.secrets.unlocked`，`code_eval` 输出自动将密钥脱敏为 `[REDACTED:KEY]`。
 - **独立 Ruby CLI 与 `irb` REPL** — 同时可直接作为单文件 mruby 4.1.0 运行时使用（`rgr script.rb`、`rgr -e '...'`、`rgr irb`、`rgr --acp`）。
 
@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh 
 指定版本或安装路径：
 
 ```sh
-RGR_VERSION=v0.2.5 RGR_INSTALL_DIR="$HOME/.local/bin" \
+RGR_VERSION=v0.2.8 RGR_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh | sh
 ```
 
@@ -203,7 +203,7 @@ export function register(ui) {
 │  ├── rgr-acp    JSON-RPC 2.0 ACP 内存双工 / stdio 桥接      │
 │  ├── rgr-rt     Fiber 事件循环 + Cron + Bus + FsWatchHub    │
 │  ├── rgr-store  内嵌 SQLite（WAL + FTS5 + KV Buckets）      │
-│  ├── rgr-http   基于 wreq 的异步/同步 `http.rb` 客户端      │
+│  ├── rgr-http   基于 reqwest 的异步/同步 `http.rb` 客户端   │
 │  ├── rgr-exec   异步/同步子进程与进程组回收                 │
 │  ├── rgr-std    JSON、require_relative、Rgr::Docs、标准库   │
 │  └── rgr-mruby / rgr-mruby-sys  极简安全 FFI + C mruby 4.1  │

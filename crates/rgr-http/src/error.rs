@@ -1,7 +1,32 @@
-//! Mapping Rust / `wreq` errors to `http.rb` Ruby exception classes safely
+//! Mapping Rust / `reqwest` errors to `http.rb` Ruby exception classes safely
 //! across the mruby `longjmp` boundary.
 
+use std::error::Error as _;
+
 use rgr_mruby::{Context, ModuleHandle};
+
+/// Format a `reqwest::Error` together with its full underlying `source()` chain so
+/// transport diagnostics (e.g. HTTP/2 stream resets, broken pipes, TLS EOFs) are
+/// never hidden behind generic `error sending request` messages.
+#[must_use]
+pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut msg = err.to_string();
+    let mut current = err.source();
+    let mut depth = 0;
+    while let Some(src) = current {
+        depth += 1;
+        if depth > 6 {
+            break;
+        }
+        let s = src.to_string();
+        if !s.is_empty() && !msg.contains(&s) {
+            msg.push_str(": ");
+            msg.push_str(&s);
+        }
+        current = src.source();
+    }
+    msg
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum HttpErrorKind {
@@ -31,7 +56,7 @@ impl HttpErrorKind {
         }
     }
 
-    pub(crate) fn from_wreq(err: &wreq::Error) -> Self {
+    pub(crate) fn from_reqwest(err: &reqwest::Error) -> Self {
         if err.is_redirect() {
             Self::TooManyRedirects
         } else if err.is_timeout() {
@@ -42,7 +67,7 @@ impl HttpErrorKind {
             } else {
                 Self::Timeout
             }
-        } else if err.is_connect() || err.is_dns() || err.is_tls() || err.is_connection_reset() {
+        } else if err.is_connect() {
             Self::Connection
         } else if err.is_builder() || err.is_request() {
             Self::Request

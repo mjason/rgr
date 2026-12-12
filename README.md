@@ -20,7 +20,7 @@
 - **OS-Native File Watching & Automatic HMR** — Powered by a single process-wide Tokio-managed `FsWatchHub` (`inotify` / `FSEvents` / `ReadDirectoryChangesW`, zero idle polling). Editing `.rgr/web/plugins/*.js` or `custom.css` hot-reloads connected browsers automatically, and the same OS watcher is exposed to Ruby via `Rgr::Loop.watch` & the `watch` DSL.
 - **`pi`-Style KV-Cache-Friendly Memory** — Append-only history preserves DeepSeek's 99%+ prefix KV Cache until `context_window - reserve_tokens` (default 85% / 850K on 1M context), keeps a verbatim `keep_recent_tokens` (20K) tail without splitting tool call pairs, auto-recovers from API context-overflow errors, supports manual `/compact [instruction]`, and is customizable by subclassing `Rgr::Agent::Memory`.
 - **Embedded SQLite Store (`rgr-store`)** — Single `.rgr/rgr.db` in WAL mode with full-text search (FTS5 `/search`), session persistence & deletion, and zero-schema KV buckets (`Rgr::Store.bucket("name")`) for your agent's tools.
-- **Async Pub/Sub + Cron + Timers (`rgr-rt`)** — Non-blocking Fibers over shared Tokio with JS-style `set_timeout`/`set_interval`, 5-field `cron`, wildcard `Rgr::Bus` Pub/Sub, and `http.rb`-compatible async HTTP/SSE (`wreq`).
+- **Async Pub/Sub + Cron + Timers (`rgr-rt`)** — Non-blocking Fibers over shared Tokio with JS-style `set_timeout`/`set_interval`, 5-field `cron`, wildcard `Rgr::Bus` Pub/Sub, and `http.rb`-compatible async HTTP/SSE (`reqwest` + `rustls`).
 - **Rails-Style Encrypted Secrets & Multi-Project Config** — `rgr init` generates `.rgr/.gitignore`, `.rgr/config.toml` with a deterministic 5-digit Web UI port (`10000–49151`), and `XChaCha20-Poly1305` encrypted `.rgr/secrets.enc` backed by `~/.config/rgr/master.key`. Manage keys via `rgr secrets unlock`/`lock`/`set`/`list` (`--global` supported); Ruby accesses secrets via `Rgr::Secrets` without polluting OS `ENV`, mruby blocks reading `master.key` and `.secrets.unlocked`, and `code_eval` auto-redacts loaded secrets to `[REDACTED:KEY]`.
 - **Standalone Ruby CLI & `irb` REPL** — Also works as a single-binary mruby 4.1.0 runtime (`rgr script.rb`, `rgr -e '...'`, `rgr irb`, `rgr --acp`).
 
@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh 
 Pin a specific version or install directory:
 
 ```sh
-RGR_VERSION=v0.2.7 RGR_INSTALL_DIR="$HOME/.local/bin" \
+RGR_VERSION=v0.2.8 RGR_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh | sh
 ```
 
@@ -203,7 +203,7 @@ Browser (Web Components + Turbo Streams + Plugin HMR)
 │  ├── rgr-acp    JSON-RPC 2.0 ACP duplex / stdio bridge      │
 │  ├── rgr-rt     Fiber EventLoop + Cron + Bus + FsWatchHub   │
 │  ├── rgr-store  Embedded SQLite (WAL + FTS5 + KV buckets)   │
-│  ├── rgr-http   wreq-backed async/sync `http.rb` client     │
+│  ├── rgr-http   reqwest-backed async/sync `http.rb` client  │
 │  ├── rgr-exec   Async/sync subprocesses + process-group kill│
 │  ├── rgr-std    JSON, require_relative, Rgr::Docs, stdlib   │
 │  └── rgr-mruby / rgr-mruby-sys  Safe FFI + C mruby 4.1.0    │

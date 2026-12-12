@@ -1197,6 +1197,10 @@ class RgrApp extends RgrElement {
     }
 
     store.streaming.value = true;
+    this.ensureAssistantMessage().setPending(
+      atts.length > 0 ? "Preparing attachments & thinking…" : "Thinking…",
+    );
+    this.scrollToBottom();
     try {
       await acp.call("session/prompt", {
         sessionId: sid,

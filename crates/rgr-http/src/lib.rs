@@ -1,4 +1,4 @@
-//! Full `http.rb`-compatible HTTP client for embedded mruby, powered by `wreq`.
+//! Full `http.rb`-compatible HTTP client for embedded mruby, powered by `reqwest`.
 //!
 //! Supports both synchronous streaming (`HTTP.get` / `resp.body.each`) and
 //! non-blocking Fiber event-loop requests (`HTTP.get_async` / `HTTP::AsyncResponse`)
@@ -21,7 +21,7 @@ pub const HTTP_RB_SOURCE: &str = include_str!("../mrblib/http.rb");
 /// RBS signature text for `rgr-http`.
 pub const HTTP_RBS: &str = include_str!("../sig/http.rbs");
 
-/// Rust host module mounting `wreq`-backed `http.rb` into an embedded mruby VM.
+/// Rust host module mounting `reqwest`-backed `http.rb` into an embedded mruby VM.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HttpModule;
 
