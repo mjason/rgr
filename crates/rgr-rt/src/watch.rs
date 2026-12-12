@@ -905,12 +905,22 @@ mod tests {
                 .expect("stream B")
                 .expect("event B");
 
+            let canon_first = fs::canonicalize(&dir_a).unwrap_or_else(|_| dir_a.clone());
+            let canon_second = fs::canonicalize(&dir_b).unwrap_or_else(|_| dir_b.clone());
             assert!(
-                ev_a.paths.iter().all(|p| p.ends_with("only_a.txt")),
+                ev_a.paths.iter().any(|p| p.ends_with("only_a.txt"))
+                    && ev_a
+                        .paths
+                        .iter()
+                        .all(|p| p.starts_with(&canon_first) || p.starts_with(&dir_a)),
                 "watcher A should only see dir A: {ev_a:?}"
             );
             assert!(
-                ev_b.paths.iter().all(|p| p.ends_with("only_b.txt")),
+                ev_b.paths.iter().any(|p| p.ends_with("only_b.txt"))
+                    && ev_b
+                        .paths
+                        .iter()
+                        .all(|p| p.starts_with(&canon_second) || p.starts_with(&dir_b)),
                 "watcher B should only see dir B: {ev_b:?}"
             );
         });

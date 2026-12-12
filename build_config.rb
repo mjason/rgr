@@ -5,6 +5,14 @@
 #
 # Add upstream or third-party C mrbgems here using `conf.gem`.
 
+# On Windows (RubyInstaller/MSYS2), Ruby prepends `msys64/usr/bin` to ENV["PATH"]
+# at boot, which shadows MSVC `link.exe` with GNU coreutils `link.exe`.
+# Re-prepend MSVC's bin directory when VCToolsInstallDir is set.
+if ENV["VCToolsInstallDir"] && !ENV["VCToolsInstallDir"].empty?
+  msvc_bin = File.join(ENV["VCToolsInstallDir"], "bin", "Hostx64", "x64").tr("/", "\\")
+  ENV["PATH"] = "#{msvc_bin};#{ENV['PATH']}" if File.directory?(msvc_bin)
+end
+
 MRuby::Build.new do |conf|
   conf.toolchain
 
