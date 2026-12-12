@@ -375,6 +375,22 @@ async fn web_server_lan_mode_allows_same_host_origin_and_blocks_cross_site() {
     agent_task.await.expect("agent task exited");
 }
 
+async fn recv_ws_json(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    label: &str,
+) -> serde_json::Value {
+    let text = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .unwrap_or_else(|_| panic!("{label}: timeout waiting for WS frame"))
+        .unwrap_or_else(|| panic!("{label}: WS stream ended"))
+        .unwrap_or_else(|e| panic!("{label}: WS error: {e}"))
+        .into_text()
+        .unwrap_or_else(|e| panic!("{label}: non-text frame: {e}"));
+    serde_json::from_str(&text).expect("valid JSON")
+}
+
 #[tokio::test]
 async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
     let base_tmp = std::env::temp_dir().join(format!(
@@ -413,19 +429,20 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
         .await
         .expect("connect WS");
 
+    // Ensure the upgraded WS handler has registered with `AcpHub` before mutating files.
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.into(),
+    ))
+    .await
+    .expect("send initialize over WS");
+    let _init_ack = recv_ws_json(&mut ws, "initialize ack").await;
+
     // 1. Creating `<web_dir>/plugins/demo_chart.js` from scratch triggers OS-native HMR broadcast
     std::fs::create_dir_all(&plugins_dir).expect("create web/plugins dir on the fly");
     let plugin_file = plugins_dir.join("demo_chart.js");
     std::fs::write(&plugin_file, "export function register() {}\n").expect("write plugin v1");
 
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-        .await
-        .expect("watcher should broadcast within 3s")
-        .expect("ws frame")
-        .expect("ws ok")
-        .into_text()
-        .expect("text frame");
-    let msg: serde_json::Value = serde_json::from_str(&frame).expect("valid JSON");
+    let msg = recv_ws_json(&mut ws, "watcher broadcast v1").await;
     assert_eq!(msg["method"], "rgr/ui/reload_plugins");
     assert_eq!(msg["params"]["source"], "watcher");
 
@@ -452,14 +469,7 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
     )
     .expect("write plugin v2");
 
-    let frame2 = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
-        .await
-        .expect("watcher should broadcast second edit within 3s")
-        .expect("ws frame 2")
-        .expect("ws ok 2")
-        .into_text()
-        .expect("text frame 2");
-    let msg2: serde_json::Value = serde_json::from_str(&frame2).expect("valid JSON 2");
+    let msg2 = recv_ws_json(&mut ws, "watcher broadcast v2").await;
     assert_eq!(msg2["method"], "rgr/ui/reload_plugins");
 
     let manifest_raw2 = raw_http_request(

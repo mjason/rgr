@@ -291,9 +291,29 @@ pub async fn start_web_server(
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let watcher_shutdown_rx = shutdown_rx.clone();
     let watcher_hub = hub.clone();
-    let watcher_handle = tokio::spawn(async move {
-        watch_web_plugins(watch_web_dir, watcher_hub, watcher_shutdown_rx).await;
-    });
+    let watcher_handle = match start_fs_watcher(
+        &FsWatchConfig::new(&watch_web_dir)
+            .recursive(true)
+            .debounce(PLUGIN_WATCH_DEBOUNCE),
+    ) {
+        Ok(watcher) => {
+            let initial_manifest = read_plugin_manifest_async(watch_web_dir.clone()).await;
+            tokio::spawn(async move {
+                watch_web_plugins(
+                    watch_web_dir,
+                    watcher,
+                    initial_manifest,
+                    watcher_hub,
+                    watcher_shutdown_rx,
+                )
+                .await;
+            })
+        }
+        Err(err) => {
+            eprintln!("[rgr-web] plugin watcher disabled: {err}");
+            tokio::spawn(async {})
+        }
+    };
 
     let join_handle = tokio::spawn(async move {
         axum::serve(listener, app)
@@ -320,20 +340,13 @@ pub async fn start_web_server(
 /// Watch `<web_dir>` using the OS-native filesystem watcher (`inotify` / `FSEvents` /
 /// `ReadDirectoryChangesW`) with zero idle polling and broadcast `rgr/ui/reload_plugins`
 /// whenever `<web_dir>/plugins/*.js` or `<web_dir>/custom.css` changes.
-async fn watch_web_plugins(web_dir: PathBuf, hub: AcpHub, mut shutdown_rx: watch::Receiver<bool>) {
-    let mut watcher = match start_fs_watcher(
-        &FsWatchConfig::new(&web_dir)
-            .recursive(true)
-            .debounce(PLUGIN_WATCH_DEBOUNCE),
-    ) {
-        Ok(w) => w,
-        Err(err) => {
-            eprintln!("[rgr-web] plugin watcher disabled: {err}");
-            return;
-        }
-    };
-    let mut last_manifest = read_plugin_manifest_async(web_dir.clone()).await;
-
+async fn watch_web_plugins(
+    web_dir: PathBuf,
+    mut watcher: rgr_rt::FsWatcher,
+    mut last_manifest: crate::assets::PluginManifest,
+    hub: AcpHub,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     loop {
         tokio::select! {
             biased;
@@ -580,7 +593,7 @@ fn unauthorized_page() -> Response {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>rgr — Authentication Required</title>
+  <title>RgR — Authentication Required</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: grid; place-items: center; min-height: 100dvh; margin: 0; background: #151517; color: #f9fafb; }
     main { max-width: 420px; padding: 28px; border-radius: 16px; background: #1b1b1c; border: 1px solid rgba(255,255,255,0.12); }

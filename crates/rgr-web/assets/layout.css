@@ -172,16 +172,6 @@ rgr-app[data-sidebar="collapsed"] .rgr-sidebar {
   stroke-linejoin: round;
 }
 
-.rgr-brand-sub {
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  color: var(--tone-info);
-  padding: 1px 6px;
-  border-radius: var(--radius-pill);
-  background: var(--tone-info-bg);
-}
-
 .rgr-sidebar-actions {
   padding: 2px 10px 12px;
   flex: none;
