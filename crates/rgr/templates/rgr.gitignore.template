@@ -10,8 +10,10 @@ master.key
 !.env.sample
 !.env.template
 
-# Local runtime state & databases
+# Local runtime state, logs, encrypted OAuth tokens & databases
 .web_token
+oauth_tokens.enc
+log/
 rgr.db
 rgr.db-wal
 rgr.db-shm

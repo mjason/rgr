@@ -1,0 +1,88 @@
+# RBS type signatures for `Rgr::OAuth` (OAuth 2.1 / PKCE / MCP auto-discovery +
+# encrypted `.rgr/oauth_tokens.enc` store + built-in `/oauth/callback` broker).
+
+module Rgr
+  module OAuth
+    class Error < StandardError
+    end
+
+    # HTTP wrapper injecting `Authorization: Bearer <token>` with automatic 401 refresh & retry.
+    class Client
+      def initialize: (String | Symbol provider_name, ?default_headers: Hash[String, String]) -> void
+      def get: (String url, **untyped opts) -> HTTP::Response
+      def post: (String url, **untyped opts) -> HTTP::Response
+      def put: (String url, **untyped opts) -> HTTP::Response
+      def patch: (String url, **untyped opts) -> HTTP::Response
+      def delete: (String url, **untyped opts) -> HTTP::Response
+      def request: (Symbol | String verb, String url, ?headers: Hash[String, String], **untyped opts) -> HTTP::Response
+    end
+
+    # Active local `/oauth/callback` URL served by `rgr-web` (or `nil` until a flow starts).
+    def self.callback_url: () -> String?
+    def self.generate_pkce: () -> [String, String]
+
+    def self.configure: (
+      String | Symbol name,
+      token_url: String,
+      ?authorize_url: String?,
+      ?client_id: String?,
+      ?client_secret: String?,
+      ?scopes: Array[String] | String,
+      ?redirect_uri: String?,
+      ?resource: String?,
+      ?device_authorization_url: String?,
+      ?extra_auth_params: Hash[untyped, untyped],
+      ?extra_token_params: Hash[untyped, untyped],
+      ?auth_method: String
+    ) -> Hash[Symbol, untyped]
+
+    # RFC 9728 / RFC 8414 metadata discovery + RFC 7591 dynamic client registration.
+    def self.discover: (
+      String resource_url,
+      ?name: String | Symbol | nil,
+      ?redirect_uri: String?,
+      ?client_name: String,
+      ?scopes: Array[String] | String | nil,
+      ?client_id: String?,
+      ?client_secret: String?
+    ) -> Hash[Symbol, untyped]
+
+    # Build PKCE S256 authorization URL & register single-use callback state on `/oauth/callback`.
+    def self.authorize_url: (
+      String | Symbol name,
+      ?scopes: Array[String] | String | nil,
+      ?extra_params: Hash[untyped, untyped],
+      ?redirect_uri: String?
+    ) -> { url: String, state: String, redirect_uri: String }
+
+    # Non-blockingly await `/oauth/callback` for `state`, exchange code + PKCE verifier, and encrypt tokens.
+    def self.await_callback: (String | Symbol name, state: String, ?timeout: Numeric) -> Hash[Symbol, untyped]
+
+    # Manual fallback accepting either a full redirected callback URL or a raw authorization code.
+    def self.complete_callback: (String | Symbol name, String callback_url_or_code, ?state: String?) -> Hash[Symbol, untyped]
+
+    # Convenience wrapper: generates auth URL, yields `{ url:, state:, redirect_uri: }`, awaits callback.
+    def self.authorize!: (
+      String | Symbol name,
+      ?scopes: Array[String] | String | nil,
+      ?timeout: Numeric,
+      ?extra_params: Hash[untyped, untyped],
+      ?redirect_uri: String?
+    ) ?{ ({ url: String, state: String, redirect_uri: String }) -> untyped } -> Hash[Symbol, untyped]
+
+    def self.client_credentials!: (String | Symbol name, ?scopes: Array[String] | String | nil) -> Hash[Symbol, untyped]
+    def self.device_authorize!: (String | Symbol name, ?scopes: Array[String] | String | nil, ?timeout: Numeric) ?{ (Hash[Symbol, untyped]) -> untyped } -> Hash[Symbol, untyped]
+
+    # Return valid access token string (auto-refreshes via refresh_token within 60s of expiry).
+    def self.access_token: (String | Symbol name, ?force_refresh: bool) -> String
+    def self.http: (String | Symbol name, ?headers: Hash[String, String]) -> Rgr::OAuth::Client
+
+    def self.configured?: (String | Symbol name) -> bool
+    def self.authorized?: (String | Symbol name) -> bool
+    def self.refreshable?: (String | Symbol name) -> bool
+    def self.status: (String | Symbol name) -> Hash[Symbol, untyped]?
+    def self.list: () -> Array[Hash[Symbol, untyped]]
+    def self.revoke: (String | Symbol name) -> bool
+    def self.delete: (String | Symbol name) -> bool
+  end
+end

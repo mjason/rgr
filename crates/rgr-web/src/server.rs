@@ -30,6 +30,7 @@ use crate::assets::{
 };
 use crate::auth::{AuthToken, is_valid_origin};
 use crate::hub::AcpHub;
+use crate::oauth::{OAuthCallbackBroker, OAuthCallbackPayload, escape_html};
 
 /// Controls whether `rgr web` opens the local system browser on startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,6 +92,7 @@ pub struct RunningWebServer {
     addr: SocketAddr,
     token: AuthToken,
     hub: AcpHub,
+    oauth_broker: OAuthCallbackBroker,
     shutdown_tx: Option<watch::Sender<bool>>,
     join_handle: Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>,
     watcher_handle: Option<tokio::task::JoinHandle<()>>,
@@ -173,6 +175,12 @@ impl RunningWebServer {
         &self.hub
     }
 
+    /// Access the built-in `OAuth2` callback broker mounted at `/oauth/callback`.
+    #[must_use]
+    pub fn oauth_broker(&self) -> OAuthCallbackBroker {
+        self.oauth_broker.clone()
+    }
+
     /// Request graceful shutdown and wait for the HTTP server task to finish.
     ///
     /// # Errors
@@ -241,6 +249,7 @@ struct AppState {
     allow_lan: bool,
     web_dir: PathBuf,
     hub: AcpHub,
+    oauth_broker: OAuthCallbackBroker,
 }
 
 /// Start the embedded Axum web server connected to `agent_client_endpoint`.
@@ -270,6 +279,16 @@ pub async fn start_web_server(
     })?;
 
     let hub = AcpHub::spawn(agent_client_endpoint);
+    let callback_host = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_owned(),
+        IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_owned(),
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    let oauth_broker = OAuthCallbackBroker::new(format!(
+        "http://{callback_host}:{}/oauth/callback",
+        addr.port()
+    ));
     let watch_web_dir = config.web_dir.clone();
     let state = AppState {
         token: token.clone(),
@@ -277,11 +296,13 @@ pub async fn start_web_server(
         allow_lan: !addr.ip().is_loopback(),
         web_dir: config.web_dir,
         hub: hub.clone(),
+        oauth_broker: oauth_broker.clone(),
     };
 
     let app = Router::new()
         .route("/", get(handle_root))
         .route("/ws", get(handle_ws))
+        .route("/oauth/callback", get(handle_oauth_callback))
         .route("/custom.css", get(handle_custom_css))
         .route("/api/plugins", get(handle_plugins_manifest))
         .route("/plugins/{*path}", get(handle_plugin_file))
@@ -331,6 +352,7 @@ pub async fn start_web_server(
         addr,
         token,
         hub,
+        oauth_broker,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
         watcher_handle: Some(watcher_handle),
@@ -614,4 +636,132 @@ fn unauthorized_page() -> Response {
         "text/html; charset=utf-8",
         html.as_bytes().to_vec(),
     )
+}
+
+/// Start a standalone loopback-only `/oauth/callback` HTTP listener on
+/// `127.0.0.1:<port>` (`0` picks an ephemeral port) for CLI/ACP modes where the
+/// full Web UI server is not running.
+///
+/// # Errors
+/// Returns [`crate::WebError::Bind`] if binding the loopback TCP listener fails.
+pub async fn start_oauth_loopback_broker(
+    port: u16,
+) -> Result<OAuthCallbackBroker, crate::WebError> {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| crate::WebError::Bind {
+            addr: bind_addr,
+            source: e,
+        })?;
+    let addr = listener.local_addr().map_err(|e| crate::WebError::Bind {
+        addr: bind_addr,
+        source: e,
+    })?;
+    let broker =
+        OAuthCallbackBroker::new(format!("http://127.0.0.1:{}/oauth/callback", addr.port()));
+    let app = Router::new()
+        .route("/oauth/callback", get(handle_standalone_oauth_callback))
+        .with_state(broker.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok(broker)
+}
+
+async fn handle_standalone_oauth_callback(
+    State(broker): State<OAuthCallbackBroker>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    dispatch_oauth_callback(&broker, &query)
+}
+
+async fn handle_oauth_callback(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    dispatch_oauth_callback(&state.oauth_broker, &query)
+}
+
+fn dispatch_oauth_callback(
+    broker: &OAuthCallbackBroker,
+    query: &HashMap<String, String>,
+) -> Response {
+    let Some(oauth_state) = query.get("state").filter(|s| !s.trim().is_empty()).cloned() else {
+        return oauth_result_page(
+            StatusCode::BAD_REQUEST,
+            "Invalid OAuth Callback",
+            "Missing required <code>state</code> parameter. Please restart authorization from RgR.",
+        );
+    };
+
+    let payload = OAuthCallbackPayload {
+        state: oauth_state,
+        code: query.get("code").filter(|s| !s.is_empty()).cloned(),
+        error: query.get("error").filter(|s| !s.is_empty()).cloned(),
+        error_description: query
+            .get("error_description")
+            .filter(|s| !s.is_empty())
+            .cloned(),
+    };
+
+    if !broker.deliver(payload.clone()) {
+        return oauth_result_page(
+            StatusCode::BAD_REQUEST,
+            "Authorization Session Expired",
+            "This OAuth callback state is unknown, already used, or expired. Please start a fresh authorization from RgR.",
+        );
+    }
+
+    if let Some(err) = payload.error {
+        let desc = payload
+            .error_description
+            .map(|d| format!(" — {}", escape_html(&d)))
+            .unwrap_or_default();
+        let body = format!(
+            "Authorization was not granted (<code>{}</code>{}). You can close this tab and return to RgR.",
+            escape_html(&err),
+            desc
+        );
+        return oauth_result_page(StatusCode::OK, "Authorization Cancelled", &body);
+    }
+
+    oauth_result_page(
+        StatusCode::OK,
+        "Authorization Complete",
+        "RgR has received your OAuth authorization. You can safely close this tab and return to RgR.",
+    )
+}
+
+fn oauth_result_page(status: StatusCode, title: &str, message_html: &str) -> Response {
+    let safe_title = escape_html(title);
+    let html = format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>RgR — {safe_title}</title>
+  <style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: grid; place-items: center; min-height: 100dvh; margin: 0; background: #151517; color: #f9fafb; }}
+    main {{ max-width: 440px; padding: 28px; border-radius: 16px; background: #1b1b1c; border: 1px solid rgba(255,255,255,0.12); }}
+    h1 {{ margin: 0 0 10px; font-size: 18px; font-weight: 600; }}
+    p {{ margin: 0; font-size: 14px; line-height: 1.6; color: #cfd3d6; }}
+    code {{ padding: 2px 6px; border-radius: 6px; background: #2c2c2e; font-size: 13px; }}
+  </style>
+</head>
+<body>
+  <main>
+    <h1>{safe_title}</h1>
+    <p>{message_html}</p>
+  </main>
+</body>
+</html>"#
+    );
+    let mut resp = text_response(status, "text/html; charset=utf-8", html.into_bytes());
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }

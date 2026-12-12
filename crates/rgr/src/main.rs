@@ -6,6 +6,8 @@
 mod agent_kernel;
 mod config;
 mod init;
+mod logger;
+mod oauth;
 mod repl;
 mod sandbox;
 mod secrets;
@@ -36,6 +38,8 @@ use rgr_web::{
 };
 
 use crate::agent_kernel::AgentKernelModule;
+use crate::logger::LoggerModule;
+use crate::oauth::OAuthModule;
 use crate::sandbox::SandboxModule;
 use crate::secrets::{SecretsCommand, SecretsModule, VaultScope};
 
@@ -533,6 +537,10 @@ fn boot_vm(
 
     vm.mount(&SecretsModule)
         .map_err(|e| e.format_with_backtrace())?;
+    vm.mount(&LoggerModule)
+        .map_err(|e| e.format_with_backtrace())?;
+    vm.mount(&OAuthModule)
+        .map_err(|e| e.format_with_backtrace())?;
     vm.mount(&AgentKernelModule)
         .map_err(|e| e.format_with_backtrace())?;
     vm.mount(&SandboxModule::new(bridge.clone(), store.clone()))
@@ -718,6 +726,8 @@ fn run_web_mode(
         ))
         .map_err(|e| format_web_start_error(&e, &config_path))?;
 
+    oauth::set_web_broker(Some(server.oauth_broker()));
+
     let agent_ep_for_thread = agent_ep.clone();
     let agent_handle = thread::Builder::new()
         .name("rgr-agent".to_owned())
@@ -774,6 +784,7 @@ fn run_web_mode(
         .block_on(server.wait_until_ctrl_c())
         .map_err(|e| e.to_string());
 
+    oauth::set_web_broker(None);
     client_ep.close();
     agent_ep.close();
 

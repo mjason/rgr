@@ -708,7 +708,12 @@ pub(crate) fn init_project_secrets(
 pub(crate) fn collect_redaction_pairs(rgr_dir: &Path) -> Vec<(String, String)> {
     let env_key = env_master_key();
     let global_dir = config::global_config_dir();
-    collect_redaction_pairs_with_sources(rgr_dir, env_key.as_deref(), global_dir.as_deref())
+    let mut pairs =
+        collect_redaction_pairs_with_sources(rgr_dir, env_key.as_deref(), global_dir.as_deref());
+    crate::oauth::append_redaction_pairs(rgr_dir, &mut pairs);
+    pairs.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    pairs.dedup_by(|a, b| a.1 == b.1);
+    pairs
 }
 
 fn collect_redaction_pairs_with_sources(
@@ -1105,7 +1110,7 @@ fn create_dir_private(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_file_secret(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_secret(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]

@@ -401,6 +401,10 @@ module Rgr
         Config.new
       end
 
+      def logger
+        Rgr.logger
+      end
+
       def build_llm(config)
         DeepSeekClient.new(config)
       end
@@ -702,6 +706,10 @@ module Rgr
           handle_status_command(sid, session)
         elsif cmd_name == "/effort" || cmd_name == "/thinking"
           handle_effort_command(sid, session, cmd_args)
+        elsif cmd_name == "/logs"
+          handle_logs_command(sid, session, cmd_args)
+        elsif cmd_name == "/oauth"
+          handle_oauth_command(sid, session, cmd_args)
         elsif cmd_name == "/timers"
           handle_timers_command(sid, session)
         elsif cmd_name == "/bus"
@@ -1284,11 +1292,65 @@ module Rgr
         emit_text(sid, session, "#{e.message}\nUsage: `/effort low|high|max|off|default`")
       end
 
+      def handle_logs_command(sid, session, arg)
+        parts = arg.to_s.strip.split(/\s+/)
+        limit = 30
+        tag = nil
+        parts.each do |tok|
+          if tok =~ /\A\d+\z/
+            limit = tok.to_i
+          elsif !tok.empty?
+            tag = tok
+          end
+        end
+        lines = Rgr.logger.tail(limit, tag: tag)
+        header = "### Logs (`#{Rgr.logger.path}`, level=`#{Rgr.logger.level}`#{tag ? ", tag=`#{tag}`" : ''})"
+        if lines.empty?
+          emit_text(sid, session, "#{header}\n(no log entries)")
+        else
+          emit_text(sid, session, "#{header}\n```text\n#{lines.join("\n")}\n```")
+        end
+      end
+
+      def handle_oauth_command(sid, session, arg)
+        parts = arg.to_s.strip.split(/\s+/)
+        sub = parts[0].to_s.downcase
+        if (sub == "revoke" || sub == "delete") && parts[1]
+          target = parts[1]
+          ok = sub == "delete" ? Rgr::OAuth.delete(target) : Rgr::OAuth.revoke(target)
+          msg = ok ? "OAuth `#{sub}` completed for `#{target}`." : "No OAuth entry/tokens found for `#{target}`."
+          emit_text(sid, session, msg)
+          return
+        end
+
+        providers = Rgr::OAuth.list
+        cb = Rgr::OAuth.callback_url || "(starts automatically on loopback)"
+        lines = ["### OAuth Connections", "- callback_url: `#{cb}`"]
+        if providers.empty?
+          lines << "- (no OAuth providers configured yet)"
+        else
+          providers.each do |p|
+            state =
+              if !p[:authorized]
+                "unauthorized"
+              elsif p[:expired]
+                p[:has_refresh_token] ? "expired (refreshable)" : "expired"
+              elsif p[:expires_in]
+                "authorized (#{p[:expires_in]}s left)"
+              else
+                "authorized"
+              end
+            lines << "- **`#{p[:name]}`**: #{state} | scopes: `#{p[:scopes].join(' ')}`"
+          end
+        end
+        emit_text(sid, session, lines.join("\n"))
+      end
+
       def handle_help_command(sid, session)
         custom = self.class.registered_commands.values.map do |c|
           c[:desc] ? "`#{c[:name]}` (#{c[:desc]})" : "`#{c[:name]}`"
         end
-        base = "Built-in commands: `/status`, `/effort [low|high|max|off|default]`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
+        base = "Built-in commands: `/status`, `/effort [low|high|max|off|default]`, `/logs [n] [tag]`, `/oauth [revoke|delete <name>]`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
         msg = custom.empty? ? base : "#{base}\nCustom commands: #{custom.join(', ')}"
         emit_text(sid, session, msg)
       end

@@ -494,3 +494,74 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
     agent_task.await.expect("agent task exited");
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[tokio::test]
+async fn web_server_oauth_callback_validates_state_and_delivers_code() {
+    let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
+    let agent_task = spawn_fake_agent(agent_ep);
+    let server = start_web_server(
+        WebServerConfig {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: PathBuf::from(".rgr/nonexistent_oauth_test"),
+            token_file: None,
+            rotate_token: false,
+            browser_open: BrowserOpen::Never,
+        },
+        client_ep,
+    )
+    .await
+    .expect("start oauth web server");
+    let port = server.addr().port();
+    let broker = server.oauth_broker();
+    assert_eq!(
+        broker.callback_url(),
+        format!("http://127.0.0.1:{port}/oauth/callback")
+    );
+
+    // 1. Unknown state is rejected with 400 Bad Request.
+    let bad_resp = raw_http_request(
+        port,
+        &format!(
+            "GET /oauth/callback?code=abc&state=forged HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(bad_resp.starts_with("HTTP/1.1 400"), "got: {bad_resp}");
+
+    // 2. Registered state succeeds (without requiring Web UI session cookie) and delivers code.
+    broker.register("st-ok-123");
+    let ok_resp = raw_http_request(
+        port,
+        &format!(
+            "GET /oauth/callback?code=authcode-777&state=st-ok-123 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(ok_resp.starts_with("HTTP/1.1 200"), "got: {ok_resp}");
+    assert!(
+        ok_resp
+            .to_ascii_lowercase()
+            .contains("referrer-policy: no-referrer")
+    );
+    assert!(ok_resp.contains("Authorization Complete"));
+
+    let payload = broker.take_result("st-ok-123").expect("delivered payload");
+    assert_eq!(payload.code.as_deref(), Some("authcode-777"));
+
+    // 3. Replaying the same state is rejected with 400.
+    let replay_resp = raw_http_request(
+        port,
+        &format!(
+            "GET /oauth/callback?code=authcode-777&state=st-ok-123 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        replay_resp.starts_with("HTTP/1.1 400"),
+        "got: {replay_resp}"
+    );
+
+    server.shutdown().await.expect("clean shutdown");
+    agent_task.await.expect("agent task exited");
+}

@@ -10,6 +10,7 @@
 mod assets;
 mod auth;
 mod hub;
+mod oauth;
 mod server;
 
 use std::net::SocketAddr;
@@ -19,9 +20,10 @@ use thiserror::Error;
 
 pub use crate::auth::{AuthToken, SESSION_COOKIE_NAME};
 pub use crate::hub::{AcpHub, HubClient, HubError};
+pub use crate::oauth::{OAuthCallbackBroker, OAuthCallbackPayload};
 pub use crate::server::{
     BrowserOpen, RunningWebServer, WebServerConfig, detect_lan_ipv4, is_ssh_session,
-    maybe_open_browser, start_web_server,
+    maybe_open_browser, start_oauth_loopback_broker, start_web_server,
 };
 
 /// Embedded Ruby source for `Rgr::UI` and `Rgr::UI::Helper`.

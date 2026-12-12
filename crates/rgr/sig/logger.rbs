@@ -1,0 +1,35 @@
+# RBS type signatures for `Rgr::Logger` and `Rgr.logger` (Rails-style structured
+# rotating logger writing redacted entries to `.rgr/log/rgr.log`).
+
+module Rgr
+  def self.logger: () -> Rgr::Logger
+
+  class Logger
+    def initialize: (?tags: Array[String | Symbol]) -> void
+    def level: () -> String
+    def level=: (String | Symbol val) -> String
+    def path: () -> String
+
+    def configure: (
+      ?rgr_dir: String?,
+      ?path: String?,
+      ?level: String | Symbol | nil,
+      ?max_size_mb: Integer?,
+      ?max_bytes: Integer?,
+      ?keep_files: Integer?,
+      ?stderr: bool?
+    ) -> self
+
+    # Rails-style tagged logging (block form or child-logger form).
+    def tagged: (*String | Symbol new_tags) ?{ (Rgr::Logger log) -> untyped } -> untyped
+    def with_tag: (*String | Symbol new_tags) -> Rgr::Logger
+
+    def debug: (?untyped msg, **untyped fields) ?{ () -> untyped } -> bool
+    def info: (?untyped msg, **untyped fields) ?{ () -> untyped } -> bool
+    def warn: (?untyped msg, **untyped fields) ?{ () -> untyped } -> bool
+    def error: (?untyped msg, **untyped fields) ?{ () -> untyped } -> bool
+
+    # Read recent lines from `.rgr/log/rgr.log` with optional `[tag]` and level filters.
+    def tail: (?Integer limit, ?tag: String | Symbol | nil, ?level: String | Symbol | nil) -> Array[String]
+  end
+end

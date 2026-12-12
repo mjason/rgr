@@ -122,6 +122,7 @@ module Rgr
         @cwd = cwd.to_s
         @rgr_dir = rgr_dir.to_s
         @entry_file = entry_file.to_s
+        Rgr::OAuth.rgr_dir = @rgr_dir if defined?(Rgr::OAuth)
         @scope = Object.new
         @scope.extend(Rgr::UI::Helper)
         @scope.extend(EvalScope)
@@ -209,6 +210,7 @@ module Rgr
         ui_proxy = @ui
 
         @scope.define_singleton_method(:ui) { ui_proxy }
+        @scope.define_singleton_method(:logger) { Rgr.logger }
         @scope.define_singleton_method(:session_id) { sid }
         @scope.define_singleton_method(:rgr_dir) { rgr_dir }
         @scope.define_singleton_method(:agent_entry) { entry }

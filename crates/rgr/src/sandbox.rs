@@ -30,7 +30,7 @@ use rgr_web::WebModule;
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::mpsc as tokio_mpsc;
 
-use crate::{agent_kernel, secrets};
+use crate::{agent_kernel, logger, oauth, secrets};
 
 /// Embedded Ruby source for the host-side `Rgr::Sandbox` client API.
 pub(crate) const SANDBOX_RB_SOURCE: &str = include_str!("../mrblib/sandbox.rb");
@@ -274,6 +274,8 @@ fn boot_worker_vm(
     vm.mount(&StoreModule::new(store))?;
     vm.mount(&WebModule)?;
     vm.mount(&secrets::SecretsModule)?;
+    vm.mount(&logger::LoggerModule)?;
+    vm.mount(&oauth::OAuthModule)?;
 
     let ctx = vm.ctx();
     let event_loop = rgr_rt::event_loop(ctx).ok_or_else(|| RuntimeError::Ruby {

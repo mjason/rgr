@@ -740,6 +740,15 @@ impl Context {
         unsafe { sys::rgr_mrb_raise_argument_error(self.raw, msg.as_ptr()) }
     }
 
+    /// Copy `msg` onto a stack buffer, drop the owned `String` BEFORE mruby's
+    /// `longjmp`, and raise `ArgumentError`.
+    pub fn raise_argument_owned(self, msg: String) -> ! {
+        let (buf, len) = sanitize_error_message(msg);
+        // SAFETY: `buf[..=len]` has no interior NUL bytes and ends with a NUL terminator.
+        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(&buf[..=len]) };
+        self.raise_argument_error(cstr)
+    }
+
     /// Re-raise an existing mruby exception object directly (diverges via mruby
     /// `longjmp`; drop all owned Rust values first!).
     pub fn raise_value(self, exc: Value) -> ! {

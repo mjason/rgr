@@ -2034,3 +2034,288 @@ fn verify_effort_acp_commands(tmp: &std::path::Path) {
     drop(stdin);
     assert!(child.wait().expect("wait child").success());
 }
+
+fn mock_oauth_http_response(base_url: &str, req: &str, mcp_hits: &AtomicUsize) -> String {
+    let first_line = req.lines().next().unwrap_or_default();
+    let target = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let (status, body) = match target {
+        "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => (
+            "200 OK",
+            json!({
+                "resource": format!("{base_url}/mcp"),
+                "authorization_servers": [base_url],
+                "scopes_supported": ["mcp:read", "mcp:write"]
+            })
+            .to_string(),
+        ),
+        "/.well-known/oauth-authorization-server" => (
+            "200 OK",
+            json!({
+                "issuer": base_url,
+                "authorization_endpoint": format!("{base_url}/authorize"),
+                "token_endpoint": format!("{base_url}/token"),
+                "registration_endpoint": format!("{base_url}/register")
+            })
+            .to_string(),
+        ),
+        "/register" => (
+            "201 Created",
+            json!({
+                "client_id": "dcr-client-42",
+                "token_endpoint_auth_method": "none"
+            })
+            .to_string(),
+        ),
+        "/token" => {
+            if req.contains("grant_type=refresh_token") {
+                (
+                    "200 OK",
+                    json!({
+                        "access_token": "tok_refreshed_secret_222222",
+                        "refresh_token": "rt_pikpak_secret_999999",
+                        "token_type": "Bearer",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            } else {
+                assert!(
+                    req.contains("grant_type=authorization_code")
+                        && req.contains("code_verifier=")
+                        && req.contains("code=pk_code_888"),
+                    "unexpected token exchange request:\n{req}"
+                );
+                (
+                    "200 OK",
+                    json!({
+                        "access_token": "tok_initial_secret_111111",
+                        "refresh_token": "rt_pikpak_secret_999999",
+                        "token_type": "Bearer",
+                        "expires_in": 3600
+                    })
+                    .to_string(),
+                )
+            }
+        }
+        "/mcp" => {
+            let hit = mcp_hits.fetch_add(1, Ordering::SeqCst);
+            if hit == 0 {
+                // First probe from discover (401 without bearer) or first auth call triggering 401 refresh!
+                if req.contains("Bearer tok_initial_secret_111111") {
+                    (
+                        "401 Unauthorized",
+                        json!({ "error": "expired" }).to_string(),
+                    )
+                } else {
+                    (
+                        "401 Unauthorized",
+                        json!({ "error": "unauthorized" }).to_string(),
+                    )
+                }
+            } else if req.contains("Bearer tok_initial_secret_111111") {
+                (
+                    "401 Unauthorized",
+                    json!({ "error": "expired" }).to_string(),
+                )
+            } else if req.contains("Bearer tok_refreshed_secret_222222") {
+                (
+                    "200 OK",
+                    json!({ "ok": true, "tool": "pikpak_files" }).to_string(),
+                )
+            } else {
+                (
+                    "401 Unauthorized",
+                    json!({ "error": "bad_token" }).to_string(),
+                )
+            }
+        }
+        _ => ("404 Not Found", json!({ "error": "not_found" }).to_string()),
+    };
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+}
+
+fn spawn_mock_oauth_mcp_server() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock OAuth server");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let base_bg = base_url.clone();
+    let mcp_hits = Arc::new(AtomicUsize::new(0));
+
+    let handle = thread::spawn(move || {
+        // Serve up to 8 requests for discovery + DCR + token + 401 refresh + retry.
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let req = read_http_request(&mut stream);
+            let resp = mock_oauth_http_response(&base_bg, &req, &mcp_hits);
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            if resp.contains("pikpak_files") {
+                break;
+            }
+        }
+    });
+
+    (base_url, handle)
+}
+
+#[test]
+fn logger_and_oauth_discovery_pkce_encrypted_vault_and_401_refresh_e2e() {
+    let (mock_base, mock_handle) = spawn_mock_oauth_mcp_server();
+    let tmp = unique_tmp_dir("rgr_logger_oauth_e2e");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["init", tmp.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    let script = format!(
+        r##"
+        Rgr::OAuth.rgr_dir = File.expand_path(".rgr")
+        Rgr.logger.configure(rgr_dir: File.expand_path(".rgr"), level: "debug", stderr: false)
+
+        meta = Rgr::OAuth.discover("{mock_base}/mcp", name: :pikpak)
+        auth_info = nil
+        status = nil
+        Rgr::Loop.run do
+          t_auth = Rgr::Loop.spawn do
+            status = Rgr::OAuth.authorize!(:pikpak, timeout: 10) do |info|
+              auth_info = info
+              # Simulate browser redirect arriving at local /oauth/callback
+              Rgr::Loop.spawn do
+                cb = "#{{info[:redirect_uri]}}?code=pk_code_888&state=#{{info[:state]}}"
+                HTTP.get(cb)
+              end
+            end
+          end
+          t_auth.await
+        end
+
+        # Verify `Rgr::OAuth.http(:pikpak)` automatically refreshes on 401 and retries!
+        mcp_resp = Rgr::OAuth.http(:pikpak).post("{mock_base}/mcp", json: {{ method: "tools/list" }})
+        mcp_body = JSON.parse(mcp_resp.to_s)
+
+        # Log a line containing the live OAuth token to verify automatic log redaction!
+        Rgr.logger.with_tag("pikpak").info("called mcp", token: Rgr::OAuth.access_token(:pikpak), status: mcp_resp.code)
+        tail = Rgr.logger.tail(10, tag: "pikpak")
+
+        puts JSON.generate({{
+          has_client_id: meta[:has_client_id],
+          has_pkce_s256: auth_info[:url].include?("code_challenge_method=S256"),
+          authorized: status[:authorized],
+          mcp_tool: mcp_body["tool"],
+          tail: tail,
+          has_logger_rbs: Rgr::Docs.read("logger").to_s.include?("class Logger"),
+          has_oauth_rbs: Rgr::Docs.read("oauth").to_s.include?("module OAuth")
+        }})
+        "##
+    );
+
+    let out = Command::new(rgr_bin())
+        .current_dir(&tmp)
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["-e", &script])
+        .output()
+        .expect("run logger + oauth e2e script");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let res: Value = serde_json::from_slice(&out.stdout).expect("parse e2e JSON");
+    assert_eq!(res["has_client_id"], true);
+    assert_eq!(res["has_pkce_s256"], true);
+    assert_eq!(res["authorized"], true);
+    assert_eq!(res["mcp_tool"], "pikpak_files");
+    assert_eq!(res["has_logger_rbs"], true);
+    assert_eq!(res["has_oauth_rbs"], true);
+
+    // Verify encrypted `.rgr/oauth_tokens.enc` and redacted `.rgr/log/rgr.log` on disk.
+    let enc = fs::read_to_string(tmp.join(".rgr/oauth_tokens.enc")).expect("read oauth_tokens.enc");
+    assert!(enc.contains("rgr-secrets-v1:"));
+    assert!(!enc.contains("tok_refreshed_secret_222222"));
+    assert!(!enc.contains("rt_pikpak_secret_999999"));
+
+    let log_text = fs::read_to_string(tmp.join(".rgr/log/rgr.log")).expect("read rgr.log");
+    assert!(log_text.contains("[pikpak]"));
+    assert!(log_text.contains("[REDACTED:OAUTH_PIKPAK_ACCESS_TOKEN]"));
+    assert!(!log_text.contains("tok_refreshed_secret_222222"));
+
+    verify_logs_oauth_acp_commands_and_redaction(&tmp);
+
+    mock_handle.join().expect("mock oauth server finished");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_logs_oauth_acp_commands_and_redaction(tmp: &std::path::Path) {
+    let mut child = Command::new(rgr_bin())
+        .arg("--acp")
+        .current_dir(tmp)
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn acp child for /logs and /oauth");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    );
+    let (new_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    let logs_out = prompt_text_output(&mut stdin, &mut stdout, 3, &sid, "/logs 10 pikpak");
+    assert!(
+        logs_out.contains("called mcp")
+            && logs_out.contains("[REDACTED:OAUTH_PIKPAK_ACCESS_TOKEN]"),
+        "unexpected /logs output:\n{logs_out}"
+    );
+
+    let oauth_out = prompt_text_output(&mut stdin, &mut stdout, 4, &sid, "/oauth");
+    assert!(
+        oauth_out.contains("`pikpak`") && oauth_out.contains("authorized"),
+        "unexpected /oauth output:\n{oauth_out}"
+    );
+
+    // Sandbox `code_eval` printing the OAuth access token must auto-redact it.
+    let eval_out = prompt_text_output(
+        &mut stdin,
+        &mut stdout,
+        5,
+        &sid,
+        "/eval puts Rgr::OAuth.access_token(:pikpak)",
+    );
+    assert!(
+        eval_out.contains("[REDACTED:OAUTH_PIKPAK_ACCESS_TOKEN]")
+            && !eval_out.contains("tok_refreshed_secret_222222"),
+        "raw OAuth token leaked in /eval:\n{eval_out}"
+    );
+
+    let revoke_out = prompt_text_output(&mut stdin, &mut stdout, 6, &sid, "/oauth revoke pikpak");
+    assert!(revoke_out.contains("revoke"));
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+}

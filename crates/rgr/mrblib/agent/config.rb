@@ -186,7 +186,8 @@ module Rgr
                   :context_window, :auto_compact, :reserve_tokens, :keep_recent_tokens,
                   :compact_tokens, :compact_ratio,
                   :max_tool_rounds, :eval_timeout_ms,
-                  :memory_retention_days
+                  :memory_retention_days,
+                  :log_level, :log_max_size_mb, :log_keep_files, :log_stderr
 
       def self.clamp_reserve_tokens(raw_reserve, context_window)
         ctx = context_window.to_i
@@ -236,6 +237,22 @@ module Rgr
         @max_tool_rounds = resolve_int(["RGR_MAX_TOOL_ROUNDS"], "runtime", "max_tool_rounds", 0) # 0 = unlimited
         @eval_timeout_ms = resolve_int(["RGR_EVAL_TIMEOUT_MS"], "runtime", "eval_timeout_ms", 30_000)
         @memory_retention_days = resolve_int(["RGR_MEMORY_RETENTION_DAYS"], "memory", "retention_days", 3)
+
+        @log_level = resolve_str(["RGR_LOG_LEVEL"], "log", "level", "info").downcase
+        @log_max_size_mb = [resolve_int(["RGR_LOG_MAX_SIZE_MB"], "log", "max_size_mb", 10), 1].max
+        @log_keep_files = [resolve_int(["RGR_LOG_KEEP_FILES"], "log", "keep_files", 5), 0].max
+        @log_stderr = resolve_bool(["RGR_LOG_STDERR"], "log", "stderr", true)
+
+        if defined?(Rgr::Logger) && Rgr.respond_to?(:logger)
+          Rgr.logger.configure(
+            rgr_dir: @rgr_dir,
+            level: @log_level,
+            max_size_mb: @log_max_size_mb,
+            keep_files: @log_keep_files,
+            stderr: @log_stderr
+          )
+        end
+        Rgr::OAuth.rgr_dir = @rgr_dir if defined?(Rgr::OAuth)
       end
 
       def provider

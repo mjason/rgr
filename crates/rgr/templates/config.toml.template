@@ -29,3 +29,9 @@ port = {{WEB_PORT}}
 [runtime]
 # max_tool_rounds = 0                # 0 = unlimited (set > 0 to enforce a hard per-turn cap)
 # eval_timeout_ms = 30000
+
+[log]
+# level = "info"                     # debug | info | warn | error
+# max_size_mb = 10                   # Rotate `.rgr/log/rgr.log` once it exceeds this size
+# keep_files = 5                     # Number of rotated files (`rgr.log.1..5`) to retain
+# stderr = true                      # Mirror log lines to stderr

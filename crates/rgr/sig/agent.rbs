@@ -67,6 +67,10 @@ module Rgr
       attr_reader max_tool_rounds: Integer
       attr_reader eval_timeout_ms: Integer
       attr_reader memory_retention_days: Integer
+      attr_reader log_level: String
+      attr_reader log_max_size_mb: Integer
+      attr_reader log_keep_files: Integer
+      attr_reader log_stderr: bool
 
       def self.clamp_reserve_tokens: (Integer raw_reserve, Integer context_window) -> Integer
       def initialize: (?env_path: String, ?config_path: String, ?global_env_path: String?, ?global_config_path: String?) -> void
@@ -171,6 +175,7 @@ module Rgr
 
       # --- Overridable lifecycle hooks (call `super` in subclass) ---
       def build_config: () -> Config
+      def logger: () -> Rgr::Logger
       def build_llm: (Config config) -> DeepSeekClient
       def build_memory: (config: Config, llm: DeepSeekClient) -> Memory
       def setup_ui: () -> void
