@@ -12,6 +12,7 @@ mod auth;
 mod hub;
 mod oauth;
 mod server;
+mod uploads;
 
 use std::net::SocketAddr;
 

@@ -152,7 +152,22 @@ module Rgr
 
       def estimate_message_tokens(msg)
         return 0 unless msg.is_a?(Hash)
-        bytes = msg["content"].to_s.bytesize
+        bytes = 0
+        image_tokens = 0
+        content = msg["content"]
+        if content.is_a?(Array)
+          content.each do |part|
+            next unless part.is_a?(Hash)
+            case part["type"].to_s
+            when "text"
+              bytes += part["text"].to_s.bytesize
+            when "image_url"
+              image_tokens += 1_000
+            end
+          end
+        else
+          bytes += content.to_s.bytesize
+        end
         bytes += msg["reasoning_content"].to_s.bytesize
         if msg["tool_calls"].is_a?(Array)
           msg["tool_calls"].each do |tc|
@@ -160,7 +175,7 @@ module Rgr
             bytes += JSON.generate(tc["arguments"] || {}).bytesize
           end
         end
-        (bytes / 3) + 6
+        (bytes / 3) + image_tokens + 6
       end
 
       def estimate_tokens(messages, extra_text: nil)
@@ -360,11 +375,30 @@ module Rgr
         out
       end
 
+      def format_message_content(content)
+        return content.to_s unless content.is_a?(Array)
+        parts = []
+        content.each do |part|
+          next unless part.is_a?(Hash)
+          case part["type"].to_s
+          when "text"
+            t = part["text"].to_s
+            parts << t unless t.empty?
+          when "image_url"
+            meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
+            label = meta["name"] || "image"
+            path_hint = meta["path"] ? " (#{meta['path']})" : ""
+            parts << "[image: #{label}#{path_hint}]"
+          end
+        end
+        parts.join("\n")
+      end
+
       def format_transcript(msgs)
         out = []
         msgs.each_with_index do |m, i|
           role = m["role"].to_s.upcase
-          body = m["content"].to_s
+          body = format_message_content(m["content"])
           body = "#{body[0, 1500]}...[truncated]" if body.length > 1500
           line = "[#{i + 1}] #{role}: #{body}"
           if m["tool_calls"].is_a?(Array) && !m["tool_calls"].empty?

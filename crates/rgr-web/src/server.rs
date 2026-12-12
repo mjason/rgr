@@ -4,16 +4,18 @@
 use std::collections::HashMap;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use rgr_acp::AcpEndpoint;
 use rgr_rt::{FsWatchConfig, start_fs_watcher};
@@ -31,6 +33,10 @@ use crate::assets::{
 use crate::auth::{AuthToken, is_valid_origin};
 use crate::hub::AcpHub;
 use crate::oauth::{OAuthCallbackBroker, OAuthCallbackPayload, escape_html};
+use crate::uploads::{
+    MAX_UPLOAD_BYTES, UploadError, is_safe_inline_image_mime, mime_for_stored_upload,
+    percent_decode, resolve_upload_path, save_upload,
+};
 
 /// Controls whether `rgr web` opens the local system browser on startup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -248,8 +254,36 @@ struct AppState {
     port: u16,
     allow_lan: bool,
     web_dir: PathBuf,
+    uploads_dir: PathBuf,
     hub: AcpHub,
     oauth_broker: OAuthCallbackBroker,
+}
+
+fn default_uploads_dir(web_dir: &Path) -> PathBuf {
+    if web_dir.file_name().is_some_and(|n| n == "web")
+        && let Some(parent) = web_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        return parent.join("uploads");
+    }
+    web_dir.join("uploads")
+}
+
+fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(handle_root))
+        .route("/ws", get(handle_ws))
+        .route("/oauth/callback", get(handle_oauth_callback))
+        .route("/custom.css", get(handle_custom_css))
+        .route("/api/plugins", get(handle_plugins_manifest))
+        .route(
+            "/api/uploads",
+            post(handle_upload_create).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)),
+        )
+        .route("/uploads/{id}", get(handle_upload_get))
+        .route("/plugins/{*path}", get(handle_plugin_file))
+        .route("/assets/{*path}", get(handle_asset))
+        .with_state(state)
 }
 
 /// Start the embedded Axum web server connected to `agent_client_endpoint`.
@@ -290,24 +324,18 @@ pub async fn start_web_server(
         addr.port()
     ));
     let watch_web_dir = config.web_dir.clone();
+    let uploads_dir = default_uploads_dir(&config.web_dir);
     let state = AppState {
         token: token.clone(),
         port: addr.port(),
         allow_lan: !addr.ip().is_loopback(),
         web_dir: config.web_dir,
+        uploads_dir,
         hub: hub.clone(),
         oauth_broker: oauth_broker.clone(),
     };
 
-    let app = Router::new()
-        .route("/", get(handle_root))
-        .route("/ws", get(handle_ws))
-        .route("/oauth/callback", get(handle_oauth_callback))
-        .route("/custom.css", get(handle_custom_css))
-        .route("/api/plugins", get(handle_plugins_manifest))
-        .route("/plugins/{*path}", get(handle_plugin_file))
-        .route("/assets/{*path}", get(handle_asset))
-        .with_state(state);
+    let app = build_router(state);
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let watcher_shutdown_rx = shutdown_rx.clone();
@@ -525,6 +553,114 @@ async fn handle_plugin_file(
         OverlayLookup::Missing => StatusCode::NOT_FOUND.into_response(),
         OverlayLookup::Forbidden => StatusCode::FORBIDDEN.into_response(),
     }
+}
+
+async fn handle_upload_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.token.is_authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !is_valid_origin(&headers, state.port, state.allow_lan) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let raw_name = headers
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map_or_default(percent_decode);
+    let declared_mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let uploads_dir = state.uploads_dir.clone();
+
+    let saved = tokio::task::spawn_blocking(move || {
+        save_upload(&uploads_dir, &raw_name, &declared_mime, &body)
+    })
+    .await;
+
+    match saved {
+        Ok(Ok(meta)) => {
+            let payload = serde_json::json!({
+                "id": meta.id,
+                "name": meta.original_name,
+                "mimeType": meta.mime_type,
+                "size": meta.size,
+                "isImage": meta.is_image,
+                "url": meta.url,
+                "path": meta.path.to_string_lossy(),
+            })
+            .to_string();
+            text_response(
+                StatusCode::CREATED,
+                "application/json; charset=utf-8",
+                payload.into_bytes(),
+            )
+        }
+        Ok(Err(err)) => {
+            let (status, client_msg) = match err {
+                UploadError::Empty => (StatusCode::BAD_REQUEST, err.to_string()),
+                UploadError::TooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, err.to_string()),
+                UploadError::Io(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to store uploaded file".to_owned(),
+                ),
+            };
+            let payload = serde_json::json!({ "error": client_msg }).to_string();
+            text_response(
+                status,
+                "application/json; charset=utf-8",
+                payload.into_bytes(),
+            )
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn handle_upload_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !state.token.is_authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let uploads_dir = state.uploads_dir.clone();
+    let resolved =
+        tokio::task::spawn_blocking(move || resolve_upload_path(&uploads_dir, &id)).await;
+    let Ok(Some(file_path)) = resolved else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(bytes) = tokio::fs::read(&file_path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mime = mime_for_stored_upload(&file_path, &bytes);
+    let disposition = if is_safe_inline_image_mime(mime) {
+        "inline"
+    } else {
+        "attachment"
+    };
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static(disposition),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=86400, immutable"),
+    );
+    resp
 }
 
 async fn handle_ws(

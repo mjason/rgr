@@ -23,12 +23,21 @@ function svgIcon(pathD, extraAttrs = {}) {
 const CHEVRON_SVG = () => svgIcon("M9 6l6 6-6 6", { class: "rgr-row-chevron" });
 const SPARK_SVG = () =>
   svgIcon("M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7L12 3z");
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const isSafeUploadUrl = (u) =>
+  typeof u === "string" && /^\/uploads\/[^/?#\\]+$/.test(u) && !u.includes("..");
+
 const COPY_SVG = () =>
   svgIcon([
     "M9 9h10a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z",
     "M5 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1",
   ]);
 const CHECK_SVG = () => svgIcon("M20 6L9 17l-5-5");
+const PAPERCLIP_SVG = () =>
+  svgIcon("M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48");
+const FILE_SVG = () =>
+  svgIcon(["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6"]);
+const CLOSE_XS_SVG = () => svgIcon(["M18 6L6 18", "M6 6l12 12"]);
 const SEND_SVG = () => svgIcon(["M12 19V5", "M5 12l7-7 7 7"]);
 const STOP_SVG = () => {
   const ns = "http://www.w3.org/2000/svg";
@@ -384,12 +393,78 @@ export class RgrMessage extends RgrElement {
     this._isReplay = false;
   }
 
-  initUser(text) {
+  initUser(text, attachments = []) {
     this.dataset.role = "user";
     const s = String(text || "");
-    this.replaceChildren(
-      h("div", { class: "rgr-user-bubble", "data-slash": String(s.trim().startsWith("/")) }, s),
-    );
+    const atts = Array.isArray(attachments) ? attachments : [];
+    const nodes = [];
+
+    if (atts.length > 0) {
+      const imgs = atts.filter((a) => a && a.isImage && isSafeUploadUrl(a.url));
+      const files = atts.filter((a) => a && !(a.isImage && isSafeUploadUrl(a.url)));
+      const attWrap = h("div", { class: "rgr-user-attachments" });
+      if (imgs.length > 0) {
+        attWrap.appendChild(
+          h(
+            "div",
+            { class: "rgr-msg-images" },
+            ...imgs.map((img) =>
+              h(
+                "a",
+                {
+                  class: "rgr-msg-img-link",
+                  href: img.url,
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  title: `${img.name || "image"}${img.size ? ` (${fmtBytes(img.size)})` : ""}`,
+                },
+                h("img", {
+                  class: "rgr-msg-img",
+                  src: img.url,
+                  alt: img.name || "attached image",
+                  loading: "lazy",
+                }),
+              ),
+            ),
+          ),
+        );
+      }
+      if (files.length > 0) {
+        attWrap.appendChild(
+          h(
+            "div",
+            { class: "rgr-msg-files" },
+            ...files.map((f) => {
+              const safeUrl = isSafeUploadUrl(f.url) ? f.url : null;
+              return h(
+                safeUrl ? "a" : "span",
+                safeUrl
+                  ? {
+                      class: "rgr-msg-file-chip",
+                      href: safeUrl,
+                      target: "_blank",
+                      rel: "noopener noreferrer",
+                      title: f.name || "attachment",
+                    }
+                  : { class: "rgr-msg-file-chip", title: f.name || "attachment" },
+                h("span", { class: "rgr-msg-file-icon" }, FILE_SVG()),
+                h("span", { class: "rgr-msg-file-name" }, f.name || "attachment"),
+                f.size ? h("span", { class: "rgr-msg-file-size" }, fmtBytes(f.size)) : null,
+              );
+            }),
+          ),
+        );
+      }
+      nodes.push(attWrap);
+    }
+
+    if (s.length > 0 || nodes.length === 0) {
+      nodes.push(
+        h("div", { class: "rgr-user-bubble", "data-slash": String(s.trim().startsWith("/")) }, s),
+      );
+    }
+
+    this.replaceChildren(h("div", { class: "rgr-user-wrap" }, ...nodes));
   }
 
   initAssistant(opts = {}) {
@@ -635,12 +710,36 @@ export class RgrMessage extends RgrElement {
 // <rgr-composer>: dsh-style floating rounded input card with circular SVG ContextMeter
 export class RgrComposer extends RgrElement {
   mount() {
+    this._attachments = [];
+    this._nextAttId = 1;
+
+    const fileInput = h("input", {
+      type: "file",
+      multiple: true,
+      class: "rgr-file-input-hidden",
+      tabindex: "-1",
+      "aria-hidden": "true",
+    });
+
+    const attachTray = h("div", { class: "rgr-composer-attachments", hidden: true });
+
     const textarea = h("textarea", {
       class: "rgr-composer-input",
       rows: "1",
-      placeholder: "Ask RgR anything, or run /status, /effort, /memory, /compact, /eval ...",
+      placeholder: "Ask RgR anything, paste images, drop files, or run /status, /effort ...",
       "aria-label": "Message input",
     });
+
+    const attachBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "rgr-attach-btn",
+        title: "Attach images or files (or paste / drag & drop)",
+        "aria-label": "Attach images or files",
+      },
+      PAPERCLIP_SVG(),
+    );
 
     const modelNameEl = h("span", null, "deepseek-flash");
     const modelPill = h("span", { class: "rgr-model-pill" }, SPARK_SVG(), modelNameEl);
@@ -706,6 +805,8 @@ export class RgrComposer extends RgrElement {
       const streaming = store.streaming.peek();
       const connected = store.connState.peek() === "open";
       const hasText = textarea.value.trim().length > 0;
+      const uploading = this._attachments.some((a) => a.status === "uploading");
+      const readyCount = this._attachments.filter((a) => a.status === "ready").length;
       if (streaming) {
         sendBtn.dataset.mode = "stop";
         sendBtn.disabled = false;
@@ -713,24 +814,252 @@ export class RgrComposer extends RgrElement {
         sendBtn.replaceChildren(STOP_SVG());
       } else {
         sendBtn.dataset.mode = "send";
-        sendBtn.disabled = !connected || !hasText;
-        sendBtn.setAttribute("aria-label", "Send message");
+        sendBtn.disabled = !connected || uploading || (!hasText && readyCount === 0);
+        sendBtn.setAttribute("aria-label", uploading ? "Uploading attachments..." : "Send message");
         sendBtn.replaceChildren(SEND_SVG());
       }
     };
+
+    const removeAttachment = (localId) => {
+      const idx = this._attachments.findIndex((a) => a.localId === localId);
+      if (idx === -1) return;
+      const [removed] = this._attachments.splice(idx, 1);
+      if (removed.previewUrl) {
+        try {
+          URL.revokeObjectURL(removed.previewUrl);
+        } catch (_) {}
+      }
+      renderAttachments();
+      syncSendState();
+    };
+
+    const renderAttachments = () => {
+      attachTray.hidden = this._attachments.length === 0;
+      attachTray.replaceChildren(
+        ...this._attachments.map((item) => {
+          const removeBtn = h(
+            "button",
+            {
+              type: "button",
+              class: "rgr-att-remove",
+              title: "Remove attachment",
+              "aria-label": `Remove ${item.name}`,
+              onClick: (e) => {
+                e.stopPropagation();
+                removeAttachment(item.localId);
+              },
+            },
+            CLOSE_XS_SVG(),
+          );
+          if (item.isImage && (item.previewUrl || item.meta?.url)) {
+            return h(
+              "div",
+              {
+                class: "rgr-att-thumb",
+                "data-status": item.status,
+                title: item.error || `${item.name} (${fmtBytes(item.size)})`,
+              },
+              h("img", {
+                src: item.previewUrl || item.meta.url,
+                alt: item.name,
+              }),
+              item.status === "uploading" ? h("span", { class: "rgr-att-badge" }, "…") : null,
+              item.status === "error" ? h("span", { class: "rgr-att-badge", "data-err": "true" }, "!") : null,
+              removeBtn,
+            );
+          }
+          return h(
+            "div",
+            {
+              class: "rgr-att-chip",
+              "data-status": item.status,
+              title: item.error || `${item.name} (${fmtBytes(item.size)})`,
+            },
+            h("span", { class: "rgr-att-chip-icon" }, FILE_SVG()),
+            h("span", { class: "rgr-att-chip-name" }, item.name),
+            h(
+              "span",
+              { class: "rgr-att-chip-meta" },
+              item.status === "uploading"
+                ? "uploading…"
+                : item.status === "error"
+                  ? "failed"
+                  : fmtBytes(item.size),
+            ),
+            removeBtn,
+          );
+        }),
+      );
+    };
+
+    const uploadOne = async (item, file) => {
+      try {
+        const res = await fetch("/api/uploads", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "X-File-Name": encodeURIComponent(file.name || "upload"),
+            "Content-Type": file.type || "application/octet-stream",
+          },
+          body: file,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || `Upload failed (HTTP ${res.status})`);
+        }
+        item.status = "ready";
+        item.meta = data;
+        item.isImage = Boolean(data.isImage);
+        item.name = data.name || item.name;
+        item.size = data.size ?? item.size;
+      } catch (err) {
+        item.status = "error";
+        item.error = err?.message || "Upload failed";
+        this.dispatchEvent(
+          new CustomEvent("rgr-upload-error", { bubbles: true, detail: { message: item.error } }),
+        );
+      } finally {
+        renderAttachments();
+        syncSendState();
+      }
+    };
+
+    const enqueueFiles = (fileList) => {
+      const incoming = Array.from(fileList || []).filter(Boolean);
+      if (incoming.length === 0) return;
+      let added = false;
+      for (const file of incoming) {
+        if (file.size <= 0) {
+          this.dispatchEvent(
+            new CustomEvent("rgr-upload-error", {
+              bubbles: true,
+              detail: { message: `Cannot attach empty file: ${file.name || "attachment"}` },
+            }),
+          );
+          continue;
+        }
+        if (file.size > MAX_UPLOAD_BYTES) {
+          this.dispatchEvent(
+            new CustomEvent("rgr-upload-error", {
+              bubbles: true,
+              detail: {
+                message: `${file.name || "File"} exceeds ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB limit`,
+              },
+            }),
+          );
+          continue;
+        }
+        const isImg = /^image\/(png|jpeg|webp|gif)$/i.test(file.type || "");
+        const item = {
+          localId: this._nextAttId++,
+          name: file.name || (isImg ? "pasted-image.png" : "attachment"),
+          size: file.size,
+          isImage: isImg,
+          previewUrl: isImg ? URL.createObjectURL(file) : null,
+          status: "uploading",
+          meta: null,
+          error: null,
+        };
+        this._attachments.push(item);
+        added = true;
+        void uploadOne(item, file);
+      }
+      if (added) {
+        renderAttachments();
+        syncSendState();
+      }
+    };
+    this._enqueueFiles = enqueueFiles;
+
+    this._cleanups.push(() => {
+      for (const a of this._attachments) {
+        if (a.previewUrl) {
+          try {
+            URL.revokeObjectURL(a.previewUrl);
+          } catch (_) {}
+        }
+      }
+      this._attachments = [];
+    });
 
     const submit = () => {
       if (store.streaming.peek()) {
         this.dispatchEvent(new CustomEvent("rgr-cancel", { bubbles: true }));
         return;
       }
+      if (store.connState.peek() !== "open") return;
+      if (this._attachments.some((a) => a.status === "uploading")) return;
       const text = textarea.value.trim();
-      if (!text || store.connState.peek() !== "open") return;
+      const ready = this._attachments.filter((a) => a.status === "ready" && a.meta).map((a) => a.meta);
+      const failed = this._attachments.filter((a) => a.status === "error");
+      if (!text && ready.length === 0) {
+        if (failed.length > 0) {
+          this.dispatchEvent(
+            new CustomEvent("rgr-upload-error", {
+              bubbles: true,
+              detail: { message: "Remove or re-upload failed attachments before sending" },
+            }),
+          );
+        }
+        return;
+      }
+
       textarea.value = "";
+      for (const a of this._attachments) {
+        if (a.status !== "error" && a.previewUrl) {
+          try {
+            URL.revokeObjectURL(a.previewUrl);
+          } catch (_) {}
+        }
+      }
+      this._attachments = failed;
+      if (failed.length > 0) {
+        this.dispatchEvent(
+          new CustomEvent("rgr-upload-error", {
+            bubbles: true,
+            detail: { message: `${failed.length} failed attachment(s) were not sent` },
+          }),
+        );
+      }
+      renderAttachments();
       autoResize();
       syncSendState();
-      this.dispatchEvent(new CustomEvent("rgr-send", { bubbles: true, detail: { text } }));
+      this.dispatchEvent(
+        new CustomEvent("rgr-send", { bubbles: true, detail: { text, attachments: ready } }),
+      );
     };
+
+    this.listen(attachBtn, "click", () => {
+      fileInput.value = "";
+      fileInput.click();
+    });
+
+    this.listen(fileInput, "change", () => {
+      if (fileInput.files && fileInput.files.length > 0) {
+        enqueueFiles(fileInput.files);
+      }
+    });
+
+    this.listen(textarea, "paste", (ev) => {
+      const dt = ev.clipboardData;
+      if (!dt) return;
+      const files = [];
+      if (dt.files && dt.files.length > 0) {
+        files.push(...dt.files);
+      } else if (dt.items) {
+        for (const item of dt.items) {
+          if (item.kind === "file") {
+            const f = item.getAsFile();
+            if (f) files.push(f);
+          }
+        }
+      }
+      if (files.length > 0) {
+        const hasPlainText = Boolean(dt.getData("text/plain"));
+        if (!hasPlainText) ev.preventDefault();
+        enqueueFiles(files);
+      }
+    });
 
     this.listen(textarea, "input", () => {
       autoResize();
@@ -769,11 +1098,13 @@ export class RgrComposer extends RgrElement {
     const card = h(
       "div",
       { class: "rgr-composer-card" },
+      fileInput,
+      attachTray,
       textarea,
       h(
         "div",
         { class: "rgr-composer-bar" },
-        h("div", { class: "rgr-composer-meta" }, modelPill, effortBtn, ctxMeterBtn),
+        h("div", { class: "rgr-composer-meta" }, attachBtn, modelPill, effortBtn, ctxMeterBtn),
         h(
           "div",
           { class: "rgr-composer-right" },
@@ -783,8 +1114,37 @@ export class RgrComposer extends RgrElement {
       ),
     );
 
+    let dragDepth = 0;
+    this.listen(card, "dragenter", (ev) => {
+      if (!ev.dataTransfer?.types?.includes("Files")) return;
+      ev.preventDefault();
+      dragDepth += 1;
+      card.dataset.dragging = "true";
+    });
+    this.listen(card, "dragover", (ev) => {
+      if (!ev.dataTransfer?.types?.includes("Files")) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "copy";
+    });
+    this.listen(card, "dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) card.dataset.dragging = "false";
+    });
+    this.listen(card, "drop", (ev) => {
+      ev.preventDefault();
+      dragDepth = 0;
+      card.dataset.dragging = "false";
+      if (ev.dataTransfer?.files?.length) {
+        enqueueFiles(ev.dataTransfer.files);
+      }
+    });
+
     this.replaceChildren(card);
     this._textarea = textarea;
+  }
+
+  addFiles(fileList) {
+    this._enqueueFiles?.(fileList);
   }
 
   focusInput() {
@@ -797,6 +1157,13 @@ export class RgrComposer extends RgrElement {
     this._textarea.dispatchEvent(new Event("input"));
     this._textarea.focus();
   }
+}
+
+export function fmtBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
 }
 
 export function fmtCompact(n) {

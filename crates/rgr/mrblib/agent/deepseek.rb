@@ -5,6 +5,8 @@
 module Rgr
   module Agent
     class DeepSeekClient
+      MAX_INLINE_IMAGE_TURNS = 2
+
       def initialize(config)
         @config = config
       end
@@ -45,7 +47,15 @@ module Rgr
       # Returns `{ text:, reasoning:, tool_calls:, usage:, finish_reason: }`.
       def stream_turn(system_prompt:, messages:, cancel:, on_text:, on_thought:, tools: nil)
         api_messages = [{ role: "system", content: system_prompt }]
-        messages.each { |m| api_messages << to_deepseek_message(m) }
+        img_indices = []
+        messages.each_with_index do |m, idx|
+          c = m["content"]
+          img_indices << idx if c.is_a?(Array) && c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+        end
+        keep_from = img_indices.length > MAX_INLINE_IMAGE_TURNS ? img_indices[-MAX_INLINE_IMAGE_TURNS] : 0
+        messages.each_with_index do |m, idx|
+          api_messages << to_deepseek_message(m, include_images: idx >= keep_from)
+        end
 
         tool_defs = (tools || [CODE_EVAL_TOOL]).map do |t|
           {
@@ -156,7 +166,7 @@ module Rgr
 
       private
 
-      def to_deepseek_message(msg)
+      def to_deepseek_message(msg, include_images: true)
         case msg["role"]
         when "assistant"
           out = { role: "assistant", content: msg["content"] }
@@ -183,7 +193,36 @@ module Rgr
             content: msg["content"].to_s
           }
         else
-          { role: msg["role"], content: msg["content"].to_s }
+          content = msg["content"]
+          if content.is_a?(Array)
+            parts = []
+            content.each do |part|
+              next unless part.is_a?(Hash)
+              case part["type"].to_s
+              when "text"
+                parts << { type: "text", text: part["text"].to_s }
+              when "image_url"
+                if include_images
+                  iu = part["image_url"]
+                  url = iu.is_a?(Hash) ? (iu["url"] || iu[:url]).to_s : iu.to_s
+                  parts << { type: "image_url", image_url: { url: url } } unless url.empty?
+                else
+                  meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
+                  label = meta["name"] || "image"
+                  path_hint = meta["path"] ? " (#{meta['path']})" : ""
+                  parts << { type: "text", text: "[earlier image omitted: #{label}#{path_hint}]" }
+                end
+              end
+            end
+            if include_images && parts.any? { |p| p[:type] == "image_url" }
+              { role: msg["role"], content: parts }
+            else
+              text_only = parts.map { |p| p[:text].to_s }.reject(&:empty?).join("\n")
+              { role: msg["role"], content: text_only }
+            end
+          else
+            { role: msg["role"], content: content.to_s }
+          end
         end
       end
 

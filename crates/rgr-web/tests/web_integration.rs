@@ -565,3 +565,173 @@ async fn web_server_oauth_callback_validates_state_and_delivers_code() {
     server.shutdown().await.expect("clean shutdown");
     agent_task.await.expect("agent task exited");
 }
+
+async fn raw_upload_post(
+    port: u16,
+    token: &str,
+    origin: &str,
+    filename: &str,
+    content_type: &str,
+    body: &[u8],
+) -> String {
+    let mut req = format!(
+        "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: rgr_session={token}\r\nOrigin: {origin}\r\nX-File-Name: {filename}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    req.extend_from_slice(body);
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    tokio::io::AsyncWriteExt::write_all(&mut stream, &req)
+        .await
+        .expect("write upload");
+    let mut resp = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp)
+        .await
+        .expect("read upload resp");
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+async fn get_authed_path(port: u16, token: &str, path: &str) -> String {
+    raw_http_request(
+        port,
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: rgr_session={token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await
+}
+
+async fn assert_upload_xss_and_edge_cases(port: u16, token: &str, origin: &str) {
+    // 3. HTML spoofed as `image/png` must NOT be treated as image and must serve as `attachment`.
+    let html_resp = raw_upload_post(
+        port,
+        token,
+        origin,
+        "evil.html",
+        "image/png",
+        b"<script>alert(1)</script>",
+    )
+    .await;
+    assert!(html_resp.starts_with("HTTP/1.1 201"), "got: {html_resp}");
+    let html_meta: serde_json::Value =
+        serde_json::from_str(html_resp.split("\r\n\r\n").nth(1).expect("html json"))
+            .expect("parse html meta");
+    assert_eq!(html_meta["isImage"], false);
+
+    let get_html = get_authed_path(port, token, html_meta["url"].as_str().expect("html url")).await;
+    let lower_html = get_html.to_ascii_lowercase();
+    assert!(lower_html.contains("content-disposition: attachment"));
+    assert!(lower_html.contains("x-content-type-options: nosniff"));
+
+    // 4. Empty upload -> 400 Bad Request; long filename keeps `.csv` extension.
+    let empty_resp = raw_upload_post(port, token, origin, "empty.txt", "text/plain", b"").await;
+    assert!(empty_resp.starts_with("HTTP/1.1 400"), "got: {empty_resp}");
+
+    let long_csv = format!("{}.csv", "metrics_".repeat(20));
+    let csv_resp = raw_upload_post(port, token, origin, &long_csv, "text/csv", b"a,b\n1,2\n").await;
+    assert!(csv_resp.starts_with("HTTP/1.1 201"), "got: {csv_resp}");
+    let csv_meta: serde_json::Value =
+        serde_json::from_str(csv_resp.split("\r\n\r\n").nth(1).expect("csv json"))
+            .expect("parse csv meta");
+    let csv_url = csv_meta["url"].as_str().expect("csv url");
+    assert!(
+        std::path::Path::new(csv_url)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv")),
+        "expected .csv preserved: {csv_url}"
+    );
+    let get_csv = get_authed_path(port, token, csv_url).await;
+    assert!(
+        get_csv
+            .to_ascii_lowercase()
+            .contains("content-type: text/csv"),
+        "got: {get_csv}"
+    );
+}
+
+#[tokio::test]
+async fn web_server_upload_endpoint_enforces_auth_origin_sniffs_images_and_blocks_xss() {
+    let base_tmp = std::env::temp_dir().join(format!(
+        "rgr_web_upload_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let web_dir = base_tmp.join("web");
+    std::fs::create_dir_all(&web_dir).expect("create web dir");
+
+    let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
+    let agent_task = spawn_fake_agent(agent_ep);
+    let server = start_web_server(
+        WebServerConfig {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir,
+            token_file: None,
+            rotate_token: false,
+            browser_open: BrowserOpen::Never,
+        },
+        client_ep,
+    )
+    .await
+    .expect("start upload web server");
+    let port = server.addr().port();
+    let token = server.token().as_str().to_owned();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    // 1. Unauthenticated -> 401; cross-origin -> 403.
+    let unauth = raw_http_request(
+        port,
+        &format!(
+            "POST /api/uploads HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+        ),
+    )
+    .await;
+    assert!(unauth.starts_with("HTTP/1.1 401"), "got: {unauth}");
+
+    let cross = raw_upload_post(
+        port,
+        &token,
+        "https://evil.example",
+        "x.txt",
+        "text/plain",
+        b"test",
+    )
+    .await;
+    assert!(cross.starts_with("HTTP/1.1 403"), "got: {cross}");
+
+    // 2. Valid PNG upload -> 201 Created + inline safe raster serving.
+    let png_resp = raw_upload_post(
+        port,
+        &token,
+        &origin,
+        "shot.png",
+        "application/octet-stream",
+        b"\x89PNG\r\n\x1a\nfake-png-bytes",
+    )
+    .await;
+    assert!(png_resp.starts_with("HTTP/1.1 201"), "got: {png_resp}");
+    let png_meta: serde_json::Value =
+        serde_json::from_str(png_resp.split("\r\n\r\n").nth(1).expect("json body"))
+            .expect("parse upload JSON");
+    assert_eq!(png_meta["isImage"], true);
+    assert_eq!(png_meta["mimeType"], "image/png");
+
+    let get_png = get_authed_path(port, &token, png_meta["url"].as_str().expect("url")).await;
+    let lower_png = get_png.to_ascii_lowercase();
+    assert!(get_png.starts_with("HTTP/1.1 200"), "got: {get_png}");
+    assert!(lower_png.contains("content-type: image/png"));
+    assert!(lower_png.contains("content-disposition: inline"));
+    assert!(lower_png.contains("x-content-type-options: nosniff"));
+    assert!(lower_png.contains("immutable"));
+
+    assert_upload_xss_and_edge_cases(port, &token, &origin).await;
+
+    server.shutdown().await.expect("clean shutdown");
+    agent_task.await.expect("agent task exited");
+    let _ = std::fs::remove_dir_all(&base_tmp);
+}

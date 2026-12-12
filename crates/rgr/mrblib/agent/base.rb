@@ -749,7 +749,13 @@ module Rgr
         "end_turn"
       end
 
-      def handle_llm_turn(sid, session, text, cancel)
+      MAX_INLINE_TEXT_ATTACHMENT_BYTES = 32 * 1024
+      MAX_VISION_IMAGE_BYTES = 15 * 1024 * 1024
+      MAX_VISION_TOTAL_BYTES = 24 * 1024 * 1024
+      MAX_RETAINED_IMAGE_TURNS = 2
+      VISION_IMAGE_MIMES = %w[image/png image/jpeg image/webp image/gif].freeze
+
+      def handle_llm_turn(sid, session, text, cancel, attachments: [])
         unless @config.configured?
           emit_text(
             sid,
@@ -761,9 +767,11 @@ module Rgr
         end
 
         run_hooks(self.class.before_turn_hooks, sid, session, text)
-        publish("turn:started", { session_id: sid, text: text[0, 200] }, source: "Rgr::Agent::Base")
+        publish("turn:started", { session_id: sid, text: text[0, 200], attachments: attachments.length }, source: "Rgr::Agent::Base")
 
-        session.messages << { "role" => "user", "content" => text }
+        llm_content = build_user_llm_content(text, attachments)
+        session.messages << { "role" => "user", "content" => llm_content }
+        prune_old_inline_images!(session, keep: MAX_RETAINED_IMAGE_TURNS)
         system_prompt = build_system_prompt(session: session)
         begin
           system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "auto context threshold")
@@ -1567,11 +1575,233 @@ module Rgr
       end
 
       def extract_prompt_text(prompt)
-        return prompt.to_s unless prompt.is_a?(Array)
-        prompt
-          .select { |p| p.is_a?(Hash) && p["type"] == "text" }
-          .map { |p| p["text"].to_s }
-          .join("\n")
+        text, _attachments = extract_prompt_parts(prompt)
+        text
+      end
+
+      def extract_prompt_parts(prompt)
+        return [prompt.to_s, []] unless prompt.is_a?(Array)
+        texts = []
+        attachments = []
+        prompt.each do |p|
+          next unless p.is_a?(Hash)
+          kind = p["type"].to_s
+          case kind
+          when "text"
+            texts << p["text"].to_s
+          when "image", "file", "resource"
+            mime = (p["mimeType"] || p["mime_type"] || "application/octet-stream").to_s
+            is_img = p.key?("isImage") ? !!p["isImage"] : (kind == "image" || VISION_IMAGE_MIMES.include?(mime.downcase))
+            attachments << {
+              "id" => p["id"],
+              "name" => (p["name"] || (is_img ? "image" : "attachment")).to_s,
+              "mimeType" => mime,
+              "size" => p["size"].to_i,
+              "isImage" => is_img,
+              "url" => p["url"],
+              "path" => p["path"],
+              "data" => p["data"]
+            }
+          end
+        end
+        [texts.join("\n"), attachments]
+      end
+
+      def safe_upload_url(url)
+        return nil unless url.is_a?(String)
+        return nil unless url.start_with?("/uploads/")
+        return nil if url.include?("?") || url.include?("#") || url.include?("\\") || url.include?("..")
+        return nil unless url.index("/", 9).nil?
+        url.length > 9 ? url : nil
+      end
+
+      def safe_upload_path(raw_path)
+        return nil if raw_path.nil? || raw_path.to_s.empty?
+        uploads_dir = File.join(Rgr::Agent.rgr_dir, "uploads")
+        return nil unless File.directory?(uploads_dir)
+        uploads_root = File.realpath(uploads_dir)
+        candidate = raw_path.to_s
+        return nil unless File.file?(candidate)
+        real = File.realpath(candidate)
+        return nil unless File.dirname(real) == uploads_root && File.file?(real)
+        real
+      rescue SystemCallError
+        nil
+      end
+
+      def valid_utf8_text?(raw)
+        return false if raw.include?("\0")
+        bytes = raw.bytes
+        i = 0
+        len = bytes.length
+        ctrl = 0
+        while i < len
+          b = bytes[i]
+          if b < 0x80
+            ctrl += 1 if b < 0x20 && b != 9 && b != 10 && b != 12 && b != 13 && b != 27
+            i += 1
+          elsif b >= 0xC2 && b <= 0xDF
+            return false if i + 1 >= len
+            return false unless (bytes[i + 1] & 0xC0) == 0x80
+            i += 2
+          elsif b >= 0xE0 && b <= 0xEF
+            return false if i + 2 >= len
+            b1 = bytes[i + 1]
+            b2 = bytes[i + 2]
+            return false unless (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80
+            return false if b == 0xE0 && b1 < 0xA0
+            return false if b == 0xED && b1 >= 0xA0
+            i += 3
+          elsif b >= 0xF0 && b <= 0xF4
+            return false if i + 3 >= len
+            b1 = bytes[i + 1]
+            b2 = bytes[i + 2]
+            b3 = bytes[i + 3]
+            return false unless (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80
+            return false if b == 0xF0 && b1 < 0x90
+            return false if b == 0xF4 && b1 >= 0x90
+            i += 4
+          else
+            return false
+          end
+        end
+        len == 0 || (ctrl * 100) <= (len * 2)
+      end
+
+      def fenced_attachment_block(text)
+        max_run = 0
+        cur = 0
+        text.each_byte do |b|
+          if b == 96 # '`'
+            cur += 1
+            max_run = cur if cur > max_run
+          else
+            cur = 0
+          end
+        end
+        fence = "`" * (max_run >= 3 ? max_run + 1 : 3)
+        "#{fence}\n#{text}\n#{fence}"
+      end
+
+      def prune_old_inline_images!(session, keep: MAX_RETAINED_IMAGE_TURNS)
+        img_indices = []
+        session.messages.each_with_index do |m, idx|
+          c = m["content"]
+          next unless c.is_a?(Array)
+          img_indices << idx if c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+        end
+        return if img_indices.length <= keep
+
+        drop_count = img_indices.length - keep
+        img_indices.first(drop_count).each do |idx|
+          msg = session.messages[idx]
+          parts = msg["content"]
+          next unless parts.is_a?(Array)
+          msg["content"] = parts.map do |part|
+            if part.is_a?(Hash) && part["type"].to_s == "image_url"
+              meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
+              label = meta["name"] || "image"
+              path_hint = meta["path"] ? " (#{meta['path']})" : ""
+              { "type" => "text", "text" => "[earlier image omitted from payload: #{label}#{path_hint}]" }
+            else
+              part
+            end
+          end
+        end
+      end
+
+      def ui_attachments_summary(attachments)
+        attachments.map do |att|
+          {
+            "id" => att["id"],
+            "name" => att["name"],
+            "mimeType" => att["mimeType"],
+            "size" => att["size"],
+            "isImage" => !!att["isImage"],
+            "url" => safe_upload_url(att["url"])
+          }
+        end
+      end
+
+      def build_user_llm_content(text, attachments)
+        return text if attachments.nil? || attachments.empty?
+
+        notes = []
+        image_blocks = []
+        total_image_bytes = 0
+        attachments.each do |att|
+          name = att["name"].to_s
+          mime = att["mimeType"].to_s.downcase
+          path = safe_upload_path(att["path"])
+          size = att["size"].to_i
+          is_img = !!att["isImage"] && VISION_IMAGE_MIMES.include?(mime)
+
+          if is_img
+            b64 = nil
+            if att["data"].is_a?(String) && !att["data"].empty?
+              approx_bytes = (att["data"].bytesize * 3) / 4
+              if approx_bytes <= MAX_VISION_IMAGE_BYTES && (total_image_bytes + approx_bytes) <= MAX_VISION_TOTAL_BYTES
+                b64 = att["data"]
+                total_image_bytes += approx_bytes
+              end
+            elsif path
+              begin
+                disk_size = File.size(path)
+                size = disk_size if size <= 0
+                if disk_size > 0 && disk_size <= MAX_VISION_IMAGE_BYTES && (total_image_bytes + disk_size) <= MAX_VISION_TOTAL_BYTES
+                  raw = File.open(path, "rb") { |f| f.read }.to_s
+                  if raw.bytesize <= MAX_VISION_IMAGE_BYTES && (total_image_bytes + raw.bytesize) <= MAX_VISION_TOTAL_BYTES
+                    b64 = Base64.strict_encode64(raw)
+                    total_image_bytes += raw.bytesize
+                  end
+                end
+              rescue SystemCallError
+                b64 = nil
+              end
+            end
+
+            if b64
+              image_blocks << {
+                "type" => "image_url",
+                "image_url" => { "url" => "data:#{mime};base64,#{b64}" },
+                "_meta" => { "name" => name, "path" => path, "mime" => mime }
+              }
+              path_info = path ? " (saved at `#{path}`)" : ""
+              notes << "[Attached image: `#{name}` (#{mime}, #{size} bytes)#{path_info}]"
+            elsif path
+              notes << "[Attached image `#{name}` exceeds inline vision budget or unreadable; saved at `#{path}`]"
+            else
+              notes << "[Attached image `#{name}` unavailable]"
+            end
+          elsif path
+            begin
+              disk_size = File.size(path)
+              size = disk_size if size <= 0
+              if disk_size > 0 && disk_size <= MAX_INLINE_TEXT_ATTACHMENT_BYTES
+                raw = File.open(path, "rb") { |f| f.read }.to_s
+                if raw.bytesize <= MAX_INLINE_TEXT_ATTACHMENT_BYTES && valid_utf8_text?(raw)
+                  notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes, path: `#{path}`)]\n#{fenced_attachment_block(raw)}"
+                else
+                  notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes) saved at `#{path}` — inspect via `code_eval`]"
+                end
+              else
+                notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes) saved at `#{path}` — inspect via `code_eval`]"
+              end
+            rescue SystemCallError
+              notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes) unreadable]"
+            end
+          else
+            notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes)]"
+          end
+        end
+
+        base_text = text.to_s.strip
+        base_text = "Please inspect the attached item(s)." if base_text.empty?
+        combined = notes.empty? ? base_text : "#{base_text}\n\n#{notes.join("\n\n")}"
+
+        return combined if image_blocks.empty?
+
+        [{ "type" => "text", "text" => combined }] + image_blocks
       end
 
       def trigger_deferred_reboot_if_pending
@@ -1677,22 +1907,28 @@ module Rgr
         @agent.on_prompt do |params, cancel|
           sid = params["sessionId"].to_s
           session = ensure_session(sid)
-          text = extract_prompt_text(params["prompt"])
+          text, attachments = extract_prompt_parts(params["prompt"])
 
           stop_reason =
             begin
               session.with_turn_lock(cancel) do
-                if session.title == "New Chat" && !text.strip.empty?
-                  clean = text.strip.gsub(/\s+/, " ")
-                  session.title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
+                if session.title == "New Chat"
+                  title_src = text.strip
+                  title_src = "📎 #{attachments.first['name']}" if title_src.empty? && !attachments.empty?
+                  unless title_src.empty?
+                    clean = title_src.gsub(/\s+/, " ")
+                    session.title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
+                  end
                 end
-                session.record_event("user_message", text: text)
+                event_fields = { text: text }
+                event_fields[:attachments] = ui_attachments_summary(attachments) unless attachments.empty?
+                session.record_event("user_message", event_fields)
 
                 reason =
-                  if text.start_with?("/")
+                  if attachments.empty? && text.start_with?("/")
                     handle_slash_command(sid, session, text, cancel)
                   else
-                    handle_llm_turn(sid, session, text, cancel)
+                    handle_llm_turn(sid, session, text, cancel, attachments: attachments)
                   end
 
                 session.record_event("turn_end", stopReason: reason, usage: session.last_usage)

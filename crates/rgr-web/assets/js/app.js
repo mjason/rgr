@@ -582,7 +582,22 @@ class RgrApp extends RgrElement {
       this.scrollToBottom();
     });
 
-    this.listen(this, "rgr-send", (ev) => this.sendPrompt(ev.detail.text));
+    this.listen(this, "rgr-send", (ev) => this.sendPrompt(ev.detail.text, ev.detail.attachments || []));
+    this.listen(this, "rgr-upload-error", (ev) => {
+      showToast(ev.detail?.message || "Attachment upload failed", "danger");
+    });
+    this.listen(this._transcriptWrap, "dragover", (ev) => {
+      if (ev.dataTransfer?.types?.includes("Files")) {
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = "copy";
+      }
+    });
+    this.listen(this._transcriptWrap, "drop", (ev) => {
+      if (ev.dataTransfer?.files?.length) {
+        ev.preventDefault();
+        this._composer?.addFiles(ev.dataTransfer.files);
+      }
+    });
     this.listen(this, "rgr-cancel", () => {
       const sid = store.activeSessionId.peek();
       if (sid) {
@@ -1045,7 +1060,7 @@ class RgrApp extends RgrElement {
       case "user_message": {
         this.finalizeCurrentAssistant();
         const el = document.createElement("rgr-message");
-        el.initUser(ev.text || "");
+        el.initUser(ev.text || "", ev.attachments || []);
         this._transcript.appendChild(el);
         store.hasMessages.value = true;
         break;
@@ -1148,26 +1163,44 @@ class RgrApp extends RgrElement {
     });
   }
 
-  async sendPrompt(text) {
+  async sendPrompt(text, attachments = []) {
     const trimmed = String(text || "").trim();
-    if (!trimmed) return;
+    const atts = Array.isArray(attachments) ? attachments : [];
+    if (!trimmed && atts.length === 0) return;
     const sid = store.activeSessionId.peek();
     if (!sid) return;
 
     this.finalizeCurrentAssistant();
     const userEl = document.createElement("rgr-message");
-    userEl.initUser(trimmed);
+    userEl.initUser(trimmed, atts);
     this._transcript.appendChild(userEl);
     store.hasMessages.value = true;
     this._autoScroll = true;
     this._jumpBtn.hidden = true;
     this.scrollToBottom();
 
+    const promptBlocks = [];
+    if (trimmed) {
+      promptBlocks.push({ type: "text", text: trimmed });
+    }
+    for (const att of atts) {
+      promptBlocks.push({
+        type: att.isImage ? "image" : "file",
+        id: att.id,
+        name: att.name,
+        mimeType: att.mimeType,
+        size: att.size,
+        isImage: Boolean(att.isImage),
+        url: att.url,
+        path: att.path,
+      });
+    }
+
     store.streaming.value = true;
     try {
       await acp.call("session/prompt", {
         sessionId: sid,
-        prompt: [{ type: "text", text: trimmed }],
+        prompt: promptBlocks,
       });
     } catch (err) {
       this.ensureAssistantMessage().appendText(`\n\n**[Error]** ${err?.message || String(err)}`);

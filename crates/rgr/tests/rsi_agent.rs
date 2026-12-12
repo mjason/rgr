@@ -2485,3 +2485,185 @@ fn oauth_start_auth_is_non_blocking_in_sandbox_and_completes_in_main_vm() {
     mock_handle.join().expect("mock oauth server finished");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn spawn_mock_vision_deepseek() -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock vision server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept vision request");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = read_http_request(&mut stream);
+        assert!(
+            req.contains("\"type\":\"image_url\"")
+                && req.contains("data:image/png;base64,")
+                && req.contains("hello-from-attached-note")
+                && req.contains("shot.png")
+                && !req.contains("DEEPSEEK_API_KEY=test-key"),
+            "multimodal request missing expected fields or leaked outside-uploads path:\n{req}"
+        );
+        let chunk = json!({
+            "choices": [{ "index": 0, "delta": { "content": "Saw the PNG and note!" } }],
+            "usage": { "prompt_tokens": 1120, "completion_tokens": 8 }
+        });
+        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    });
+    (addr, handle)
+}
+
+fn build_multimodal_prompt(
+    png_path: &std::path::Path,
+    note_path: &std::path::Path,
+    outside_env_path: &std::path::Path,
+) -> Value {
+    json!([
+        { "type": "text", "text": "Inspect these" },
+        {
+            "type": "image",
+            "id": "abc123-shot.png",
+            "name": "shot.png",
+            "mimeType": "image/png",
+            "size": 24,
+            "isImage": true,
+            "url": "/uploads/abc123-shot.png",
+            "path": png_path.to_string_lossy()
+        },
+        {
+            "type": "file",
+            "id": "def456-note.txt",
+            "name": "note.txt",
+            "mimeType": "text/plain",
+            "size": 25,
+            "isImage": false,
+            "url": "/uploads/def456-note.txt",
+            "path": note_path.to_string_lossy()
+        },
+        {
+            "type": "file",
+            "id": "escape-attempt",
+            "name": "leak.env",
+            "mimeType": "text/plain",
+            "size": 64,
+            "isImage": false,
+            "url": "javascript:alert(1)",
+            "path": outside_env_path.to_string_lossy()
+        }
+    ])
+}
+
+#[test]
+fn multimodal_image_and_file_attachments_reach_deepseek_and_replay_cleanly() {
+    let (addr, server_handle) = spawn_mock_vision_deepseek();
+
+    let tmp = unique_tmp_dir("rgr_multimodal_e2e");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+    rgr_init_isolated(&tmp);
+
+    fs::write(
+        tmp.join(".rgr/.env"),
+        format!(
+            "DEEPSEEK_API_KEY=test-key\nDEEPSEEK_BASE_URL=http://{addr}/v1\nDEEPSEEK_MODEL=deepseek-flash\n"
+        ),
+    )
+    .expect("write .rgr/.env");
+
+    let uploads = tmp.join(".rgr/uploads");
+    fs::create_dir_all(&uploads).expect("create uploads dir");
+    let png_path = uploads.join("abc123-shot.png");
+    let note_path = uploads.join("def456-note.txt");
+    fs::write(&png_path, b"\x89PNG\r\n\x1a\nfake-png-content").expect("write png");
+    fs::write(&note_path, "hello-from-attached-note\n").expect("write note");
+
+    let mut child = spawn_acp_child(&tmp);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    );
+    let (new_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": build_multimodal_prompt(&png_path, &note_path, &tmp.join(".rgr/.env"))
+            }
+        }),
+    );
+    let (prompt_resp, notifs) = read_until_response(&mut stdout, 3);
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+    let reply_text: String = notifs
+        .iter()
+        .filter_map(|n| {
+            n.pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert!(
+        reply_text.contains("Saw the PNG and note!"),
+        "got: {reply_text}"
+    );
+
+    // Replay must carry lightweight attachments metadata without raw base64 blobs or unsafe URLs.
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "rgr/session/replay",
+            "params": { "sessionId": sid, "afterSeq": 0 }
+        }),
+    );
+    let (replay_resp, _) = read_until_response(&mut stdout, 4);
+    let replay_json = replay_resp.to_string();
+    assert!(replay_json.contains("/uploads/abc123-shot.png"));
+    assert!(replay_json.contains("/uploads/def456-note.txt"));
+    assert!(!replay_json.contains("data:image/png;base64,"));
+    assert!(!replay_json.contains("javascript:alert(1)"));
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+    server_handle.join().expect("mock vision server finished");
+
+    // Restarting the agent must reconstruct attachment references from persisted events & FTS5.
+    let mut child2 = spawn_acp_child(&tmp);
+    let mut stdin2 = child2.stdin.take().expect("stdin2");
+    let mut stdout2 = BufReader::new(child2.stdout.take().expect("stdout2"));
+    send_rpc(
+        &mut stdin2,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout2, 10);
+
+    let search_out = prompt_text_output(&mut stdin2, &mut stdout2, 11, &sid, "/search shot.png");
+    assert!(
+        search_out.contains("shot.png"),
+        "expected FTS5 search to find attached filename: {search_out}"
+    );
+
+    drop(stdin2);
+    assert!(child2.wait().expect("wait child2").success());
+    let _ = fs::remove_dir_all(&tmp);
+}

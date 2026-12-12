@@ -340,9 +340,24 @@ module Rgr
           when "user_message"
             flush_assistant.call
             txt = ev["text"].to_s
-            if title == "New Chat" && !txt.strip.empty?
-              clean = txt.strip.gsub(/\s+/, " ")
-              title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
+            atts = ev["attachments"].is_a?(Array) ? ev["attachments"] : []
+            if title == "New Chat"
+              title_src = txt.strip
+              first_att = atts.first
+              title_src = "📎 #{first_att['name']}" if title_src.empty? && first_att.is_a?(Hash) && !first_att["name"].to_s.empty?
+              unless title_src.empty?
+                clean = title_src.gsub(/\s+/, " ")
+                title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
+              end
+            end
+            unless atts.empty?
+              att_notes = atts.select { |a| a.is_a?(Hash) }.map do |a|
+                kind = a["isImage"] ? "image" : "file"
+                "[Attached #{kind}: `#{a['name'] || 'attachment'}` (#{a['mimeType'] || 'application/octet-stream'}, #{a['size'].to_i} bytes)]"
+              end
+              unless att_notes.empty?
+                txt = txt.strip.empty? ? att_notes.join("\n") : "#{txt}\n\n#{att_notes.join("\n")}"
+              end
             end
             messages << { "role" => "user", "content" => txt }
           when "thought_chunk"
@@ -368,7 +383,10 @@ module Rgr
         case type_str
         when "user_message"
           txt = ev["text"].to_s
-          txt.lstrip.start_with?("/search") ? "" : txt
+          return "" if txt.lstrip.start_with?("/search")
+          atts = ev["attachments"].is_a?(Array) ? ev["attachments"] : []
+          att_names = atts.select { |a| a.is_a?(Hash) }.map { |a| a["name"].to_s }.reject(&:empty?)
+          att_names.empty? ? txt : "#{txt}\n#{att_names.join(' ')}".strip
         when "text_chunk"
           ev["text"].to_s
         when "tool_call"
