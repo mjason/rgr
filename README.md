@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh 
 Pin a specific version or install directory:
 
 ```sh
-RGR_VERSION=v0.2.6 RGR_INSTALL_DIR="$HOME/.local/bin" \
+RGR_VERSION=v0.2.7 RGR_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh | sh
 ```
 
