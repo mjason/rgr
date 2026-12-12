@@ -750,7 +750,7 @@ mod tests {
         let warns = state
             .tail(10, Some("pikpak"), Some(LogLevel::Warn))
             .expect("tail warn");
-        assert!(!warns.is_empty());
+        assert_ne!(warns, [] as [String; 0]);
         assert!(
             warns
                 .iter()
