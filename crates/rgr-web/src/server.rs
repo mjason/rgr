@@ -6,6 +6,7 @@ use std::env;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -15,8 +16,13 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use futures_util::{SinkExt, StreamExt};
 use rgr_acp::AcpEndpoint;
+use rgr_rt::{FsWatchConfig, start_fs_watcher};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
+
+const PLUGIN_WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const PLUGIN_RELOAD_NOTIFICATION: &str =
+    r#"{"jsonrpc":"2.0","method":"rgr/ui/reload_plugins","params":{"source":"watcher"}}"#;
 
 use crate::assets::{
     OverlayLookup, embedded_asset, mime_for_path, read_plugin_manifest_async,
@@ -85,14 +91,15 @@ pub struct RunningWebServer {
     addr: SocketAddr,
     token: AuthToken,
     hub: AcpHub,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
     join_handle: Option<tokio::task::JoinHandle<Result<(), std::io::Error>>>,
+    watcher_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for RunningWebServer {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
         self.hub.close_agent();
     }
@@ -172,9 +179,12 @@ impl RunningWebServer {
     /// Returns an error if the underlying TCP server exited with an I/O error.
     pub async fn shutdown(mut self) -> Result<(), crate::WebError> {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
         self.hub.close_agent();
+        if let Some(watcher_handle) = self.watcher_handle.take() {
+            let _ = watcher_handle.await;
+        }
         if let Some(handle) = self.join_handle.take() {
             handle
                 .await
@@ -190,15 +200,16 @@ impl RunningWebServer {
     /// Returns an error if waiting for shutdown or serving fails.
     pub async fn wait_until_ctrl_c(mut self) -> Result<(), crate::WebError> {
         let mut shutdown_tx = self.shutdown_tx.take();
+        let watcher_handle = self.watcher_handle.take();
         let Some(mut join_handle) = self.join_handle.take() else {
             return Ok(());
         };
 
-        tokio::select! {
+        let result = tokio::select! {
             ctrl = tokio::signal::ctrl_c() => {
                 let _ = ctrl;
                 if let Some(tx) = shutdown_tx.take() {
-                    let _ = tx.send(());
+                    let _ = tx.send(true);
                 }
                 self.hub.close_agent();
                 join_handle
@@ -207,12 +218,19 @@ impl RunningWebServer {
                     .map_err(crate::WebError::Io)
             }
             served = &mut join_handle => {
+                if let Some(tx) = shutdown_tx.take() {
+                    let _ = tx.send(true);
+                }
                 self.hub.close_agent();
                 served
                     .map_err(crate::WebError::TaskJoin)?
                     .map_err(crate::WebError::Io)
             }
+        };
+        if let Some(wh) = watcher_handle {
+            let _ = wh.await;
         }
+        result
     }
 }
 
@@ -252,6 +270,7 @@ pub async fn start_web_server(
     })?;
 
     let hub = AcpHub::spawn(agent_client_endpoint);
+    let watch_web_dir = config.web_dir.clone();
     let state = AppState {
         token: token.clone(),
         port: addr.port(),
@@ -269,11 +288,21 @@ pub async fn start_web_server(
         .route("/assets/{*path}", get(handle_asset))
         .with_state(state);
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let watcher_shutdown_rx = shutdown_rx.clone();
+    let watcher_hub = hub.clone();
+    let watcher_handle = tokio::spawn(async move {
+        watch_web_plugins(watch_web_dir, watcher_hub, watcher_shutdown_rx).await;
+    });
+
     let join_handle = tokio::spawn(async move {
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
+                while !*shutdown_rx.borrow() {
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
             })
             .await
     });
@@ -284,7 +313,53 @@ pub async fn start_web_server(
         hub,
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
+        watcher_handle: Some(watcher_handle),
     })
+}
+
+/// Watch `<web_dir>` using the OS-native filesystem watcher (`inotify` / `FSEvents` /
+/// `ReadDirectoryChangesW`) with zero idle polling and broadcast `rgr/ui/reload_plugins`
+/// whenever `<web_dir>/plugins/*.js` or `<web_dir>/custom.css` changes.
+async fn watch_web_plugins(web_dir: PathBuf, hub: AcpHub, mut shutdown_rx: watch::Receiver<bool>) {
+    let mut watcher = match start_fs_watcher(
+        &FsWatchConfig::new(&web_dir)
+            .recursive(true)
+            .debounce(PLUGIN_WATCH_DEBOUNCE),
+    ) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("[rgr-web] plugin watcher disabled: {err}");
+            return;
+        }
+    };
+    let mut last_manifest = read_plugin_manifest_async(web_dir.clone()).await;
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    watcher.stop();
+                    break;
+                }
+            }
+            item = watcher.recv() => {
+                let Some(res) = item else {
+                    break;
+                };
+                if let Err(err) = res {
+                    eprintln!("[rgr-web] plugin watcher warning: {err}");
+                }
+                let current = read_plugin_manifest_async(web_dir.clone()).await;
+                if current != last_manifest {
+                    last_manifest = current;
+                    if hub.client_count() > 0 {
+                        hub.broadcast_raw(PLUGIN_RELOAD_NOTIFICATION.to_owned());
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Detect whether the current process is running inside an SSH session.

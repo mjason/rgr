@@ -66,6 +66,7 @@ module Rgr
       @registered_apps = []
       @registered_timers = []
       @registered_crons = []
+      @registered_watchers = []
       @registered_subscriptions = []
       @before_turn_hooks = []
       @after_turn_hooks = []
@@ -83,6 +84,7 @@ module Rgr
           subclass.instance_variable_set(:@registered_apps, registered_apps.dup)
           subclass.instance_variable_set(:@registered_timers, registered_timers.dup)
           subclass.instance_variable_set(:@registered_crons, registered_crons.dup)
+          subclass.instance_variable_set(:@registered_watchers, registered_watchers.dup)
           subclass.instance_variable_set(:@registered_subscriptions, registered_subscriptions.dup)
           subclass.instance_variable_set(:@before_turn_hooks, before_turn_hooks.dup)
           subclass.instance_variable_set(:@after_turn_hooks, after_turn_hooks.dup)
@@ -114,6 +116,10 @@ module Rgr
 
         def registered_crons
           @registered_crons ||= []
+        end
+
+        def registered_watchers
+          @registered_watchers ||= []
         end
 
         def registered_subscriptions
@@ -227,6 +233,30 @@ module Rgr
             end
           end
           registered_crons << spec
+        end
+
+        # Declare an OS-native filesystem watcher (`inotify`/`FSEvents`/`ReadDirectoryChangesW`)
+        # auto-started on boot with zero idle polling.
+        #   watch ".rgr/data", recursive: true, debounce_ms: 150, name: "data_watch" do |ev|
+        #     publish("data:changed", ev[:paths])
+        #   end
+        def watch(path, recursive: false, debounce_ms: 120, name: nil, &block)
+          raise ArgumentError, "watch requires a block" unless block
+          spec = {
+            path: path.to_s,
+            recursive: !!recursive,
+            debounce_ms: debounce_ms.to_i,
+            name: name ? name.to_s : nil,
+            block: block
+          }
+          if spec[:name]
+            idx = registered_watchers.index { |w| w[:name] == spec[:name] }
+            if idx
+              registered_watchers[idx] = spec
+              return spec
+            end
+          end
+          registered_watchers << spec
         end
 
         # Declare a Pub/Sub subscription on `Rgr::Bus` auto-wired on boot.
@@ -394,9 +424,32 @@ module Rgr
         end
       end
 
+      # Override in subclass with `super` to start additional OS-native file watchers on boot.
+      def setup_watchers
+        self.class.registered_watchers.each do |spec|
+          begin
+            Rgr::Loop.watch(
+              spec[:path],
+              recursive: spec[:recursive],
+              debounce_ms: spec[:debounce_ms],
+              name: spec[:name]
+            ) do |event, handle|
+              if spec[:block].arity == 1
+                instance_exec(event, &spec[:block])
+              else
+                instance_exec(event, handle, &spec[:block])
+              end
+            end
+          rescue StandardError => e
+            Rgr.log("watch (#{spec[:name] || spec[:path]}) start error: #{e.message}")
+          end
+        end
+      end
+
       def serve
         setup_subscriptions
         setup_timers
+        setup_watchers
         publish(
           "agent:booted",
           {
@@ -680,7 +733,20 @@ module Rgr
           end
           session.messages << assistant_msg
 
-          break if turn[:tool_calls].empty?
+          if turn[:tool_calls].empty?
+            if turn[:finish_reason] == "length"
+              note =
+                if turn[:text].empty?
+                  "\n[Output stopped at max_tokens=#{@config.max_tokens} during reasoning before replying. Raise or remove DEEPSEEK_MAX_TOKENS/LLM_MAX_TOKENS in `.rgr/.env` (default 65536), or send \"继续\".]"
+                else
+                  "\n\n[Output truncated at max_tokens=#{@config.max_tokens}]"
+                end
+              emit_text(sid, session, note)
+            elsif turn[:text].empty? && final_text.empty?
+              emit_text(sid, session, "\n[Model returned no text (finish_reason=#{turn[:finish_reason] || 'unknown'})]")
+            end
+            break
+          end
 
           turn[:tool_calls].each do |tc|
             break if cancel.cancelled?
@@ -914,18 +980,20 @@ module Rgr
       end
 
       def maybe_auto_compact(sid, session, system_prompt, cancel, reason:)
-        return system_prompt unless @memory.needs_compaction?(
+        # Stage 1 (zero LLM cost): trim oversized tool outputs from older turns early (default 64K)
+        if @memory.needs_pruning?(
           session.messages,
           system_prompt: system_prompt,
           last_prompt_tokens: session.last_prompt_tokens
         )
-
-        pruned_bytes = @memory.prune_old_tool_outputs!(session.messages)
-        if pruned_bytes > 0
-          session.last_usage = nil
-          emit_thought(sid, session, "[pruned #{pruned_bytes} bytes from older tool outputs]\n")
+          pruned_bytes = @memory.prune_old_tool_outputs!(session.messages)
+          if pruned_bytes > 0
+            session.last_usage = nil
+            emit_thought(sid, session, "[pruned #{pruned_bytes} bytes from older tool outputs]\n")
+          end
         end
 
+        # Stage 2 (LLM compaction): summarize older turns & update MEMORY.md (default 160K)
         return system_prompt unless @memory.needs_compaction?(
           session.messages,
           system_prompt: system_prompt,
@@ -996,7 +1064,7 @@ module Rgr
         reported = st[:last_prompt_tokens] ? " (last API prompt_tokens: #{st[:last_prompt_tokens]}, cache_hit: #{st[:cache_hit_tokens] || 0})" : ""
         body = <<~MD
           ### Memory Status
-          - **Tokens**: ~#{st[:estimated_tokens]} / #{st[:compact_threshold]} (#{st[:usage_percent]}% of #{st[:context_window]} ctx, compact at #{(st[:compact_ratio] * 100).round}%)#{reported}
+          - **Tokens**: ~#{st[:estimated_tokens]} / #{st[:compact_threshold]} compact (#{st[:prune_threshold]} prune · #{st[:usage_percent]}% of #{st[:context_window]} ctx)#{reported}
           - **Messages**: #{st[:messages_count]}
           - **Daily chunks (#{st[:retention_days]}-day TTL)**: #{st[:daily_files].empty? ? '(none)' : st[:daily_files].join(', ')}
           - **MEMORY.md**: #{st[:long_term_exists] ? "`#{st[:long_term_file]}`" : '(not yet created)'}

@@ -6,8 +6,10 @@ import { h, morphHtml, sanitizeHtmlToFragment } from "rgr/element";
 import { store } from "rgr/store";
 
 const customToolRenderers = new Map();
-const loadedPlugins = new Map(); // file -> { version, mod, cleanup }
+const loadedPlugins = new Map(); // file -> { version, mod, controller, cleanups }
 let loadedCustomCssVersion = null;
+let initialPluginsLoaded = false;
+let pluginLoadChain = Promise.resolve();
 const localSlotItems = {
   header: new Map(),
   sidebar: new Map(),
@@ -192,8 +194,17 @@ export function initUiBridge(sendPromptFn) {
       applyTurboStream(p);
     }
   });
-  acp.on("rgr/ui/reload_plugins", (p) => {
-    loadOptionalPlugins({ forceReload: Boolean(p?.force) });
+  acp.on("rgr/ui/reload_plugins", async (p) => {
+    const { reloaded } = await loadOptionalPlugins({ forceReload: Boolean(p?.force) });
+    if (reloaded.length === 0) return;
+    const hasJsReload = reloaded.some((name) => name !== "custom.css");
+    if (hasJsReload) {
+      const openAppId = store.inspector.peek().open ? store.inspector.peek().appId : null;
+      if (openAppId) {
+        dispatchRubyAction("app:open", { id: openAppId }, null);
+      }
+    }
+    showToast(`Hot-reloaded ${reloaded.join(", ")}`, "info", 2400);
   });
   acp.on("rgr/ui/sync", async (p) => {
     if (p?.slots) applySlotSnapshot(p.slots);
@@ -296,12 +307,41 @@ function reloadCustomCss(version) {
   return true;
 }
 
+function createPluginContext(controller, cleanups) {
+  const base = window.RgrUI || {};
+  const ctx = Object.create(base);
+  ctx.signal = controller.signal;
+  ctx.onCleanup = (fn) => {
+    if (typeof fn === "function") cleanups.push(fn);
+  };
+  ctx.observe = (target, options, callback) => {
+    const obs = new MutationObserver(callback);
+    obs.observe(target, options);
+    cleanups.push(() => obs.disconnect());
+    return obs;
+  };
+  ctx.listen = (target, type, handler, options) => {
+    const opts = typeof options === "boolean" ? { capture: options } : { ...(options || {}) };
+    opts.signal = controller.signal;
+    target.addEventListener(type, handler, opts);
+  };
+  return ctx;
+}
+
 async function teardownPlugin(entry) {
   if (!entry) return;
   try {
-    if (typeof entry.cleanup === "function") await entry.cleanup();
+    entry.controller?.abort();
   } catch (err) {
-    console.warn("[rgr/plugin] cleanup error:", err);
+    console.warn("[rgr/plugin] abort error:", err);
+  }
+  const cleanups = Array.isArray(entry.cleanups) ? entry.cleanups : [];
+  for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+    try {
+      await cleanups[i]();
+    } catch (err) {
+      console.warn("[rgr/plugin] cleanup error:", err);
+    }
   }
   try {
     if (typeof entry.mod?.teardown === "function") await entry.mod.teardown();
@@ -310,8 +350,9 @@ async function teardownPlugin(entry) {
   }
 }
 
-export async function loadOptionalPlugins({ forceReload = false } = {}) {
+async function loadOptionalPluginsImpl({ forceReload = false } = {}) {
   const reloaded = [];
+  const wasInitialized = initialPluginsLoaded;
   try {
     const resp = await fetch("/api/plugins", { cache: "no-store" });
     if (!resp.ok) return { reloaded };
@@ -331,11 +372,12 @@ export async function loadOptionalPlugins({ forceReload = false } = {}) {
       if (!activeFiles.has(file)) {
         await teardownPlugin(prev);
         loadedPlugins.delete(file);
+        if (wasInitialized) reloaded.push(file);
       }
     }
 
-    const errs = store.pluginErrors.peek().filter((e) => !activeFiles.has(e.file));
-    let errsChanged = errs.length !== store.pluginErrors.peek().length;
+    const prevErrs = store.pluginErrors.peek();
+    const errsByFile = new Map(prevErrs.filter((e) => activeFiles.has(e.file)).map((e) => [e.file, e]));
 
     for (const { file, version } of entries) {
       const prev = loadedPlugins.get(file);
@@ -344,27 +386,35 @@ export async function loadOptionalPlugins({ forceReload = false } = {}) {
       }
       if (prev) {
         await teardownPlugin(prev);
+        loadedPlugins.delete(file);
       }
       const cacheKey = forceReload ? `${version}-${Date.now()}` : version;
+      const controller = new AbortController();
+      const cleanups = [];
       try {
         const mod = await import(`/plugins/${encodeURIComponent(file)}?v=${encodeURIComponent(cacheKey)}`);
-        let cleanup = null;
         if (typeof mod.register === "function") {
-          const ret = await mod.register(window.RgrUI);
-          if (typeof ret === "function") cleanup = ret;
+          const ret = await mod.register(createPluginContext(controller, cleanups));
+          if (typeof ret === "function") cleanups.push(ret);
         }
-        loadedPlugins.set(file, { version, mod, cleanup });
-        if (prev) reloaded.push(file);
+        loadedPlugins.set(file, { version, mod, controller, cleanups });
+        errsByFile.delete(file);
+        if (prev || wasInitialized) reloaded.push(file);
       } catch (err) {
         console.error(`[rgr/plugin] failed to load ${file}:`, err);
-        errs.push({ file, message: err?.message || String(err) });
-        errsChanged = true;
+        controller.abort();
+        errsByFile.set(file, { file, message: err?.message || String(err) });
       }
     }
 
+    const nextErrs = Array.from(errsByFile.values());
+    const errsChanged =
+      nextErrs.length !== prevErrs.length ||
+      nextErrs.some((e, i) => prevErrs[i]?.file !== e.file || prevErrs[i]?.message !== e.message);
     if (errsChanged) {
-      store.pluginErrors.value = errs;
+      store.pluginErrors.value = nextErrs;
     }
+    initialPluginsLoaded = true;
     if (reloaded.length > 0) {
       window.dispatchEvent(new CustomEvent("rgr:plugins-reloaded", { detail: { reloaded } }));
     }
@@ -372,4 +422,10 @@ export async function loadOptionalPlugins({ forceReload = false } = {}) {
     // Non-fatal: optional plugins manifest unavailable
   }
   return { reloaded };
+}
+
+export function loadOptionalPlugins(opts = {}) {
+  const run = pluginLoadChain.then(() => loadOptionalPluginsImpl(opts));
+  pluginLoadChain = run.catch(() => {});
+  return run;
 }

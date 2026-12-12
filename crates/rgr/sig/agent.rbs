@@ -45,6 +45,7 @@ module Rgr
       def self.app: (Symbol | String id, title: String, ?subtitle: String?, ?icon: Symbol, ?order: Integer, ?badge: (String | Proc)?, ?badge_tone: Symbol) { (Session? session) -> untyped } -> untyped
       def self.every: (Integer interval_ms, ?name: String?, ?immediate: bool) { (Rgr::Loop::TimerHandle timer) -> untyped } -> untyped
       def self.cron: (String expression, ?name: String?) { (Rgr::Loop::TimerHandle timer) -> untyped } -> untyped
+      def self.watch: (String path, ?recursive: bool, ?debounce_ms: Integer, ?name: String?) { (Hash[Symbol, untyped] event, Rgr::Loop::WatchHandle handle) -> untyped } -> untyped
       def self.on: (String | Regexp pattern, ?name: String?, ?once: bool) { (Rgr::Bus::Event event) -> untyped } -> untyped
       def self.before_turn: (?Symbol? method_name) ?{ (String sid, Session session, String text) -> untyped } -> untyped
       def self.after_turn: (?Symbol? method_name) ?{ (String sid, Session session, String text, String stop_reason) -> untyped } -> untyped
@@ -64,6 +65,7 @@ module Rgr
       def apps_manifest: (?Session? session) -> Array[Hash[String, untyped]]
       def setup_subscriptions: () -> void
       def setup_timers: () -> void
+      def setup_watchers: () -> void
       def publish: (String topic, ?untyped payload, ?source: String?) -> Rgr::Bus::Event
       def publish_sync: (String topic, ?untyped payload, ?source: String?) -> Rgr::Bus::Event
       def subscribe: (String | Regexp pattern, ?name: String?, ?once: bool, ?replace: bool) { (Rgr::Bus::Event event) -> untyped } -> Rgr::Bus::Subscription

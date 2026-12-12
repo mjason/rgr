@@ -1,6 +1,10 @@
 //! Unified host event types pushed from Tokio tasks into an embedded mruby VM.
 
+use std::path::PathBuf;
+
 use rgr_mruby::{Context, Value};
+
+use crate::watch::FsEventKind;
 
 /// Monotonic identifier for an async host task.
 pub type TaskId = u64;
@@ -58,6 +62,15 @@ pub enum HostEvent {
     },
     AcpClosed {
         task_id: TaskId,
+    },
+    FsWatch {
+        task_id: TaskId,
+        change_kind: FsEventKind,
+        paths: Vec<PathBuf>,
+    },
+    FsWatchError {
+        task_id: TaskId,
+        message: String,
     },
     Custom {
         kind: String,
@@ -139,18 +152,18 @@ pub(crate) fn event_to_mrb(ctx: Context, event: HostEvent) -> Value {
             duration_ms,
         ),
         HostEvent::ExecError { task_id, message } => {
-            let h = ctx.new_hash(3);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"exec_error"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
-            ctx.hash_set(h, ctx.symbol(c"message"), ctx.str(&message));
-            h
+            message_event(ctx, c"exec_error", task_id, &message)
         }
         HostEvent::AcpMessage { task_id, message } => {
-            let h = ctx.new_hash(3);
-            ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"acp_message"));
-            ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
-            ctx.hash_set(h, ctx.symbol(c"message"), ctx.str(&message));
-            h
+            message_event(ctx, c"acp_message", task_id, &message)
+        }
+        HostEvent::FsWatch {
+            task_id,
+            change_kind,
+            paths,
+        } => fs_watch_event(ctx, task_id, change_kind, &paths),
+        HostEvent::FsWatchError { task_id, message } => {
+            message_event(ctx, c"fs_watch_error", task_id, &message)
         }
         HostEvent::Custom {
             kind,
@@ -214,6 +227,34 @@ fn exec_exit_event(
     ctx.hash_set(h, ctx.symbol(c"truncated"), Value::bool(truncated));
     let dur_val = ctx.int(i64::try_from(duration_ms).unwrap_or(i64::MAX));
     ctx.hash_set(h, ctx.symbol(c"duration_ms"), dur_val);
+    h
+}
+
+fn fs_watch_event(
+    ctx: Context,
+    task_id: TaskId,
+    change_kind: FsEventKind,
+    paths: &[PathBuf],
+) -> Value {
+    let h = ctx.new_hash(4);
+    ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(c"fs_watch"));
+    ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
+    ctx.hash_set(h, ctx.symbol(c"change_kind"), ctx.str(change_kind.as_str()));
+    let paths_ary = ctx.new_array(paths.len());
+    for p in paths {
+        let _arena = ctx.arena_guard();
+        let path_str = p.to_string_lossy();
+        ctx.array_push(paths_ary, ctx.str(&path_str));
+    }
+    ctx.hash_set(h, ctx.symbol(c"paths"), paths_ary);
+    h
+}
+
+fn message_event(ctx: Context, kind: &core::ffi::CStr, task_id: TaskId, message: &str) -> Value {
+    let h = ctx.new_hash(3);
+    ctx.hash_set(h, ctx.symbol(c"kind"), ctx.symbol(kind));
+    ctx.hash_set(h, ctx.symbol(c"task_id"), task_id_val(ctx, task_id));
+    ctx.hash_set(h, ctx.symbol(c"message"), ctx.str(message));
     h
 }
 

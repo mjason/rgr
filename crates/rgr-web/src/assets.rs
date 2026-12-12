@@ -145,7 +145,7 @@ pub(crate) async fn resolve_overlay_file_async(root: PathBuf, rel_path: String) 
 }
 
 /// Versioned metadata for a zero-build ESM plugin under `<web_dir>/plugins/`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PluginManifestEntry {
     pub(crate) file: String,
     pub(crate) version: String,
@@ -153,7 +153,7 @@ pub(crate) struct PluginManifestEntry {
 
 /// Snapshot returned by `/api/plugins` so the browser can hot-reload only
 /// changed ESM plugins and `custom.css` without a full page refresh.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PluginManifest {
     pub(crate) entries: Vec<PluginManifestEntry>,
     pub(crate) custom_css_version: Option<String>,
@@ -163,12 +163,12 @@ fn file_version_stamp(path: &Path) -> String {
     let Ok(meta) = fs::metadata(path) else {
         return "0".to_owned();
     };
-    let mtime_ms = meta
+    let mtime_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis());
-    format!("{mtime_ms}-{}", meta.len())
+        .map_or(0, |d| d.as_nanos());
+    format!("{mtime_ns}-{}", meta.len())
 }
 
 /// List zero-build ESM plugin filenames + version stamps under `<web_dir>/plugins/`.

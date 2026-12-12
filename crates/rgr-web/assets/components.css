@@ -13,12 +13,16 @@
   color: var(--text-secondary);
   cursor: pointer;
   flex: none;
-  transition: background 100ms ease, color 100ms ease;
+  transition: background 100ms ease, color 100ms ease, transform 80ms ease;
 }
 
 .rgr-icon-btn:hover {
   background: var(--interactive-hover);
   color: var(--text-primary);
+}
+
+.rgr-icon-btn:active {
+  transform: scale(0.94);
 }
 
 .rgr-icon-btn svg {
@@ -54,12 +58,16 @@
   cursor: pointer;
   white-space: nowrap;
   box-shadow: var(--shadow-xs);
-  transition: background 100ms ease, border-color 100ms ease, opacity 100ms ease;
+  transition: background 100ms ease, border-color 100ms ease, opacity 100ms ease, transform 80ms ease;
 }
 
 .rgr-btn:hover:not(:disabled) {
   background: var(--bg-card-hover);
   border-color: var(--border-l3);
+}
+
+.rgr-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .rgr-btn--primary {
@@ -226,11 +234,11 @@ rgr-card {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 13px 14px;
+  padding: 14px 15px;
   border-radius: var(--radius-lg);
-  border: 1px solid var(--border-l2);
+  border: 1px solid var(--border-l1);
   background: var(--bg-card);
-  box-shadow: var(--shadow-xs);
+  box-shadow: var(--shadow-card);
   container-type: inline-size;
   max-width: 100%;
   min-width: 0;
@@ -239,7 +247,7 @@ rgr-card {
   word-break: break-word;
 
   &[data-compact="true"] {
-    padding: 10px 12px;
+    padding: 11px 13px;
     border-radius: var(--radius-md);
     gap: 8px;
   }
@@ -281,11 +289,13 @@ rgr-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 1px 7px;
+  padding: 1.5px 7.5px;
   border-radius: var(--radius-pill);
   font-size: 11px;
-  line-height: 18px;
+  line-height: 17px;
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.005em;
   color: var(--text-secondary);
   background: var(--interactive-hover);
   white-space: nowrap;
@@ -331,6 +341,7 @@ rgr-kv {
   & .rgr-kv-val {
     color: var(--text-primary);
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
     font-size: 11.5px;
     text-align: right;
     overflow: hidden;
@@ -360,6 +371,7 @@ rgr-progress {
 
   & .rgr-progress-pct {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
     font-size: 11px;
     color: var(--text-tertiary);
   }
@@ -374,7 +386,7 @@ rgr-progress {
   & .rgr-progress-fill {
     height: 100%;
     border-radius: var(--radius-pill);
-    background: linear-gradient(90deg, var(--rgr-deepseek-500), var(--rgr-deepseek-400));
+    background: linear-gradient(90deg, var(--rgr-deepseek-500), var(--rgr-deepseek-450));
     transition: width 240ms ease;
   }
 
@@ -393,7 +405,7 @@ rgr-table {
 
   & .rgr-table-scroll {
     overflow-x: auto;
-    border: 1px solid var(--border-l2);
+    border: 1px solid var(--border-l1);
     border-radius: var(--radius-md);
   }
 
@@ -402,6 +414,7 @@ rgr-table {
     border-collapse: collapse;
     font-size: 12.5px;
     line-height: 19px;
+    font-variant-numeric: tabular-nums;
   }
 
   & th,
@@ -419,6 +432,10 @@ rgr-table {
     white-space: nowrap;
   }
 
+  & tbody tr:hover td {
+    background: var(--bg-card-subtle);
+  }
+
   & td:first-child {
     white-space: nowrap;
   }
@@ -431,8 +448,14 @@ rgr-table {
 .rgr-details {
   border: 1px solid var(--border-l1);
   border-radius: var(--radius-md);
-  padding: 6px 10px;
+  padding: 0;
   background: var(--bg-card-subtle);
+  overflow: hidden;
+  transition: border-color 140ms ease;
+
+  &:hover {
+    border-color: var(--border-l2);
+  }
 
   & > summary {
     list-style: none;
@@ -440,11 +463,18 @@ rgr-table {
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    padding: 7px 11px;
     cursor: pointer;
     font-family: var(--font-mono);
     font-size: 12px;
     font-weight: 500;
     color: var(--text-secondary);
+    transition: background 100ms ease, color 100ms ease;
+  }
+
+  & > summary:hover {
+    background: var(--interactive-hover);
+    color: var(--text-primary);
   }
 
   & > summary::-webkit-details-marker {
@@ -468,8 +498,7 @@ rgr-table {
   }
 
   & .rgr-details-body {
-    margin-top: 8px;
-    padding-top: 8px;
+    padding: 9px 11px 11px;
     border-top: 1px solid var(--border-l1);
   }
 }
@@ -507,6 +536,7 @@ rgr-table {
 .rgr-select:focus {
   outline: none;
   border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--border-focus) 14%, transparent);
 }
 
 .rgr-text {
@@ -563,9 +593,10 @@ rgr-table {
 /* ---------- Code Block Web Component (dsh banner + syntax highlight) ---------- */
 rgr-code {
   display: block;
-  border: 1px solid var(--border-l2);
+  border: 1px solid var(--border-l1);
   border-radius: var(--radius-md);
   background: var(--bg-code);
+  box-shadow: var(--shadow-xs);
   overflow: hidden;
   min-width: 0;
 
@@ -573,7 +604,7 @@ rgr-code {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 5px 10px 5px 12px;
+    padding: 6px 10px 6px 12px;
     background: var(--bg-code-banner);
     border-bottom: 1px solid var(--border-l1);
     font-size: 11.5px;
@@ -619,6 +650,10 @@ rgr-code {
     color: var(--text-primary);
   }
 
+  & .rgr-code-copy[data-copied="true"] {
+    color: var(--tone-success);
+  }
+
   & .rgr-code-copy svg {
     width: 12px;
     height: 12px;
@@ -659,8 +694,8 @@ rgr-message[data-role="user"] {
 
   & .rgr-user-bubble {
     max-width: min(84%, 620px);
-    padding: 10px 16px;
-    border-radius: 18px 18px 5px 18px;
+    padding: 9px 15px;
+    border-radius: 16px 16px 4px 16px;
     background: var(--bg-user-bubble);
     border: 1px solid var(--border-l1);
     color: var(--text-primary);
@@ -694,7 +729,7 @@ rgr-message[data-role="assistant"] {
     gap: 4px;
     margin-top: 2px;
     margin-left: -6px;
-    opacity: 0.52;
+    opacity: 0.45;
     transition: opacity 140ms ease;
   }
 
@@ -724,6 +759,10 @@ rgr-message[data-role="assistant"] {
     color: var(--text-primary);
   }
 
+  & .rgr-msg-action-btn[data-copied="true"] {
+    color: var(--tone-success);
+  }
+
   & .rgr-msg-action-btn svg {
     width: 13px;
     height: 13px;
@@ -738,28 +777,32 @@ rgr-message[data-role="assistant"] {
 /* ---------- Collapsible Work Trace Group (folded thinking + tool steps) ---------- */
 .rgr-trace-group {
   border: 1px solid var(--border-l1);
-  border-radius: var(--radius-md);
+  border-radius: 12px;
   background: var(--bg-card-subtle);
-  padding: 2px 10px;
-  transition: border-color 140ms ease, background 140ms ease;
-
-  & > summary {
-    margin-left: 0;
-    padding: 4px 2px;
-    min-height: 30px;
-  }
-
-  & > summary:hover {
-    background: transparent;
-  }
+  box-shadow: var(--shadow-xs);
+  padding: 0;
+  overflow: hidden;
+  transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
 
   &:hover {
     border-color: var(--border-l2);
   }
+}
 
-  &[open] {
-    padding-bottom: 10px;
-  }
+.rgr-disclosure.rgr-trace-group > summary {
+  margin: 0;
+  padding: 6px 12px;
+  min-height: 34px;
+  border-radius: 0;
+}
+
+.rgr-disclosure.rgr-trace-group > summary:hover {
+  background: var(--interactive-hover);
+  color: var(--text-secondary);
+}
+
+.rgr-disclosure.rgr-trace-group[open] > summary {
+  border-bottom: 1px solid var(--border-l1);
 }
 
 .rgr-trace-dot {
@@ -785,8 +828,8 @@ rgr-message[data-role="assistant"] {
 }
 
 .rgr-trace-body {
-  margin: 6px 0 2px 7px;
-  padding: 4px 0 2px 14px;
+  margin: 8px 12px 10px 19px;
+  padding: 2px 0 2px 14px;
   border-left: 1.5px solid var(--border-l2);
   display: flex;
   flex-direction: column;
@@ -1096,27 +1139,39 @@ rgr-markdown {
   & h3 { font-size: 15px; }
   & h4 { font-size: 14px; }
 
+  & strong {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
   & ul, & ol {
     margin: 0 0 12px;
-    padding-left: 22px;
+    padding-left: 20px;
   }
 
   & li {
     margin: 4px 0;
   }
 
+  & li::marker {
+    color: var(--text-caption);
+  }
+
   & blockquote {
     margin: 0 0 12px;
-    padding: 4px 14px;
+    padding: 8px 14px;
     border-left: 3px solid var(--border-l3);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    background: var(--bg-card-subtle);
     color: var(--text-secondary);
   }
 
   & code:not(pre code) {
     font-family: var(--font-mono);
-    font-size: 12.5px;
-    padding: 1.5px 5.5px;
+    font-size: 0.875em;
+    padding: 1px 5.5px;
     border-radius: var(--radius-xs);
+    border: 1px solid var(--border-l1);
     background: var(--bg-inline-code);
     color: var(--text-primary);
   }
@@ -1143,7 +1198,7 @@ rgr-markdown {
   & .rgr-md-table-wrap {
     overflow-x: auto;
     margin: 12px 0 14px;
-    border: 1px solid var(--border-l2);
+    border: 1px solid var(--border-l1);
     border-radius: var(--radius-md);
   }
 
@@ -1152,6 +1207,7 @@ rgr-markdown {
     border-collapse: collapse;
     font-size: 13px;
     line-height: 20px;
+    font-variant-numeric: tabular-nums;
   }
 
   & th, & td {
@@ -1165,9 +1221,58 @@ rgr-markdown {
     font-weight: 600;
   }
 
+  & tbody tr:hover td {
+    background: var(--bg-card-subtle);
+  }
+
   & tr:last-child td {
     border-bottom: none;
   }
+}
+
+/* Segmented inspector tab strip */
+.rgr-seg-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--interactive-hover);
+  border: 1px solid var(--border-l1);
+  width: fit-content;
+  max-width: 100%;
+  flex-wrap: wrap;
+
+  & .rgr-btn {
+    border-radius: calc(var(--radius-md) - 3px);
+    padding: 3.5px 9px;
+    font-size: 11.5px;
+    line-height: 16px;
+    box-shadow: none;
+  }
+
+  & .rgr-btn--primary {
+    background: var(--bg-layer-1);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-active-pill);
+  }
+
+  & .rgr-btn--primary:hover:not(:disabled) {
+    background: var(--bg-layer-1);
+  }
+}
+
+/* Proportional Markdown typography inside compact cards */
+rgr-card rgr-markdown {
+  font-size: 13px;
+  line-height: 21px;
+
+  & h1 { font-size: 15px; margin: 14px 0 6px; }
+  & h2 { font-size: 14px; margin: 12px 0 5px; }
+  & h3 { font-size: 13.5px; margin: 10px 0 4px; }
+  & h4 { font-size: 13px; margin: 8px 0 4px; }
+  & p { margin: 0 0 8px; }
+  & ul, & ol { margin: 0 0 8px; }
 }
 
 /* ---------- Composer Card (dsh elevated rounded input bar + context ring) ---------- */
@@ -1211,7 +1316,7 @@ rgr-composer {
 
 .rgr-composer-bar {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding-top: 4px;
@@ -1232,7 +1337,8 @@ rgr-composer {
   gap: 5px;
   padding: 3px 9px;
   border-radius: var(--radius-pill);
-  background: var(--interactive-hover);
+  border: 1px solid var(--border-l1);
+  background: var(--bg-card-subtle);
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 500;
@@ -1259,6 +1365,7 @@ rgr-composer {
   color: var(--text-tertiary);
   font: inherit;
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11.5px;
   line-height: 18px;
   cursor: pointer;
@@ -1271,8 +1378,8 @@ rgr-composer {
 }
 
 .rgr-ctx-ring {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
   transform: rotate(-90deg);
   flex: none;
 }
@@ -1280,13 +1387,13 @@ rgr-composer {
 .rgr-ctx-ring-bg {
   fill: none;
   stroke: var(--border-l2);
-  stroke-width: 2.2;
+  stroke-width: 2.5;
 }
 
 .rgr-ctx-ring-fg {
   fill: none;
   stroke: var(--tone-info);
-  stroke-width: 2.2;
+  stroke-width: 2.5;
   stroke-linecap: round;
   transition: stroke-dashoffset 220ms ease;
 }
@@ -1318,7 +1425,8 @@ rgr-composer {
   place-items: center;
   cursor: pointer;
   flex: none;
-  transition: background 120ms ease, opacity 120ms ease, transform 90ms ease;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
+  transition: background 120ms ease, opacity 120ms ease, transform 90ms ease, box-shadow 120ms ease;
 }
 
 .rgr-send-btn:hover:not(:disabled) {
@@ -1332,12 +1440,14 @@ rgr-composer {
 
 .rgr-send-btn:disabled {
   opacity: 0.28;
+  box-shadow: none;
   cursor: default;
 }
 
 .rgr-send-btn[data-mode="stop"] {
   background: var(--tone-danger);
   color: #fff;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--tone-danger) 30%, transparent);
 }
 
 .rgr-send-btn svg {
@@ -1355,28 +1465,34 @@ rgr-composer {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
-  color: var(--text-tertiary);
-  padding: 3px 9px;
+  height: 26px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  padding: 0 10px;
   border-radius: var(--radius-pill);
-  background: var(--interactive-hover);
+  border: 1px solid var(--border-l1);
+  background: var(--bg-card-subtle);
 }
 
 .rgr-conn-dot {
-  width: 7px;
-  height: 7px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 999px;
   background: var(--tone-success);
+  box-shadow: 0 0 0 2.5px var(--tone-success-bg);
 }
 
 .rgr-conn-dot[data-state="connecting"],
 .rgr-conn-dot[data-state="reconnecting"] {
   background: var(--tone-warn);
+  box-shadow: 0 0 0 2.5px var(--tone-warn-bg);
   animation: rgr-pulse 1s infinite;
 }
 
 .rgr-conn-dot[data-state="error"] {
   background: var(--tone-danger);
+  box-shadow: 0 0 0 2.5px var(--tone-danger-bg);
 }
 
 /* Toast notifications */

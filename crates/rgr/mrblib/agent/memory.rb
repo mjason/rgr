@@ -165,6 +165,11 @@ module Rgr
         saved_bytes
       end
 
+      def needs_pruning?(messages, system_prompt: nil, last_prompt_tokens: nil)
+        return false if messages.length <= @config.keep_recent_messages
+        effective_tokens(messages, system_prompt: system_prompt, last_prompt_tokens: last_prompt_tokens) >= @config.prune_tokens
+      end
+
       def needs_compaction?(messages, system_prompt: nil, last_prompt_tokens: nil)
         return false if messages.length <= @config.keep_recent_messages + 1
         effective_tokens(messages, system_prompt: system_prompt, last_prompt_tokens: last_prompt_tokens) >= @config.compact_tokens
@@ -184,6 +189,7 @@ module Rgr
           usage_percent: pct,
           compact_ratio: @config.compact_ratio,
           compact_threshold: @config.compact_tokens,
+          prune_threshold: @config.prune_tokens,
           messages_count: messages.length,
           retention_days: @config.memory_retention_days,
           long_term_file: ltm_path,
@@ -262,7 +268,7 @@ module Rgr
         daily = list_daily_files
         lines = [
           "## Memory",
-          "- Long-term: `#{Rgr::Agent.long_term_memory_file}` (`remember!(fact)`) | Daily (#{@config.memory_retention_days}d TTL): #{daily.empty? ? 'none' : daily.join(', ')} | Auto-compact: #{(@config.compact_ratio * 100).round}% (`compact_memory!`)."
+          "- Long-term: `#{Rgr::Agent.long_term_memory_file}` (`remember!(fact)`) | Daily (#{@config.memory_retention_days}d TTL): #{daily.empty? ? 'none' : daily.join(', ')} | Auto-compact: #{@config.compact_tokens / 1000}K tok (prune at #{@config.prune_tokens / 1000}K, `compact_memory!`)."
         ]
         unless ltm.empty?
           lines << ""

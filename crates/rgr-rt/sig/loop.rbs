@@ -52,6 +52,20 @@ module Rgr
       def to_h: () -> Hash[Symbol, untyped]
     end
 
+    class WatchHandle
+      attr_reader id: Integer
+      attr_reader name: String?
+      attr_reader path: String
+      attr_reader recursive: bool
+      attr_reader debounce_ms: Integer
+      attr_reader run_count: Integer
+      attr_reader last_error: String?
+
+      def active?: () -> bool
+      def cancel!: () -> bool
+      def to_h: () -> Hash[Symbol, untyped]
+    end
+
     def self.running?: () -> bool
 
     def self.current_cancel: () -> CancelToken?
@@ -86,6 +100,19 @@ module Rgr
 
     # Cancel all active background timers.
     def self.clear_all_timers: () -> Integer
+
+    # OS-native filesystem watcher (`inotify`/`FSEvents`/`ReadDirectoryChangesW`) with debouncing.
+    # Callback receives `{ kind: "create"|"modify"|"remove"|"rename", paths: Array[String], watch: WatchHandle }`.
+    def self.watch: (String path, ?recursive: bool, ?debounce_ms: Integer, ?name: String | Symbol | nil, ?replace: bool) { (Hash[Symbol, untyped] event, WatchHandle handle) -> void } -> WatchHandle
+
+    # Cancel a file watcher by `WatchHandle`, integer `id`, or `name`.
+    def self.clear_watch: (WatchHandle | Integer | String | Symbol target) -> bool
+
+    # Return all currently active OS-native file watchers.
+    def self.watchers: () -> Array[WatchHandle]
+
+    # Cancel all active file watchers.
+    def self.clear_all_watchers: () -> Integer
 
     # Yield control back to the scheduler so other ready Fibers can progress.
     def self.pass: () -> nil

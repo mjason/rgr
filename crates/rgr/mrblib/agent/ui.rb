@@ -8,7 +8,7 @@ module Rgr
   module Agent
     module DefaultUI
       def inspector_tabs(active)
-        row(gap: :xs) do
+        row(gap: :xs, class: "rgr-seg-tabs") do
           btn("Memory", action: "memory:inspect", variant: active == :memory ? :primary : :ghost, size: :xs)
           btn("Shell Env", action: "env:inspect", variant: active == :env ? :primary : :ghost, size: :xs)
           btn("RSI Libs", action: "libs:inspect", variant: active == :libs ? :primary : :ghost, size: :xs)
@@ -256,7 +256,7 @@ module Rgr
                   "Estimated" => mem[:estimated_tokens],
                   "Last Prompt" => mem[:last_prompt_tokens] || "-",
                   "Cache Hit" => mem[:cache_hit_tokens] || 0,
-                  "Auto-Compact" => "#{(mem[:compact_ratio] * 100).round}% (#{mem[:compact_threshold]})"
+                  "Auto-Compact" => "#{mem[:compact_threshold]} tok (prune #{mem[:prune_threshold]})"
                 )
                 row(gap: :xs) do
                   btn("Compact Now", action: "memory:compact", variant: :primary)
@@ -442,6 +442,7 @@ module Rgr
 
       def render_bus_inspector
         timers = Rgr::Loop.timers
+        watchers = Rgr::Loop.watchers
         subs = Rgr::Bus.subscriptions
         events = Rgr::Bus.history(nil, limit: 15).reverse
 
@@ -458,6 +459,18 @@ module Rgr
                   [t.name || "##{t.id}", spec, t.run_count.to_s, t.last_error || "ok"]
                 end
                 table(headers: ["Name", "Schedule", "Runs", "Status"], rows: rows)
+              end
+            end
+
+            card(title: "File Watchers (OS Native)", badge: watchers.length.to_s, compact: true) do
+              if watchers.empty?
+                text("No active Rgr::Loop.watch file watchers.", muted: true)
+              else
+                rows = watchers.map do |w|
+                  mode = w.recursive ? "recursive (#{w.debounce_ms}ms)" : "shallow (#{w.debounce_ms}ms)"
+                  [w.name || "##{w.id}", w.path, mode, w.run_count.to_s, w.last_error || "ok"]
+                end
+                table(headers: ["Name", "Path", "Mode", "Events", "Status"], rows: rows)
               end
             end
 

@@ -113,7 +113,7 @@ module Rgr
       end
 
       def raw(str)
-        UI.html_safe(str)
+        BufferStack.push(UI.html_safe(str))
       end
 
       # Join an Array of `SafeHtml` / plain Strings without losing HTML safety (Rails `safe_join`).

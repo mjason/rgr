@@ -195,6 +195,12 @@ impl AcpHub {
         let _ = self.inner.broadcast_tx.send(json_line);
     }
 
+    /// Number of currently connected browser WebSocket clients.
+    #[must_use]
+    pub fn client_count(&self) -> usize {
+        self.inner.clients.lock().map_or(0, |clients| clients.len())
+    }
+
     /// Close the underlying ACP endpoint so the Agent VM exits cleanly.
     pub fn close_agent(&self) {
         self.inner.agent.close();

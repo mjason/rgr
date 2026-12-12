@@ -63,6 +63,8 @@ module Rgr
       # Turbo Streams-style partial DOM update on `#target` (`morph`, `update`, `replace`, `append`, `prepend`, `before`, `after`, `remove`).
       def stream: (Symbol | String action, target: String, ?html: SafeHtml | String | nil) ?{ () -> untyped } -> nil
       # Hot-reload changed `.rgr/web/plugins/*.js` and `custom.css` in connected browsers without page refresh.
+      # Note: `rgr-web` also watches `.rgr/web/` via OS-native events (`inotify`/`FSEvents`/`ReadDirectoryChangesW`)
+      # with zero idle polling; plugins receive scoped `ui.observe`, `ui.listen`, `ui.onCleanup`, and `ui.signal`.
       def reload_plugins!: (?force: bool) -> nil
       def sync_ui!: (?apps: Array[Hash[String, untyped]], ?status: Hash[String, untyped]?, ?rebooted: bool) -> nil
       def toast: (untyped message, ?level: Symbol | String) -> nil

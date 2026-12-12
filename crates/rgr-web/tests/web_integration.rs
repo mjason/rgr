@@ -44,6 +44,8 @@ fn ruby_ui_helper_builds_safe_semantic_web_components_and_dispatches_actions() {
                       link_to("Bad", "javascript:alert(1)"),
                       "<b>plain</b>"
                     ], " | ")
+                    raw('<div class="rgr-kline" data-kline="{}"></div>')
+                    nav_item("Chart", action: "chart:open", icon: :chart)
                   end
                 end.to_s
               end
@@ -60,6 +62,8 @@ fn ruby_ui_helper_builds_safe_semantic_web_components_and_dispatches_actions() {
             raise "javascript url leaked: #{html}" if html.include?("javascript:")
             raise "safe_join failed to escape plain string: #{html}" unless html.include?("&lt;b&gt;plain&lt;/b&gt;")
             raise "duplicate News link: #{html}" unless html.scan(">News</a>").length == 1
+            raise "raw() inside stack block was dropped: #{html}" unless html.include?('<div class="rgr-kline" data-kline="{}"></div>')
+            raise "nav_item icon svg duplicated: #{html}" unless html.scan("<svg").length == 1
 
             agent = Rgr::Acp::Agent.new
             surface = Rgr::UI::Surface.new(agent)
@@ -369,4 +373,114 @@ async fn web_server_lan_mode_allows_same_host_origin_and_blocks_cross_site() {
 
     server.shutdown().await.expect("clean shutdown");
     agent_task.await.expect("agent task exited");
+}
+
+#[tokio::test]
+async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
+    let base_tmp = std::env::temp_dir().join(format!(
+        "rgr_web_hmr_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base_tmp).expect("create base temp dir");
+    // Deliberately point `web_dir` at a not-yet-created directory to verify ancestor fallback!
+    let web_dir = base_tmp.join("web");
+    let plugins_dir = web_dir.join("plugins");
+
+    let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
+    let agent_task = spawn_fake_agent(agent_ep);
+    let server = start_web_server(
+        WebServerConfig {
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: web_dir.clone(),
+            token_file: None,
+            rotate_token: false,
+            browser_open: BrowserOpen::Never,
+        },
+        client_ep,
+    )
+    .await
+    .expect("start HMR web server");
+    let port = server.addr().port();
+    let token = server.token().as_str().to_owned();
+    let origin = format!("http://127.0.0.1:{port}");
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_request(port, &token, &origin))
+        .await
+        .expect("connect WS");
+
+    // 1. Creating `<web_dir>/plugins/demo_chart.js` from scratch triggers OS-native HMR broadcast
+    std::fs::create_dir_all(&plugins_dir).expect("create web/plugins dir on the fly");
+    let plugin_file = plugins_dir.join("demo_chart.js");
+    std::fs::write(&plugin_file, "export function register() {}\n").expect("write plugin v1");
+
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .expect("watcher should broadcast within 3s")
+        .expect("ws frame")
+        .expect("ws ok")
+        .into_text()
+        .expect("text frame");
+    let msg: serde_json::Value = serde_json::from_str(&frame).expect("valid JSON");
+    assert_eq!(msg["method"], "rgr/ui/reload_plugins");
+    assert_eq!(msg["params"]["source"], "watcher");
+
+    let manifest_raw = raw_http_request(
+        port,
+        &format!(
+            "GET /api/plugins HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: rgr_session={token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let manifest_body = manifest_raw.split("\r\n\r\n").nth(1).expect("http body");
+    let manifest_v1: serde_json::Value =
+        serde_json::from_str(manifest_body).expect("manifest json");
+    assert_eq!(manifest_v1["entries"][0]["file"], "demo_chart.js");
+    let ver1 = manifest_v1["entries"][0]["version"]
+        .as_str()
+        .expect("version v1")
+        .to_owned();
+
+    // 2. Modifying the plugin file bumps the version stamp and triggers HMR again
+    std::fs::write(
+        &plugin_file,
+        "export function register(ui) { ui.onCleanup(() => {}); }\n",
+    )
+    .expect("write plugin v2");
+
+    let frame2 = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+        .await
+        .expect("watcher should broadcast second edit within 3s")
+        .expect("ws frame 2")
+        .expect("ws ok 2")
+        .into_text()
+        .expect("text frame 2");
+    let msg2: serde_json::Value = serde_json::from_str(&frame2).expect("valid JSON 2");
+    assert_eq!(msg2["method"], "rgr/ui/reload_plugins");
+
+    let manifest_raw2 = raw_http_request(
+        port,
+        &format!(
+            "GET /api/plugins HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: rgr_session={token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let manifest_body2 = manifest_raw2.split("\r\n\r\n").nth(1).expect("http body 2");
+    let manifest_v2: serde_json::Value =
+        serde_json::from_str(manifest_body2).expect("manifest json 2");
+    let ver2 = manifest_v2["entries"][0]["version"]
+        .as_str()
+        .expect("version v2");
+    assert_ne!(
+        ver1, ver2,
+        "edited plugin must receive a fresh version stamp"
+    );
+
+    server.shutdown().await.expect("clean shutdown");
+    agent_task.await.expect("agent task exited");
+    let _ = std::fs::remove_dir_all(&base_tmp);
 }

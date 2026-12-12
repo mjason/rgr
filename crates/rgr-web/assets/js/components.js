@@ -93,8 +93,10 @@ export class RgrCode extends RgrElement {
     const copyBtn = h("button", { type: "button", class: "rgr-code-copy" }, COPY_SVG(), copyLabel);
     copyBtn.addEventListener("click", async () => {
       const ok = await copyText(rawText);
+      copyBtn.dataset.copied = String(ok);
       copyBtn.replaceChildren(ok ? CHECK_SVG() : COPY_SVG(), h("span", null, ok ? "Copied" : "Failed"));
       window.setTimeout(() => {
+        delete copyBtn.dataset.copied;
         copyBtn.replaceChildren(COPY_SVG(), h("span", null, "Copy"));
       }, 1400);
     });
@@ -209,6 +211,12 @@ export class RgrThoughtBlock extends RgrElement {
     this._sync();
   }
 
+  getPreview(maxLen = 96) {
+    const clean = this._text.trim().replace(/\s+/g, " ");
+    if (!clean) return "";
+    return clean.length > maxLen ? `…${clean.slice(-(maxLen - 1)).trimStart()}` : clean;
+  }
+
   finish(isReplay = false) {
     if (!this._streaming) return;
     this._streaming = false;
@@ -227,9 +235,7 @@ export class RgrThoughtBlock extends RgrElement {
     this._titleEl.textContent = title;
     this._titleEl.dataset.streaming = String(this._streaming);
 
-    const preview = this._text.trim().replace(/\s+/g, " ");
-    const tail = preview.length > 120 ? preview.slice(-120) : preview;
-    this._summaryEl.textContent = tail;
+    this._summaryEl.textContent = this.getPreview(120);
     this._summaryEl.dataset.streaming = String(this._streaming);
     this._bodyEl.textContent = this._text;
   }
@@ -508,9 +514,9 @@ export class RgrMessage extends RgrElement {
     }
 
     this._activeThought.appendChunk(chunk);
-    const preview = String(chunk || "").trim().replace(/\s+/g, " ");
+    const preview = this._activeThought.getPreview(96);
     if (preview) {
-      this._lastStepPreview = preview.length > 96 ? preview.slice(-96) : preview;
+      this._lastStepPreview = preview;
     }
     this._syncTraceSummary();
   }
@@ -614,8 +620,10 @@ export class RgrMessage extends RgrElement {
       copyBtn.addEventListener("click", async () => {
         const full = copyTargets.map((b) => b.getMarkdown()).join("\n\n");
         const ok = await copyText(full);
+        copyBtn.dataset.copied = String(ok);
         copyBtn.replaceChildren(ok ? CHECK_SVG() : COPY_SVG(), h("span", null, ok ? "Copied" : "Failed"));
         window.setTimeout(() => {
+          delete copyBtn.dataset.copied;
           copyBtn.replaceChildren(COPY_SVG(), h("span", null, "Copy"));
         }, 1400);
       });

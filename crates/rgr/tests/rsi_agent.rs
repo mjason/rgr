@@ -385,8 +385,8 @@ fn verify_rollback_after_broken_self_edit(
         "expected boot_count: 3 after rollback, got:\n{status_text}"
     );
     assert!(
-        status_text.contains("/650000 tokens") && status_text.contains("1000000 ctx"),
-        "expected DeepSeek 1M context window with 65% (650000) compact threshold, got:\n{status_text}"
+        status_text.contains("/160000 tokens") && status_text.contains("1000000 ctx"),
+        "expected DeepSeek 1M context window with 160000 compact threshold, got:\n{status_text}"
     );
     assert!(
         status_text.contains("last_boot_error:"),

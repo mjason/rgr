@@ -6,6 +6,7 @@
 
 mod event;
 mod loop_state;
+mod watch;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +15,10 @@ use rgr_mruby::{Context, HostModule, RuntimeError, Value, args, drop_boxed_data,
 
 pub use crate::event::{HostEvent, TaskId};
 pub use crate::loop_state::{CancelSignal, EventLoop, TaskHandle, shared_tokio};
+pub use crate::watch::{
+    DEFAULT_DEBOUNCE, FsEventKind, FsWatchConfig, FsWatchEvent, FsWatcher, WatchError,
+    start_fs_watcher,
+};
 
 /// Embedded Ruby source for `Rgr::Loop`.
 pub const LOOP_RB_SOURCE: &str = include_str!("../mrblib/loop.rb");
@@ -79,6 +84,7 @@ impl HostModule for RtModule {
         native.define_module_function(c"poll", native_poll, args::opt(1));
         native.define_module_function(c"cancel", native_cancel, args::req(1));
         native.define_module_function(c"timer", native_timer, args::req(1));
+        native.define_module_function(c"watch", native_watch, args::arg(1, 2));
         native.define_module_function(c"active_tasks", native_active_tasks, args::none());
 
         ctx.eval_named(LOOP_RB_SOURCE.as_bytes(), c"<rgr-rt>/loop.rb")?;
@@ -166,6 +172,37 @@ unsafe extern "C" fn native_timer(
     let task_id = el.spawn_timer(Duration::from_millis(ms));
     ctx.int(i64::try_from(task_id).unwrap_or(i64::MAX))
         .into_raw()
+}
+
+unsafe extern "C" fn native_watch(
+    mrb: *mut sys::mrb_state,
+    _self_val: sys::mrb_value,
+) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
+    let ctx = unsafe { Context::from_raw(mrb) };
+    let call_args = ctx.args();
+    let Some(path_str) = call_args.first().and_then(|v| v.to_string_lossy()) else {
+        ctx.raise_runtime_error(c"Rgr::Loop::Native.watch requires a String path");
+    };
+    let recursive = call_args.get(1).is_some_and(|v| v.is_truthy());
+    let debounce = match call_args.get(2).copied() {
+        None => DEFAULT_DEBOUNCE,
+        Some(v) if v.is_nil() => DEFAULT_DEBOUNCE,
+        Some(v) => value_as_nonneg_u64(v).map_or(DEFAULT_DEBOUNCE, Duration::from_millis),
+    };
+
+    let Some(el) = event_loop(ctx) else {
+        ctx.raise_runtime_error(c"Rgr::Loop is not mounted");
+    };
+    let cfg = FsWatchConfig::new(path_str)
+        .recursive(recursive)
+        .debounce(debounce);
+    match el.spawn_fs_watch(&cfg) {
+        Ok(task_id) => ctx
+            .int(i64::try_from(task_id).unwrap_or(i64::MAX))
+            .into_raw(),
+        Err(err) => ctx.raise_runtime_owned(err.to_string()),
+    }
 }
 
 unsafe extern "C" fn native_active_tasks(
@@ -350,5 +387,78 @@ mod tests {
             .unwrap_or_else(|e| panic!("bus/cron test failed:\n{}", e.format_with_backtrace()));
 
         assert_eq!(out.to_string_lossy().as_deref(), Some("bus_and_cron_ok"));
+    }
+
+    #[test]
+    fn supports_os_native_file_watch_debounce_replace_and_cancel() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rgr_rt_watch_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).expect("create temp watch dir");
+        let watched_dir = tmp.join("nested_target");
+
+        let vm = Vm::new().expect("open mruby VM");
+        vm.mount(&RtModule).expect("mount RtModule");
+
+        let writer_target = watched_dir.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            std::fs::create_dir_all(&writer_target).expect("create nested target");
+            std::fs::write(writer_target.join("alpha.txt"), "v1").expect("write alpha v1");
+            std::thread::sleep(Duration::from_millis(120));
+            std::fs::write(writer_target.join("alpha.txt"), "v2").expect("write alpha v2");
+        });
+
+        let escaped = watched_dir
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let script = format!(
+            r#"
+            Rgr::Bus.clear!(clear_history: true)
+            Rgr::Loop.run do
+              target = "{escaped}"
+              seen = []
+              watch_errs = []
+              Rgr::Bus.subscribe("watch:error", name: "we") {{ |ev| watch_errs << ev.payload[:error] }}
+
+              h1 = Rgr::Loop.watch(target, recursive: true, debounce_ms: 40, name: "demo") {{ |_ev| }}
+              h2 = Rgr::Loop.watch(target, recursive: true, debounce_ms: 40, name: "demo") do |ev, handle|
+                seen << [ev[:kind], ev[:paths]]
+                raise "watch_cb_boom" if handle.run_count == 1
+              end
+              raise "h1 should be replaced" if h1.active?
+              raise "expected 1 watcher" unless Rgr::Loop.watchers.length == 1
+
+              # Wait up to 2s for at least 2 debounced batches (create + modify)
+              40.times do
+                break if seen.length >= 2
+                Rgr::Loop.sleep(50)
+              end
+
+              raise "expected >= 2 watch events, got #{{seen.inspect}}" unless seen.length >= 2
+              raise "expected watch:error isolation, got #{{watch_errs.inspect}}" unless watch_errs.any? {{ |m| m.include?("watch_cb_boom") }}
+              raise "expected clear_watch true" unless Rgr::Loop.clear_watch("demo")
+              raise "h2 should be inactive" if h2.active?
+              raise "expected 0 watchers" unless Rgr::Loop.watchers.empty?
+
+              Rgr::Bus.clear!
+              "watch_ok"
+            end
+            "#
+        );
+
+        let out = vm
+            .eval(&script)
+            .unwrap_or_else(|e| panic!("mruby watch test failed:\n{}", e.format_with_backtrace()));
+        writer.join().expect("writer thread finished");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(out.to_string_lossy().as_deref(), Some("watch_ok"));
     }
 }

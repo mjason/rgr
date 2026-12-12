@@ -11,6 +11,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, watch};
 
 use crate::event::{HostEvent, TaskId};
+use crate::watch::{FsWatchConfig, WatchError, start_fs_watcher};
 
 static TOKIO_RT: OnceLock<Runtime> = OnceLock::new();
 
@@ -190,6 +191,47 @@ impl EventLoop {
                 }
             }
         })
+    }
+
+    /// Spawn an OS-native filesystem watcher (`inotify`/`FSEvents`/`ReadDirectoryChangesW`)
+    /// delivering debounced [`HostEvent::FsWatch`] events until cancelled.
+    ///
+    /// # Errors
+    /// Returns [`WatchError`] if the OS watcher fails to start for `config.path()`.
+    pub fn spawn_fs_watch(self: &Arc<Self>, config: &FsWatchConfig) -> Result<TaskId, WatchError> {
+        let mut watcher = start_fs_watcher(config)?;
+        let task_id = self.spawn_cancellable(move |handle, mut cancel| async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        watcher.stop();
+                        break;
+                    }
+                    item = watcher.recv() => {
+                        let Some(res) = item else {
+                            break;
+                        };
+                        let ev = match res {
+                            Ok(ev) => HostEvent::FsWatch {
+                                task_id: handle.task_id(),
+                                change_kind: ev.kind,
+                                paths: ev.paths,
+                            },
+                            Err(err) => HostEvent::FsWatchError {
+                                task_id: handle.task_id(),
+                                message: err.to_string(),
+                            },
+                        };
+                        if !handle.emit(ev) {
+                            watcher.stop();
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(task_id)
     }
 
     /// Cancel an active task by ID.

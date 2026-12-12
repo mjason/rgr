@@ -61,7 +61,7 @@ module Rgr
     class TimeoutError < Error; end
     class CancelledError < Error; end
 
-    TERMINAL_KINDS = [:timer, :http_end, :http_error, :exec_exit, :exec_error, :acp_closed, :tui_closed, :cancelled, "sandbox_done"].freeze
+    TERMINAL_KINDS = [:timer, :http_end, :http_error, :exec_exit, :exec_error, :acp_closed, :tui_closed, :fs_watch_error, :cancelled, "sandbox_done"].freeze
 
     # Handle to a spawned Ruby Fiber task inside `Rgr::Loop.run`.
     class Task
@@ -387,6 +387,72 @@ module Rgr
       end
     end
 
+    # Handle to an OS-native background filesystem watcher (`Rgr::Loop.watch`).
+    class WatchHandle
+      attr_reader :id, :name, :path, :recursive, :debounce_ms, :run_count, :last_error
+
+      def initialize(scheduler, id:, path:, recursive: false, debounce_ms: 120, name: nil)
+        @scheduler = scheduler
+        @id = id
+        @path = path.to_s
+        @recursive = !!recursive
+        @debounce_ms = debounce_ms.to_i
+        @name = name ? name.to_s : nil
+        @cancel = CancelToken.new
+        @active = true
+        @run_count = 0
+        @last_error = nil
+      end
+
+      def cancel_token
+        @cancel
+      end
+
+      def active?
+        @active && !@cancel.cancelled?
+      end
+
+      def cancel!
+        return false unless active?
+        @active = false
+        @scheduler.unregister_watcher(self)
+        @cancel.cancel!
+        true
+      end
+
+      def mark_finished!
+        @active = false
+        @scheduler.unregister_watcher(self)
+      end
+
+      def record_event!
+        @run_count += 1
+      end
+
+      def record_error!(err)
+        @last_error = "#{err.class}: #{err.message}"
+      end
+
+      def to_h
+        {
+          id: @id,
+          name: @name,
+          path: @path,
+          recursive: @recursive,
+          debounce_ms: @debounce_ms,
+          active: active?,
+          run_count: @run_count,
+          last_error: @last_error
+        }
+      end
+
+      def inspect
+        label = @name ? " name=#{@name.inspect}" : ""
+        mode = @recursive ? "recursive" : "shallow"
+        "#<Rgr::Loop::WatchHandle id=#{@id}#{label} path=#{@path.inspect} mode=#{mode} active=#{active?} events=#{@run_count}>"
+      end
+    end
+
     # Single-threaded Fiber scheduler driven by `Rgr::Loop::Native.poll`.
     class Scheduler
       def initialize
@@ -396,6 +462,8 @@ module Rgr
         @fiber_cancels = {} # fiber.object_id => CancelToken
         @timers = {}       # timer_id => TimerHandle
         @next_timer_id = 0
+        @watchers = {}     # watcher_id => WatchHandle
+        @next_watcher_id = 0
       end
 
       def run(&block)
@@ -414,6 +482,7 @@ module Rgr
         root.value
       ensure
         clear_all_timers
+        clear_all_watchers
         @ready.clear
         @task_waiters.clear
         @queues.clear
@@ -464,6 +533,54 @@ module Rgr
       def clear_all_timers
         list = @timers.values.dup
         @timers.clear
+        list.each(&:cancel!)
+        list.length
+      end
+
+      def register_watcher(path:, recursive: false, debounce_ms: 120, name: nil, replace: true)
+        if name && replace
+          clear_watch(name)
+        end
+        @next_watcher_id += 1
+        handle = WatchHandle.new(
+          self,
+          id: @next_watcher_id,
+          path: path,
+          recursive: recursive,
+          debounce_ms: debounce_ms,
+          name: name
+        )
+        @watchers[handle.id] = handle
+        handle
+      end
+
+      def unregister_watcher(handle)
+        @watchers.delete(handle.id)
+      end
+
+      def active_watchers
+        @watchers.values.select(&:active?)
+      end
+
+      def clear_watch(target)
+        return false if target.nil?
+        if target.is_a?(WatchHandle)
+          return target.cancel!
+        end
+        if target.is_a?(Integer)
+          h = @watchers[target]
+          return h ? h.cancel! : false
+        end
+        target_name = target.to_s
+        matched = @watchers.values.select { |h| h.name == target_name }
+        return false if matched.empty?
+        matched.each(&:cancel!)
+        true
+      end
+
+      def clear_all_watchers
+        list = @watchers.values.dup
+        @watchers.clear
         list.each(&:cancel!)
         list.length
       end
@@ -845,6 +962,93 @@ module Rgr
         @current.clear_all_timers
       end
 
+      # OS-native filesystem watcher (`inotify` / `FSEvents` / `ReadDirectoryChangesW`).
+      # Runs on a detached background Fiber with zero idle polling and built-in debouncing.
+      # Pass `name:` to deduplicate/replace an existing watcher with the same name.
+      def watch(path, recursive: false, debounce_ms: 120, name: nil, replace: true, &block)
+        require_running!
+        raise ArgumentError, "watch requires a block" unless block
+        target_path = path.to_s
+        raise ArgumentError, "watch path cannot be empty" if target_path.empty?
+        debounce = [debounce_ms.to_i, 0].max
+
+        handle = @current.register_watcher(
+          path: target_path,
+          recursive: !!recursive,
+          debounce_ms: debounce,
+          name: name,
+          replace: replace
+        )
+        begin
+          task_id = Native.watch(target_path, !!recursive, debounce)
+        rescue StandardError, ScriptError => e
+          handle.mark_finished!
+          raise e
+        end
+        handle.cancel_token.watch(task_id)
+
+        @current.spawn(cancel: handle.cancel_token) do
+          begin
+            while handle.active?
+              ev = next_event(task_id)
+              break if ev.nil? || ev[:kind] == :cancelled || !handle.active?
+              if ev[:kind] == :fs_watch_error
+                err = Error.new(ev[:message].to_s)
+                handle.record_error!(err)
+                notify_watcher_error(handle, err)
+                break
+              end
+              next unless ev[:kind] == :fs_watch
+
+              payload = {
+                kind: ev[:change_kind].to_s,
+                paths: ev[:paths] || [],
+                watch: handle
+              }
+              begin
+                handle.record_event!
+                if block.arity == 1
+                  block.call(payload)
+                else
+                  block.call(payload, handle)
+                end
+              rescue CancelledError
+                break
+              rescue StandardError, ScriptError => e
+                handle.record_error!(e)
+                notify_watcher_error(handle, e)
+              end
+            end
+          rescue CancelledError
+            # Cancelled cleanly.
+          ensure
+            handle.cancel_token.unwatch(task_id)
+            Native.cancel(task_id)
+            handle.mark_finished!
+          end
+        end
+
+        handle
+      end
+
+      # Cancel an OS file watcher by `WatchHandle`, integer `id`, or `name`.
+      def clear_watch(target)
+        return false unless @current
+        @current.clear_watch(target)
+      end
+
+      # List all currently active `Rgr::Loop.watch` handles.
+      def watchers
+        return [] unless @current
+        @current.active_watchers
+      end
+
+      # Cancel all active background file watchers and return how many were cleared.
+      def clear_all_watchers
+        return 0 unless @current
+        @current.clear_all_watchers
+      end
+
       # Cancel a background Rust task by its `task_id`.
       def cancel(task_id)
         Native.cancel(task_id)
@@ -867,6 +1071,23 @@ module Rgr
               timer_id: handle.id,
               name: handle.name,
               kind: handle.kind.to_s,
+              error: "#{err.class}: #{err.message}"
+            },
+            source: "Rgr::Loop"
+          )
+        end
+      end
+
+      def notify_watcher_error(handle, err)
+        label = handle.name ? " (#{handle.name})" : ""
+        Rgr.log("watch#{label} error: #{err.class}: #{err.message}") if defined?(Rgr) && Rgr.respond_to?(:log)
+        if defined?(Rgr::Bus)
+          Rgr::Bus.publish(
+            "watch:error",
+            {
+              watch_id: handle.id,
+              name: handle.name,
+              path: handle.path,
               error: "#{err.class}: #{err.message}"
             },
             source: "Rgr::Loop"
