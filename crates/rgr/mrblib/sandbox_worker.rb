@@ -122,7 +122,23 @@ module Rgr
         @cwd = cwd.to_s
         @rgr_dir = rgr_dir.to_s
         @entry_file = entry_file.to_s
-        Rgr::OAuth.rgr_dir = @rgr_dir if defined?(Rgr::OAuth)
+        if defined?(Rgr::OAuth)
+          Rgr::OAuth.rgr_dir = @rgr_dir
+          sid_for_oauth = @session_id
+          Rgr::OAuth.on_watch_callback do |opts|
+            WorkerSession.host_call(
+              "oauth_watch",
+              {
+                "provider" => opts[:provider].to_s,
+                "state" => opts[:state].to_s,
+                "timeout" => opts[:timeout].to_i,
+                "auto_resume" => !!opts[:auto_resume],
+                "resume_prompt" => opts[:resume_prompt],
+                "session_id" => sid_for_oauth
+              }
+            )
+          end
+        end
         @scope = Object.new
         @scope.extend(Rgr::UI::Helper)
         @scope.extend(EvalScope)

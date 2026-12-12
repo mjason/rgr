@@ -46,6 +46,7 @@ const ICON_SUN = () =>
     "M19.07 4.93l-1.41 1.41",
   ]);
 const ICON_CLOSE = () => iconSvg(["M18 6L6 18", "M6 6l12 12"]);
+const ICON_EDIT = () => iconSvg(["M12 20h9", "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"]);
 const ICON_TRASH = () => iconSvg(["M3 6h18", "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2", "M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6", "M10 11v6", "M14 11v6"]);
 const ICON_TERMINAL = () => iconSvg(["M4 17l6-5-6-5", "M12 19h8"]);
 const ICON_LAYERS = () => iconSvg(["M12 2L2 7l10 5 10-5-10-5z", "M2 17l10 5 10-5", "M2 12l10 5 10-5"]);
@@ -153,7 +154,18 @@ class RgrApp extends RgrElement {
       },
       ICON_SIDEBAR(),
     );
-    const headerTitleEl = h("span", { class: "rgr-header-title" }, "New Chat");
+    const headerTitleEl = h(
+      "span",
+      {
+        class: "rgr-header-title",
+        title: "Double-click to rename session",
+        onDblclick: () => {
+          const activeId = store.activeSessionId.peek();
+          if (activeId) this._startHeaderRename(headerTitleEl, activeId);
+        },
+      },
+      "New Chat",
+    );
     const headerBranchEl = h("span", { class: "rgr-header-branch", hidden: true }, "");
     const connDotEl = h("span", { class: "rgr-conn-dot", "data-state": "connecting" });
     const connLabelEl = h("span", { class: "rgr-conn-label" }, "Connecting");
@@ -608,11 +620,66 @@ class RgrApp extends RgrElement {
       const list = store.sessions.value;
       const activeId = store.activeSessionId.value;
       const active = list.find((s) => s.id === activeId);
-      headerTitleEl.textContent = active?.title || "New Chat";
+      if (!headerTitleEl.querySelector("input")) {
+        headerTitleEl.textContent = active?.title || "New Chat";
+      }
+
+      // Preserve an active inline rename input if background `rgr/sessions/updated` fires mid-edit.
+      if (this._renamingSid && sessionListEl.querySelector(".rgr-session-rename-input")) {
+        return;
+      }
 
       sessionListEl.replaceChildren(
         ...list.map((sess) => {
           const isConfirming = this._confirmDeleteSid === sess.id;
+          const isRenaming = this._renamingSid === sess.id;
+
+          if (isRenaming) {
+            let handled = false;
+            const initialTitle = sess.title || sess.id;
+            const input = h("input", {
+              type: "text",
+              class: "rgr-session-rename-input",
+              value: initialTitle,
+              maxlength: "120",
+              "aria-label": "Rename session",
+              onClick: (e) => e.stopPropagation(),
+              onKeydown: (e) => {
+                if (e.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (handled) return;
+                  handled = true;
+                  this.commitRename(sess.id, input.value, initialTitle);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  if (handled) return;
+                  handled = true;
+                  this._cancelRename();
+                }
+              },
+              onBlur: () => {
+                if (handled) return;
+                handled = true;
+                this.commitRename(sess.id, input.value, initialTitle);
+              },
+            });
+            requestAnimationFrame(() => {
+              input.focus();
+              input.select();
+            });
+            return h(
+              "div",
+              {
+                class: "rgr-session-row",
+                "data-active": String(sess.id === activeId),
+                "data-renaming": "true",
+              },
+              h("span", { class: "rgr-session-icon rgr-session-rename-icon" }, ICON_CHAT()),
+              input,
+            );
+          }
+
           return h(
             "div",
             {
@@ -631,6 +698,11 @@ class RgrApp extends RgrElement {
                   this.dataset.mobileSidebar = "closed";
                   this.loadSession(sess.id);
                 },
+                onDblclick: (e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  this._startRename(sess.id);
+                },
               },
               h("span", { class: "rgr-session-icon" }, ICON_CHAT()),
               h("span", { class: "rgr-session-title" }, sess.title || sess.id),
@@ -639,24 +711,44 @@ class RgrApp extends RgrElement {
                 : null,
             ),
             h(
-              "button",
-              {
-                type: "button",
-                class: "rgr-session-delete",
-                "data-confirm": String(isConfirming),
-                title: isConfirming ? "Click again to confirm delete" : "Delete session",
-                "aria-label": isConfirming ? "Confirm delete session" : "Delete session",
-                onClick: (e) => {
-                  e.stopPropagation();
-                  if (this._confirmDeleteSid === sess.id) {
-                    this._clearDeleteConfirm();
-                    this.deleteSession(sess.id);
-                  } else {
-                    this._armDeleteConfirm(sess.id);
-                  }
+              "div",
+              { class: "rgr-session-actions" },
+              !isConfirming
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "rgr-session-action rgr-session-rename",
+                      title: "Rename session",
+                      "aria-label": "Rename session",
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        this._startRename(sess.id);
+                      },
+                    },
+                    ICON_EDIT(),
+                  )
+                : null,
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "rgr-session-action rgr-session-delete",
+                  "data-confirm": String(isConfirming),
+                  title: isConfirming ? "Click again to confirm delete" : "Delete session",
+                  "aria-label": isConfirming ? "Confirm delete session" : "Delete session",
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    if (this._confirmDeleteSid === sess.id) {
+                      this._clearDeleteConfirm();
+                      this.deleteSession(sess.id);
+                    } else {
+                      this._armDeleteConfirm(sess.id);
+                    }
+                  },
                 },
-              },
-              isConfirming ? h("span", { class: "rgr-session-delete-label" }, "Delete?") : ICON_TRASH(),
+                isConfirming ? h("span", { class: "rgr-session-delete-label" }, "Delete?") : ICON_TRASH(),
+              ),
             ),
           );
         }),
@@ -791,6 +883,80 @@ class RgrApp extends RgrElement {
       return list;
     } catch {
       return [];
+    }
+  }
+
+  _startRename(sid) {
+    this._clearDeleteConfirm();
+    this._renamingSid = sid;
+    store.sessions.value = [...store.sessions.peek()];
+  }
+
+  _cancelRename() {
+    if (this._renamingSid) {
+      this._renamingSid = null;
+      store.sessions.value = [...store.sessions.peek()];
+    }
+  }
+
+  _startHeaderRename(titleEl, sessionId) {
+    if (titleEl.querySelector("input")) return;
+    const currentTitle = titleEl.textContent || "New Chat";
+    let handled = false;
+    const finish = (commit) => {
+      if (handled) return;
+      handled = true;
+      const next = input.value;
+      titleEl.textContent = commit && next.trim() ? next.trim() : currentTitle;
+      if (commit) {
+        this.renameSession(sessionId, next, currentTitle);
+      }
+    };
+    const input = h("input", {
+      type: "text",
+      class: "rgr-header-title-input",
+      value: currentTitle,
+      maxlength: "120",
+      "aria-label": "Rename session",
+      onKeydown: (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === "Enter") {
+          e.preventDefault();
+          finish(true);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          finish(false);
+        }
+      },
+      onBlur: () => finish(true),
+    });
+    titleEl.replaceChildren(input);
+    input.focus();
+    input.select();
+  }
+
+  async commitRename(sessionId, rawTitle, previousTitle) {
+    this._renamingSid = null;
+    await this.renameSession(sessionId, rawTitle, previousTitle);
+  }
+
+  async renameSession(sessionId, rawTitle, previousTitle = "") {
+    const clean = String(rawTitle || "").replace(/\s+/g, " ").trim();
+    if (!sessionId || !clean || clean === String(previousTitle || "").trim()) {
+      store.sessions.value = [...store.sessions.peek()];
+      return;
+    }
+    // Optimistic update so sidebar & header respond instantly
+    store.sessions.value = store.sessions.peek().map((s) =>
+      s.id === sessionId ? { ...s, title: clean } : s,
+    );
+    try {
+      await acp.call("rgr/session/rename", { sessionId, title: clean });
+      await this.refreshSessions();
+      showToast("Session renamed", "info");
+    } catch (err) {
+      await this.refreshSessions();
+      showToast(err?.message || "Failed to rename session", "danger");
     }
   }
 

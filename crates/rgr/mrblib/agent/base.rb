@@ -388,12 +388,14 @@ module Rgr
         @open_app_id = nil
         @pending_reboot = nil
         @bg_cancels = {}
+        @oauth_watchers = {}
         @last_boot_error = Rgr::Host.last_boot_error
 
         init_store
         load_persisted_sessions
         restore_from_snapshot(Rgr::Host.restored_state)
         setup_ui
+        setup_oauth_hook
         wire_acp
       end
 
@@ -725,6 +727,13 @@ module Rgr
           else
             emit_text(sid, session, "Session `#{target_sid}` not found.")
           end
+        elsif cmd_name == "/rename"
+          if cmd_args.strip.empty?
+            emit_text(sid, session, "Usage: `/rename <new title>`")
+          else
+            summary = rename_session!(sid, cmd_args)
+            emit_text(sid, session, summary ? "Session renamed to `#{summary['title']}`." : "Session `#{sid}` not found.")
+          end
         elsif cmd_name == "/reset-eval"
           Rgr::Sandbox.restart!(sid) if defined?(Rgr::Sandbox)
           emit_text(sid, session, "Isolated `code_eval` Ruby VM restarted (fresh Binding & globals).")
@@ -1048,6 +1057,16 @@ module Rgr
           res
         when "self_reboot"
           schedule_reboot(note: p["note"], entry: p["entry"])
+        when "oauth_watch"
+          start_oauth_watcher(
+            provider: p["provider"].to_s,
+            state: p["state"].to_s,
+            timeout: (p["timeout"] || 600).to_i,
+            auto_resume: p.key?("auto_resume") ? !!p["auto_resume"] : true,
+            resume_prompt: p["resume_prompt"],
+            session_id: p["session_id"] || sid
+          )
+          true
         when "eval_helper"
           h_name = p["name"].to_s.to_sym
           blk = self.class.registered_eval_helpers[h_name]
@@ -1317,6 +1336,7 @@ module Rgr
         sub = parts[0].to_s.downcase
         if (sub == "revoke" || sub == "delete") && parts[1]
           target = parts[1]
+          cancel_oauth_watcher(target)
           ok = sub == "delete" ? Rgr::OAuth.delete(target) : Rgr::OAuth.revoke(target)
           msg = ok ? "OAuth `#{sub}` completed for `#{target}`." : "No OAuth entry/tokens found for `#{target}`."
           emit_text(sid, session, msg)
@@ -1344,13 +1364,64 @@ module Rgr
           end
         end
         emit_text(sid, session, lines.join("\n"))
+      rescue StandardError => e
+        emit_text(sid, session, "OAuth error: #{e.message}")
+      end
+
+      def setup_oauth_hook
+        return unless defined?(Rgr::OAuth)
+        Rgr::OAuth.on_watch_callback do |opts|
+          start_oauth_watcher(
+            provider: opts[:provider].to_s,
+            state: opts[:state].to_s,
+            timeout: (opts[:timeout] || 600).to_i,
+            auto_resume: opts.key?(:auto_resume) ? !!opts[:auto_resume] : true,
+            resume_prompt: opts[:resume_prompt],
+            session_id: @active_sid
+          )
+        end
+      end
+
+      def cancel_oauth_watcher(provider)
+        key = provider.to_s.strip.downcase
+        old = @oauth_watchers.delete(key)
+        old.cancel! if old
+      end
+
+      def start_oauth_watcher(provider:, state:, timeout: 600, auto_resume: true, resume_prompt: nil, session_id: nil)
+        return unless Rgr::Loop.running?
+        key = provider.to_s.strip.downcase
+        cancel_oauth_watcher(key)
+        tok = Rgr::CancelToken.new
+        @oauth_watchers[key] = tok
+        target_sid = session_id || @active_sid
+        Rgr::Loop.spawn(cancel: tok) do
+          begin
+            status = Rgr::OAuth.await_callback(key, state: state, timeout: timeout, cancel: tok)
+            logger.with_tag("oauth").info("authorization completed", provider: key)
+            @ui.toast("OAuth authorized: #{key}", level: :success) if @ui
+            publish("oauth:authorized", { provider: key, status: status }, source: "Rgr::OAuth")
+            if auto_resume && target_sid
+              prompt = resume_prompt && !resume_prompt.to_s.strip.empty? ? resume_prompt.to_s :
+                "OAuth authorization for `#{key}` succeeded and tokens are encrypted in `.rgr/oauth_tokens.enc`. Continue the user's task using `Rgr::OAuth.http(:#{key})`."
+              trigger_turn(prompt, session_id: target_sid, source: "Rgr::OAuth")
+            end
+          rescue Rgr::Loop::CancelledError
+            # Replaced by a newer auth flow or cancelled explicitly.
+          rescue StandardError => e
+            logger.with_tag("oauth").warn("authorization failed", provider: key, error: e.message)
+            publish("oauth:failed", { provider: key, error: e.message }, source: "Rgr::OAuth")
+          ensure
+            @oauth_watchers.delete(key) if @oauth_watchers[key].equal?(tok)
+          end
+        end
       end
 
       def handle_help_command(sid, session)
         custom = self.class.registered_commands.values.map do |c|
           c[:desc] ? "`#{c[:name]}` (#{c[:desc]})" : "`#{c[:name]}`"
         end
-        base = "Built-in commands: `/status`, `/effort [low|high|max|off|default]`, `/logs [n] [tag]`, `/oauth [revoke|delete <name>]`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
+        base = "Built-in commands: `/status`, `/effort [low|high|max|off|default]`, `/logs [n] [tag]`, `/oauth [revoke|delete <name>]`, `/rename <title>`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
         msg = custom.empty? ? base : "#{base}\nCustom commands: #{custom.join(', ')}"
         emit_text(sid, session, msg)
       end
@@ -1429,6 +1500,24 @@ module Rgr
         publish("session:deleted", { session_id: sid_str }, source: "Rgr::Agent::Base")
         @agent.notify("rgr/sessions/updated", { deletedSessionId: sid_str })
         existed
+      end
+
+      def rename_session!(sid, title)
+        sid_str = sid.to_s.strip
+        clean = title.to_s.gsub(/\s+/, " ").strip
+        raise ArgumentError, "session title cannot be empty" if clean.empty?
+        clean = clean[0, 120] if clean.length > 120
+
+        sess = @sessions[sid_str]
+        return nil unless sess
+
+        sess.title = clean
+        sess.updated_at ||= Time.now.utc.iso8601
+        sess.save_meta!
+
+        publish("session:renamed", { session_id: sid_str, title: clean }, source: "Rgr::Agent::Base")
+        @agent.notify("rgr/sessions/updated", { renamedSessionId: sid_str, title: clean })
+        sess.summary_hash
       end
 
       def restore_from_snapshot(snapshot)
@@ -1564,6 +1653,11 @@ module Rgr
             sid = params["sessionId"].to_s
             deleted = delete_session!(sid)
             { ok: true, deleted: deleted, sessionId: sid }
+          when "rgr/session/rename"
+            sid = params["sessionId"].to_s
+            title = params["title"].to_s
+            summary = rename_session!(sid, title)
+            { ok: !summary.nil?, session: summary }
           when "rgr/session/search"
             q = params["query"].to_s
             sid_filter = params["sessionId"]

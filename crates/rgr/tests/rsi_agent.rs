@@ -208,6 +208,29 @@ fn read_until_response(reader: &mut BufReader<impl Read>, expected_id: u64) -> (
 
 const TEST_MASTER_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+fn isolated_global_dir() -> &'static PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = unique_tmp_dir("rgr_test_empty_global");
+        fs::create_dir_all(&dir).expect("create isolated global config dir");
+        dir
+    })
+}
+
+fn rgr_init_isolated(tmp: &std::path::Path) {
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["init", tmp.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(
+        init_out.status.success(),
+        "rgr init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+}
+
 fn extract_config_web_port(config_toml: &str) -> u16 {
     config_toml
         .lines()
@@ -629,6 +652,7 @@ fn web_mode_reports_actionable_hint_when_configured_port_is_occupied() {
     fs::create_dir_all(&project).expect("create project dir");
 
     let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["init", project.to_str().expect("utf8 path")])
         .output()
@@ -644,6 +668,7 @@ fn web_mode_reports_actionable_hint_when_configured_port_is_occupied() {
 
     let out = Command::new(rgr_bin())
         .current_dir(&project)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .env_remove("RGR_WEB_HOST")
         .env_remove("RGR_WEB_PORT")
@@ -807,6 +832,7 @@ fn spawn_acp_child(tmp: &std::path::Path) -> std::process::Child {
     let mut cmd = Command::new(rgr_bin());
     cmd.arg("--acp")
         .current_dir(tmp)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -833,13 +859,7 @@ fn spawn_acp_child(tmp: &std::path::Path) -> std::process::Child {
 fn rsi_agent_streams_deepseek_sse_runs_code_eval_and_rolls_back_broken_self_edit() {
     let tmp = unique_tmp_dir("rgr_rsi_e2e");
     fs::create_dir_all(&tmp).expect("create tmp dir");
-
-    let init_out = Command::new(rgr_bin())
-        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
-        .args(["init", tmp.to_str().expect("utf8 path")])
-        .output()
-        .expect("run rgr init");
-    assert!(init_out.status.success());
+    rgr_init_isolated(&tmp);
 
     let (base_url, turn_counter, server_handle) = spawn_mock_openai_sse_server();
     // Plant an expired >3-day daily log to verify automatic 3-day TTL pruning on startup.
@@ -1348,6 +1368,7 @@ fn rails_style_subclass_dsl_source_introspection_patch_isolation_and_cold_fallba
     fs::create_dir_all(&tmp).expect("create tmp dir");
 
     let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
@@ -1461,6 +1482,7 @@ fn sqlite_store_legacy_jsonl_import_fts5_search_and_session_delete() {
     fs::create_dir_all(&tmp).expect("create tmp dir");
 
     let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
@@ -1802,6 +1824,7 @@ fn pi_style_memory_subclass_dsl_cut_point_and_overflow_recovery() {
     let (mock_url, mock_handle) = spawn_mock_overflow_deepseek();
     let tmp = unique_tmp_dir("rgr_pi_memory_test");
     let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .arg("init")
         .arg(&tmp)
@@ -1898,6 +1921,7 @@ fn effort_command_config_cycle_and_agent_rbs_completeness() {
     fs::create_dir_all(&tmp).expect("create tmp dir");
 
     let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
@@ -1940,6 +1964,7 @@ fn effort_command_config_cycle_and_agent_rbs_completeness() {
     "#;
     let out = Command::new(rgr_bin())
         .current_dir(&tmp)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .env_remove("DEEPSEEK_THINKING")
         .env_remove("DEEPSEEK_REASONING_EFFORT")
@@ -1976,6 +2001,7 @@ fn verify_effort_acp_commands(tmp: &std::path::Path) {
     let mut child = Command::new(rgr_bin())
         .arg("--acp")
         .current_dir(tmp)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .env_remove("DEEPSEEK_THINKING")
         .env_remove("DEEPSEEK_REASONING_EFFORT")
@@ -2029,6 +2055,42 @@ fn verify_effort_acp_commands(tmp: &std::path::Path) {
     assert!(
         bad_eff.contains("invalid effort") && bad_eff.contains("Usage: `/effort"),
         "unexpected invalid /effort output:\n{bad_eff}"
+    );
+
+    // 3. Verify `/rename` slash command and `rgr/session/rename` JSON-RPC persist title updates.
+    let rename_cmd =
+        prompt_text_output(&mut stdin, &mut stdout, 8, &sid, "/rename PikPak MCP Setup");
+    assert!(
+        rename_cmd.contains("Session renamed to `PikPak MCP Setup`"),
+        "unexpected /rename output:\n{rename_cmd}"
+    );
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "rgr/session/rename",
+            "params": { "sessionId": sid, "title": "  My   Renamed   Chat  " }
+        }),
+    );
+    let (rename_resp, _) = read_until_response(&mut stdout, 9);
+    assert_eq!(rename_resp["result"]["ok"], true);
+    assert_eq!(rename_resp["result"]["session"]["title"], "My Renamed Chat");
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "rgr/session/list", "params": {} }),
+    );
+    let (list_resp, _) = read_until_response(&mut stdout, 10);
+    let listed = list_resp["result"]["sessions"]
+        .as_array()
+        .expect("sessions array");
+    assert!(
+        listed
+            .iter()
+            .any(|s| s["id"] == sid && s["title"] == "My Renamed Chat"),
+        "renamed title missing from rgr/session/list: {list_resp}"
     );
 
     drop(stdin);
@@ -2138,7 +2200,7 @@ fn mock_oauth_http_response(base_url: &str, req: &str, mcp_hits: &AtomicUsize) -
     )
 }
 
-fn spawn_mock_oauth_mcp_server() -> (String, thread::JoinHandle<()>) {
+fn spawn_mock_oauth_mcp_server(stop_marker: &'static str) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock OAuth server");
     let addr = listener.local_addr().expect("local addr");
     let base_url = format!("http://{addr}");
@@ -2156,7 +2218,7 @@ fn spawn_mock_oauth_mcp_server() -> (String, thread::JoinHandle<()>) {
             let resp = mock_oauth_http_response(&base_bg, &req, &mcp_hits);
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
-            if resp.contains("pikpak_files") {
+            if resp.contains(stop_marker) {
                 break;
             }
         }
@@ -2167,11 +2229,12 @@ fn spawn_mock_oauth_mcp_server() -> (String, thread::JoinHandle<()>) {
 
 #[test]
 fn logger_and_oauth_discovery_pkce_encrypted_vault_and_401_refresh_e2e() {
-    let (mock_base, mock_handle) = spawn_mock_oauth_mcp_server();
+    let (mock_base, mock_handle) = spawn_mock_oauth_mcp_server("pikpak_files");
     let tmp = unique_tmp_dir("rgr_logger_oauth_e2e");
     fs::create_dir_all(&tmp).expect("create tmp dir");
 
     let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["init", tmp.to_str().expect("utf8 path")])
         .output()
@@ -2222,6 +2285,7 @@ fn logger_and_oauth_discovery_pkce_encrypted_vault_and_401_refresh_e2e() {
 
     let out = Command::new(rgr_bin())
         .current_dir(&tmp)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .args(["-e", &script])
         .output()
@@ -2261,6 +2325,7 @@ fn verify_logs_oauth_acp_commands_and_redaction(tmp: &std::path::Path) {
     let mut child = Command::new(rgr_bin())
         .arg("--acp")
         .current_dir(tmp)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
         .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2318,4 +2383,105 @@ fn verify_logs_oauth_acp_commands_and_redaction(tmp: &std::path::Path) {
 
     drop(stdin);
     assert!(child.wait().expect("wait child").success());
+}
+
+#[test]
+fn oauth_start_auth_is_non_blocking_in_sandbox_and_completes_in_main_vm() {
+    let (mock_base, mock_handle) = spawn_mock_oauth_mcp_server("tok_initial_secret_111111");
+    let tmp = unique_tmp_dir("rgr_oauth_start_auth_e2e");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["init", tmp.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    let mut child = Command::new(rgr_bin())
+        .arg("--acp")
+        .current_dir(&tmp)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn acp child for non-blocking start_auth test");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    );
+    let (new_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    // 1. Call `discover` + non-blocking `start_auth` inside Sandbox `/eval` — returns immediately!
+    let start_cmd = format!(
+        "/eval Rgr::OAuth.discover('{mock_base}/mcp', name: :pikpak); info = Rgr::OAuth.start_auth(:pikpak, timeout: 15, auto_resume: false); puts JSON.generate({{ state: info[:state], redirect_uri: info[:redirect_uri], has_doc: Rgr::Docs.read('oauth').to_s.include?('def self.start_auth') }})"
+    );
+    let eval_out = prompt_text_output(&mut stdin, &mut stdout, 3, &sid, &start_cmd);
+    let json_line = eval_out
+        .lines()
+        .find(|l| l.trim_start().starts_with('{'))
+        .unwrap_or_else(|| panic!("expected JSON line in /eval output:\n{eval_out}"));
+    let info: Value = serde_json::from_str(json_line.trim()).expect("parse start_auth JSON");
+    assert_eq!(info["has_doc"], true);
+
+    let state = info["state"].as_str().expect("state");
+    let redirect_uri = info["redirect_uri"].as_str().expect("redirect_uri");
+
+    // 2. AFTER `/eval` has already returned, simulate the browser hitting `/oauth/callback`!
+    let addr = redirect_uri
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .expect("loopback host:port");
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect loopback /oauth/callback");
+    let req = format!(
+        "GET /oauth/callback?code=pk_code_888&state={state} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .expect("write callback GET");
+    let mut cb_resp = String::new();
+    let _ = stream.read_to_string(&mut cb_resp);
+    assert!(
+        cb_resp.starts_with("HTTP/1.1 200"),
+        "expected 200 from /oauth/callback, got:\n{cb_resp}"
+    );
+
+    // 3. Poll `/oauth` briefly until the Main Agent VM background watcher finishes token exchange.
+    let mut authorized = false;
+    for idx in 0..20 {
+        let oauth_status = prompt_text_output(&mut stdin, &mut stdout, 10 + idx, &sid, "/oauth");
+        if oauth_status.contains("`pikpak`")
+            && oauth_status.contains("authorized")
+            && !oauth_status.contains("unauthorized")
+        {
+            authorized = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        authorized,
+        "Main VM background watcher did not complete OAuth token exchange after callback"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+    mock_handle.join().expect("mock oauth server finished");
+    let _ = fs::remove_dir_all(&tmp);
 }

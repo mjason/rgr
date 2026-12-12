@@ -200,6 +200,8 @@ module Rgr
       def emit_text: (String sid, Session session, String chunk) -> nil
       def emit_thought: (String sid, Session session, String chunk) -> nil
       def current_session: (?String? sid) -> Session?
+      def rename_session!: (String sid, String title) -> Hash[String, untyped]?
+      def delete_session!: (String sid) -> bool
       def schedule_reboot: (?note: String?, ?entry: String?) -> String
       def serve: () -> void
     end

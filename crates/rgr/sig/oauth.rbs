@@ -1,5 +1,24 @@
 # RBS type signatures for `Rgr::OAuth` (OAuth 2.1 / PKCE / MCP auto-discovery +
 # encrypted `.rgr/oauth_tokens.enc` store + built-in `/oauth/callback` broker).
+#
+# === RECOMMENDED NON-BLOCKING WORKFLOW (Interactive Agent / `code_eval`) ===
+# NEVER call blocking `await_callback` or `authorize!` inside `code_eval` — doing so
+# blocks your reply so the user cannot see the authorization link and will time out!
+#
+# Instead, do this in ONE fast `code_eval` call and end your turn immediately:
+#   1. `Rgr::OAuth.discover("https://example.com/mcp", name: :svc)` (or `configure`)
+#   2. `info = Rgr::OAuth.start_auth(:svc)`
+#      -> Returns `{ url:, state:, redirect_uri: }` immediately while the Main Agent VM
+#         watches `/oauth/callback` in the background (10 min default), exchanges the
+#         code + PKCE verifier, saves encrypted tokens, publishes `"oauth:authorized"`
+#         on `Rgr::Bus`, and automatically triggers the next turn (`auto_resume: true`).
+#   3. Present `info[:url]` to the user (recommended: emit an interactive card via
+#      `ui.emit_card { card(title: "Authorize svc") { link_to("Open Login", info[:url], external: true) } }`
+#      AND include the URL in your reply), then end your turn so the user can click it.
+#   4. Headless/SSH fallback: if the user pastes the redirected callback URL/code in chat,
+#      complete it with `Rgr::OAuth.complete_callback(:svc, pasted_url_or_code)`.
+#   5. Once authorized, call APIs with `Rgr::OAuth.http(:svc).post(url, json: ...)`
+#      (auto-injects `Authorization: Bearer` and auto-refreshes + retries on HTTP 401).
 
 module Rgr
   module OAuth
@@ -47,7 +66,23 @@ module Rgr
       ?client_secret: String?
     ) -> Hash[Symbol, untyped]
 
-    # Build PKCE S256 authorization URL & register single-use callback state on `/oauth/callback`.
+    # PRIMARY API for Agent turns (`code_eval` / Concerns) — NON-BLOCKING!
+    # Starts background `/oauth/callback` watching in the Main Agent VM and returns
+    # `{ url:, state:, redirect_uri: }` immediately. When the user finishes login in
+    # the browser, the Main VM exchanges the token, publishes `"oauth:authorized"`
+    # (`"oauth:failed"` on error), and calls `trigger_turn` if `auto_resume: true`.
+    # Example: `info = Rgr::OAuth.start_auth(:pikpak, timeout: 600, auto_resume: true)`
+    def self.start_auth: (
+      String | Symbol name,
+      ?scopes: Array[String] | String | nil,
+      ?extra_params: Hash[untyped, untyped],
+      ?redirect_uri: String?,
+      ?timeout: Integer,
+      ?auto_resume: bool,
+      ?resume_prompt: String?
+    ) -> { url: String, state: String, redirect_uri: String }
+
+    # Low-level: build PKCE S256 authorization URL & register single-use callback state.
     def self.authorize_url: (
       String | Symbol name,
       ?scopes: Array[String] | String | nil,
@@ -55,13 +90,15 @@ module Rgr
       ?redirect_uri: String?
     ) -> { url: String, state: String, redirect_uri: String }
 
-    # Non-blockingly await `/oauth/callback` for `state`, exchange code + PKCE verifier, and encrypt tokens.
-    def self.await_callback: (String | Symbol name, state: String, ?timeout: Numeric) -> Hash[Symbol, untyped]
-
     # Manual fallback accepting either a full redirected callback URL or a raw authorization code.
     def self.complete_callback: (String | Symbol name, String callback_url_or_code, ?state: String?) -> Hash[Symbol, untyped]
 
-    # Convenience wrapper: generates auth URL, yields `{ url:, state:, redirect_uri: }`, awaits callback.
+    # BLOCKING (standalone CLI scripts `rgr -e` ONLY — NEVER call inside `code_eval`!).
+    # Note: `state:` and `timeout:` are keyword arguments:
+    #   `Rgr::OAuth.await_callback(:svc, state: info[:state], timeout: 300)`
+    def self.await_callback: (String | Symbol name, state: String, ?timeout: Numeric, ?cancel: Rgr::CancelToken?) -> Hash[Symbol, untyped]
+
+    # BLOCKING convenience wrapper (standalone CLI scripts ONLY — NEVER call inside `code_eval`!).
     def self.authorize!: (
       String | Symbol name,
       ?scopes: Array[String] | String | nil,

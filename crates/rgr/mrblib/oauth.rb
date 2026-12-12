@@ -68,6 +68,10 @@ module Rgr
     class << self
       attr_writer :rgr_dir
 
+      def on_watch_callback(&block)
+        @watch_hook = block
+      end
+
       def rgr_dir
         return @rgr_dir if @rgr_dir && !@rgr_dir.to_s.empty?
         if defined?(Rgr::Agent) && Rgr::Agent.respond_to?(:rgr_dir)
@@ -247,18 +251,27 @@ module Rgr
         { url: url, state: state, redirect_uri: cb_url }
       end
 
-      def await_callback(name, state:, timeout: 300)
+      def await_callback(name, state:, timeout: 300, cancel: nil)
         key = normalize_name(name)
         deadline = Time.now.to_f + timeout.to_f
         payload = nil
 
         while Time.now.to_f < deadline
+          if cancel && cancel.cancelled?
+            _cancel_callback(state.to_s)
+            raise Rgr::Loop::CancelledError, "OAuth authorization cancelled for `#{key}`"
+          end
           raw = _poll_callback(state.to_s)
           if raw
             payload = JSON.parse(raw)
             break
           end
-          sleep_nonblocking(CALLBACK_POLL_SECS)
+          sleep_nonblocking(CALLBACK_POLL_SECS, cancel: cancel)
+        end
+
+        if cancel && cancel.cancelled?
+          _cancel_callback(state.to_s)
+          raise Rgr::Loop::CancelledError, "OAuth authorization cancelled for `#{key}`"
         end
 
         unless payload
@@ -298,6 +311,45 @@ module Rgr
         raise Error, "no authorization code found in callback input" if code.empty?
         _cancel_callback(parsed_state) if parsed_state
         exchange_code!(key, code: code, state: parsed_state)
+      end
+
+      # Non-blocking authorization starter for interactive Agent turns (`code_eval` / Concerns).
+      # Generates the PKCE authorization URL, registers `/oauth/callback`, hands off
+      # background callback waiting to the persistent Main Agent VM (which exchanges
+      # the token, publishes `"oauth:authorized"`, and optionally calls `trigger_turn`),
+      # and returns `{ url:, state:, redirect_uri: }` immediately so the AI can present
+      # the URL (e.g. via `ui.emit_card` and/or Markdown link) and finish its turn.
+      def start_auth(
+        name,
+        scopes: nil,
+        extra_params: {},
+        redirect_uri: nil,
+        timeout: 600,
+        auto_resume: true,
+        resume_prompt: nil
+      )
+        key = normalize_name(name)
+        info = authorize_url(key, scopes: scopes, extra_params: extra_params, redirect_uri: redirect_uri)
+        if @watch_hook
+          @watch_hook.call(
+            provider: key,
+            state: info[:state],
+            timeout: timeout.to_i,
+            auto_resume: !!auto_resume,
+            resume_prompt: resume_prompt ? resume_prompt.to_s : nil
+          )
+        elsif defined?(Rgr::Loop) && Rgr::Loop.respond_to?(:running?) && Rgr::Loop.running?
+          Rgr::Loop.spawn(cancel: nil) do
+            begin
+              status = await_callback(key, state: info[:state], timeout: timeout)
+              Rgr::Bus.publish("oauth:authorized", { provider: key, status: status }, source: "Rgr::OAuth") if defined?(Rgr::Bus)
+            rescue StandardError => e
+              Rgr.logger.with_tag("oauth").warn("background auth failed", provider: key, error: e.message)
+              Rgr::Bus.publish("oauth:failed", { provider: key, error: e.message }, source: "Rgr::OAuth") if defined?(Rgr::Bus)
+            end
+          end
+        end
+        info
       end
 
       def authorize!(name, scopes: nil, timeout: 300, extra_params: {}, redirect_uri: nil)
@@ -704,10 +756,10 @@ module Rgr
         {}
       end
 
-      def sleep_nonblocking(secs)
+      def sleep_nonblocking(secs, cancel: nil)
         if defined?(Rgr::Loop) && Rgr::Loop.respond_to?(:running?) && Rgr::Loop.running?
           ms = [(secs.to_f * 1000).to_i, 10].max
-          Rgr::Loop.sleep(ms)
+          Rgr::Loop.sleep(ms, cancel: cancel)
         else
           Kernel.sleep(secs)
         end

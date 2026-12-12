@@ -295,11 +295,60 @@ rgr-app[data-sidebar="collapsed"] .rgr-sidebar {
 
 .rgr-session-row:hover .rgr-session-item,
 .rgr-session-row:has(:focus-visible) .rgr-session-item {
-  padding-right: 32px;
+  padding-right: 58px;
 }
 
 .rgr-session-row[data-confirming="true"] .rgr-session-item {
   padding-right: 62px;
+}
+
+.rgr-session-row[data-renaming="true"] {
+  padding: 4px 7px;
+  gap: 7px;
+  background: var(--bg-layer-1);
+  box-shadow: var(--shadow-active-pill);
+}
+
+.rgr-session-rename-icon {
+  margin-left: 2px;
+}
+
+.rgr-session-rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border-l2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 22px;
+  outline: none;
+}
+
+.rgr-session-rename-input:focus {
+  border-color: var(--border-focus);
+}
+
+.rgr-header-title {
+  cursor: text;
+}
+
+.rgr-header-title-input {
+  min-width: 180px;
+  max-width: 360px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border-focus);
+  border-radius: var(--radius-sm);
+  background: var(--bg-layer-1);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 500;
+  outline: none;
 }
 
 .rgr-session-row:hover .rgr-session-meta,
@@ -308,11 +357,27 @@ rgr-app[data-sidebar="collapsed"] .rgr-sidebar {
   display: none;
 }
 
-.rgr-session-delete {
+.rgr-session-actions {
   position: absolute;
   right: 4px;
   top: 50%;
   transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+
+.rgr-session-row:hover .rgr-session-actions,
+.rgr-session-row:has(:focus-visible) .rgr-session-actions,
+.rgr-session-row[data-confirming="true"] .rgr-session-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.rgr-session-action {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -324,16 +389,12 @@ rgr-app[data-sidebar="collapsed"] .rgr-sidebar {
   background: transparent;
   color: var(--text-caption);
   cursor: pointer;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 100ms ease, background 100ms ease, color 100ms ease;
+  transition: background 100ms ease, color 100ms ease;
 }
 
-.rgr-session-row:hover .rgr-session-delete,
-.rgr-session-row:has(:focus-visible) .rgr-session-delete,
-.rgr-session-row[data-confirming="true"] .rgr-session-delete {
-  opacity: 1;
-  pointer-events: auto;
+.rgr-session-rename:hover {
+  background: var(--interactive-hover);
+  color: var(--text-primary);
 }
 
 .rgr-session-delete:hover {
@@ -349,7 +410,7 @@ rgr-app[data-sidebar="collapsed"] .rgr-sidebar {
   padding: 0 7px;
 }
 
-.rgr-session-delete svg {
+.rgr-session-action svg {
   width: 13px;
   height: 13px;
   fill: none;

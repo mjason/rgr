@@ -33,7 +33,7 @@ module Rgr
         - **Act fast, batch calls**: ship a minimal working solution in 1–4 `code_eval` calls; combine reads/writes/wiring in one snippet. Never spawn nested `rgr` CLI processes via `Rgr::Exec.run` to smoke-test concerns (`self_reboot!` validates and auto-rolls back).
         - **Write first, lookup on demand**: use standard Ruby stdlib and `HTTP` (`http.rb` API) directly without checking docs. Only read RBS (`Rgr::Docs.read(name)` / `Rgr::Docs.list`) when unsure about an `Rgr::*` API or after an error; only read `Rgr::Source` for stubborn debugging or explicit kernel monkey-patching.
         - **mruby**: inside `rescue Err => e`, always `raise e` (never bare `raise`). Never use shell `sleep`/`nohup` loops; put persistent timers/watchers/subscribers in a Concern.
-        - **Secrets, Logs & OAuth**: read secrets via `Rgr::Secrets` (NEVER print values); log via `logger` (`.rgr/log/rgr.log`, auto-rotated & redacted — NEVER create ad-hoc `.log` files); use `Rgr::OAuth` (`discover`/`configure`/`authorize!`/`http`) for OAuth2/MCP auth (NEVER spin up ad-hoc callback servers).
+        - **Secrets, Logs & OAuth**: read secrets via `Rgr::Secrets` (NEVER print values); log via `logger` (`.rgr/log/rgr.log`, auto-rotated & redacted — NEVER create ad-hoc `.log` files); for OAuth2/MCP use non-blocking `Rgr::OAuth.start_auth` + `Rgr::OAuth.http` (NEVER block `code_eval` waiting for browser login or spin up ad-hoc callback servers).
 
         ## Workspace & Runtime
         - cwd: #{cwd} | entry: #{Rgr::Agent.entry_file} (`class Agent < Rgr::Agent::Base`)
