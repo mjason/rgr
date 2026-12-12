@@ -79,7 +79,7 @@ fn core_gems_and_stdlib_compat_work_end_to_end() {
           FileUtils.mv((dst_dir / "hello.txt").to_s, (dst_dir / "moved.txt").to_s)
           raise "mv failed" unless (dst_dir / "moved.txt").exist? && !(dst_dir / "hello.txt").exist?
 
-          # Defensive cp_r (self-copy) & mv (ENOENT) checks
+          # Defensive cp_r (self-copy, including through symlinked ancestor like macOS /var -> /private/var)
           self_copy_rejected = false
           begin
             FileUtils.cp_r(File.join(tmp, "a"), File.join(tmp, "a", "nested_self"))
@@ -87,6 +87,18 @@ fn core_gems_and_stdlib_compat_work_end_to_end() {
             self_copy_rejected = true
           end
           raise "cp_r should reject copying into itself" unless self_copy_rejected
+
+          if File.respond_to?(:symlink)
+            link_tmp = File.join(tmp, "alias_a")
+            File.symlink(File.join(tmp, "a"), link_tmp)
+            sym_self_rejected = false
+            begin
+              FileUtils.cp_r(File.join(tmp, "a"), File.join(link_tmp, "nested_via_symlink"))
+            rescue ArgumentError
+              sym_self_rejected = true
+            end
+            raise "cp_r should reject self-copy through symlinked ancestor" unless sym_self_rejected
+          end
 
           mv_enoent = false
           begin

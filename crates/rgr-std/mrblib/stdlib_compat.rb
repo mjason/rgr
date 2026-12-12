@@ -199,8 +199,8 @@ module FileUtils
       if File.directory?(s) && !File.symlink?(s)
         target = File.directory?(d) ? File.join(d, File.basename(s)) : d
         src_real = File.realpath(s)
-        dst_abs = File.expand_path(target)
-        if dst_abs == src_real || dst_abs.start_with?("#{src_real}/")
+        dst_real = resolve_real_target(target)
+        if dst_real == src_real || dst_real.start_with?("#{src_real}/")
           raise ArgumentError, "cannot copy directory `#{s}` into itself `#{target}`"
         end
         mkdir_p(target)
@@ -214,6 +214,24 @@ module FileUtils
         cp(s, d)
       end
       nil
+    end
+
+    def resolve_real_target(path)
+      abs = File.expand_path(path)
+      return File.realpath(abs) if File.exist?(abs)
+
+      tail = []
+      cur = abs
+      loop do
+        parent = File.dirname(cur)
+        base = File.basename(cur)
+        break if parent == cur
+
+        tail.unshift(base)
+        cur = parent
+        return File.join(File.realpath(cur), *tail) if File.exist?(cur)
+      end
+      abs
     end
 
     def mv(src, dst)
