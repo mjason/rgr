@@ -36,6 +36,12 @@ module Rgr
         @ui.on_action("app:open") { |params, sid| open_app(params["id"].to_s, session_id: sid) }
         @ui.on_action("app:refresh") { |params, sid| refresh_app(params["id"].to_s, session_id: sid, open: true) }
         @ui.on_action("app:launcher") { |_params, sid| @open_app_id = nil; render_apps_launcher(sid) }
+        @ui.on_action("model:cycle_effort") do |_params, sid|
+          eff = @config.cycle_effort!
+          @agent.notify("rgr/status/update", build_status_hash(current_session(sid)))
+          @ui.toast("Thinking effort: #{eff}", level: :info)
+          { effort: eff }
+        end
 
         @ui.on_action("agent:reboot") do |_params, _sid|
           msg = schedule_reboot(note: "UI reboot button")

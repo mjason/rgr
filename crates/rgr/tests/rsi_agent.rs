@@ -1891,3 +1891,146 @@ fn pi_style_memory_subclass_dsl_cut_point_and_overflow_recovery() {
     mock_handle.join().expect("mock deepseek thread finished");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn effort_command_config_cycle_and_agent_rbs_completeness() {
+    let tmp = unique_tmp_dir("rgr_effort_rbs_test");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["init", tmp.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    // 1. Verify Config#set_effort! / cycle_effort! / effective_effort and Rgr::Docs.read("agent") RBS coverage.
+    let probe = r#"
+      c = Rgr::Agent::Config.new
+      init_eff = c.effective_effort
+      cycle = 4.times.map { c.cycle_effort! }
+      c.set_effort!("low")
+      low_pair = [c.thinking, c.reasoning_effort, c.effective_effort]
+      c.set_effort!("off")
+      off_pair = [c.thinking, c.reasoning_effort, c.effective_effort]
+      c.set_effort!("default")
+      def_pair = [c.thinking, c.reasoning_effort, c.effective_effort]
+      bad_raised = false
+      begin
+        c.set_effort!("turbo")
+      rescue ArgumentError
+        bad_raised = true
+      end
+      rbs = Rgr::Docs.read("agent").to_s
+      puts JSON.generate({
+        init_eff: init_eff,
+        cycle: cycle,
+        low_pair: low_pair,
+        off_pair: off_pair,
+        def_pair: def_pair,
+        bad_raised: bad_raised,
+        has_config: rbs.include?("class Config"),
+        has_memory: rbs.include?("class Memory"),
+        has_session: rbs.include?("class Session"),
+        has_client: rbs.include?("class DeepSeekClient"),
+        has_concern: rbs.include?("module Concern"),
+        has_base: rbs.include?("class Base"),
+        has_set_effort: rbs.include?("def set_effort!")
+      })
+    "#;
+    let out = Command::new(rgr_bin())
+        .current_dir(&tmp)
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .env_remove("DEEPSEEK_THINKING")
+        .env_remove("DEEPSEEK_REASONING_EFFORT")
+        .args(["-e", probe])
+        .output()
+        .expect("run rgr -e probe");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let data: Value = serde_json::from_slice(&out.stdout).expect("parse probe JSON");
+    assert_eq!(data["init_eff"], "high");
+    assert_eq!(data["cycle"], json!(["low", "max", "off", "high"]));
+    assert_eq!(data["low_pair"], json!(["enabled", "low", "low"]));
+    assert_eq!(data["off_pair"], json!(["disabled", null, "off"]));
+    assert_eq!(data["def_pair"], json!([null, null, "high"]));
+    assert_eq!(data["bad_raised"], true);
+    assert_eq!(data["has_config"], true);
+    assert_eq!(data["has_memory"], true);
+    assert_eq!(data["has_session"], true);
+    assert_eq!(data["has_client"], true);
+    assert_eq!(data["has_concern"], true);
+    assert_eq!(data["has_base"], true);
+    assert_eq!(data["has_set_effort"], true);
+
+    // 2. Verify `/effort` slash command over ACP updates runtime config and `/status`.
+    verify_effort_acp_commands(&tmp);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn verify_effort_acp_commands(tmp: &std::path::Path) {
+    let mut child = Command::new(rgr_bin())
+        .arg("--acp")
+        .current_dir(tmp)
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .env_remove("DEEPSEEK_THINKING")
+        .env_remove("DEEPSEEK_REASONING_EFFORT")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn acp child for /effort test");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    );
+    let (new_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    let set_low = prompt_text_output(&mut stdin, &mut stdout, 3, &sid, "/effort low");
+    assert!(
+        set_low.contains("Thinking effort set to `low`"),
+        "unexpected /effort low output:\n{set_low}"
+    );
+    let status_low = prompt_text_output(&mut stdin, &mut stdout, 4, &sid, "/status");
+    assert!(
+        status_low.contains("thinking: `enabled` | effort: `low`"),
+        "unexpected /status after /effort low:\n{status_low}"
+    );
+
+    let set_off = prompt_text_output(&mut stdin, &mut stdout, 5, &sid, "/thinking off");
+    assert!(
+        set_off.contains("Thinking effort set to `off`"),
+        "unexpected /thinking off output:\n{set_off}"
+    );
+    let status_off = prompt_text_output(&mut stdin, &mut stdout, 6, &sid, "/status");
+    assert!(
+        status_off.contains("thinking: `disabled` | effort: `default`"),
+        "unexpected /status after /thinking off:\n{status_off}"
+    );
+
+    let bad_eff = prompt_text_output(&mut stdin, &mut stdout, 7, &sid, "/effort turbo");
+    assert!(
+        bad_eff.contains("invalid effort") && bad_eff.contains("Usage: `/effort"),
+        "unexpected invalid /effort output:\n{bad_eff}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+}

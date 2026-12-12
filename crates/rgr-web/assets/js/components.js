@@ -638,12 +638,24 @@ export class RgrComposer extends RgrElement {
     const textarea = h("textarea", {
       class: "rgr-composer-input",
       rows: "1",
-      placeholder: "Ask rgr anything, or run /status, /env, /memory, /compact, /eval ...",
+      placeholder: "Ask RgR anything, or run /status, /effort, /memory, /compact, /eval ...",
       "aria-label": "Message input",
     });
 
     const modelNameEl = h("span", null, "deepseek-flash");
     const modelPill = h("span", { class: "rgr-model-pill" }, SPARK_SVG(), modelNameEl);
+
+    const effortLabelEl = h("span", null, "effort: high");
+    const effortBtn = h(
+      "button",
+      {
+        type: "button",
+        class: "rgr-effort-pill",
+        title: "Click to cycle thinking effort (high → low → max → off)",
+        "data-rgr-action": "model:cycle_effort",
+      },
+      effortLabelEl,
+    );
 
     // 15px SVG ContextMeter ring
     const ns = "http://www.w3.org/2000/svg";
@@ -741,6 +753,9 @@ export class RgrComposer extends RgrElement {
       void streaming;
       void conn;
       modelNameEl.textContent = st.model || "deepseek-flash";
+      const eff = st.reasoningEffort || "high";
+      effortLabelEl.textContent = eff === "off" ? "thinking: off" : `effort: ${eff}`;
+      effortBtn.dataset.effort = eff;
       const used = st.promptTokens || st.estimatedTokens || 0;
       const pct = Math.min(100, Math.max(0, Number(st.usagePercent) || 0));
       const visualPct = used > 0 ? Math.max(pct, 3) : 0;
@@ -758,7 +773,7 @@ export class RgrComposer extends RgrElement {
       h(
         "div",
         { class: "rgr-composer-bar" },
-        h("div", { class: "rgr-composer-meta" }, modelPill, ctxMeterBtn),
+        h("div", { class: "rgr-composer-meta" }, modelPill, effortBtn, ctxMeterBtn),
         h(
           "div",
           { class: "rgr-composer-right" },

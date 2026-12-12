@@ -246,6 +246,36 @@ module Rgr
         !@api_key.empty?
       end
 
+      def effective_effort
+        return "off" if @thinking == "disabled" || @reasoning_effort == "none"
+        @reasoning_effort || "high"
+      end
+
+      def set_effort!(level)
+        v = level.to_s.strip.downcase
+        case v
+        when "low", "high", "max"
+          @thinking = "enabled"
+          @reasoning_effort = v
+        when "off", "none", "disabled"
+          @thinking = "disabled"
+          @reasoning_effort = nil
+        when "default", "auto"
+          @thinking = nil
+          @reasoning_effort = nil
+        else
+          raise ArgumentError, "invalid effort `#{level}` (expected: low, high, max, off, default)"
+        end
+        effective_effort
+      end
+
+      def cycle_effort!
+        order = %w[high low max off]
+        idx = order.index(effective_effort) || 0
+        next_level = order[(idx + 1) % order.length]
+        set_effort!(next_level)
+      end
+
       private
 
       def resolve_secret(name)

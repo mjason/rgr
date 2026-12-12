@@ -1,4 +1,5 @@
-# RBS signatures for the built-in Rails-style `Rgr::Agent::Base` RSI kernel.
+# RBS signatures for the built-in Rails-style `Rgr::Agent` kernel.
+# Prefer reading this RBS doc (`Rgr::Docs.read("agent")`) over reading kernel source.
 
 module Rgr
   module Agent
@@ -17,6 +18,7 @@ module Rgr
     def self.daily_dir: () -> String
     def self.long_term_memory_file: () -> String
     def self.sessions_dir: () -> String
+    def self.db_file: () -> String
     def self.lib_dir: () -> String
     def self.concerns_dir: () -> String
     def self.patches_dir: () -> String
@@ -25,6 +27,112 @@ module Rgr
     def self.load_patches!: (?String dir) -> Array[{ file: String, path: String }]
     def self.truncate_output: (String str) -> String
     def self.build_system_prompt: (cwd: String, boot_count: Integer, last_boot_error: untyped, memory: Memory) -> String
+
+    # Standard `.env` loader backed by the Rust parser (writes non-empty entries into `ENV`).
+    module Dotenv
+      def self.parse: (String? path) -> Hash[String, String]
+      def self.load: (String? path) -> Hash[String, String]
+    end
+
+    # Cached host shell environment snapshot (OS, shell, git branch, tool versions).
+    module ShellEnv
+      def self.snapshot: (String cwd, ?refresh: bool) -> Hash[Symbol, untyped]
+      def self.to_markdown: (String cwd, ?refresh: bool) -> String
+    end
+
+    # Layered DeepSeek V4 & runtime configuration (`ENV > .env > config.toml > global > defaults`;
+    # `api_key` resolves `ENV > Rgr::Secrets > .env`).
+    class Config
+      DEFAULT_BASE_URL: String
+      DEFAULT_MODEL: String
+      DEFAULT_CONTEXT_WINDOW: Integer
+      DEFAULT_MAX_TOKENS: Integer
+      DEFAULT_RESERVE_TOKENS: Integer
+      DEFAULT_KEEP_RECENT_TOKENS: Integer
+      DEFAULT_AUTO_COMPACT: bool
+
+      attr_reader api_key: String
+      attr_reader base_url: String
+      attr_reader model: String
+      attr_reader max_tokens: Integer
+      attr_reader temperature: Float?
+      attr_reader thinking: String?
+      attr_reader reasoning_effort: String?
+      attr_reader context_window: Integer
+      attr_reader auto_compact: bool
+      attr_reader reserve_tokens: Integer
+      attr_reader keep_recent_tokens: Integer
+      attr_reader compact_tokens: Integer
+      attr_reader compact_ratio: Float
+      attr_reader max_tool_rounds: Integer
+      attr_reader eval_timeout_ms: Integer
+      attr_reader memory_retention_days: Integer
+
+      def self.clamp_reserve_tokens: (Integer raw_reserve, Integer context_window) -> Integer
+      def initialize: (?env_path: String, ?config_path: String, ?global_env_path: String?, ?global_config_path: String?) -> void
+      def provider: () -> String
+      def configured?: () -> bool
+      def effective_effort: () -> String
+      def set_effort!: (String level) -> String
+      def cycle_effort!: () -> String
+    end
+
+    # DeepSeek V4 HTTP client (SSE streaming + non-thinking JSON mode).
+    class DeepSeekClient
+      def initialize: (Config config) -> void
+      def complete_json: (system_prompt: String, user_prompt: String, ?async: bool, ?cancel: Rgr::CancelToken?) -> String
+      def stream_turn: (
+        system_prompt: String,
+        messages: Array[Hash[String, untyped]],
+        cancel: Rgr::CancelToken,
+        on_text: Proc,
+        on_thought: Proc,
+        ?tools: Array[Hash[Symbol, untyped]]?
+      ) -> { text: String, reasoning: String, tool_calls: Array[Hash[String, untyped]], usage: Hash[String, untyped]?, finish_reason: String? }
+    end
+
+    # `pi`-style append-only KV-cache-friendly memory & compaction manager.
+    # Subclass and register via `memory MyMemory, reserve_tokens: ..., keep_recent_tokens: ...`.
+    class Memory
+      COMPACTION_PROMPT: String
+
+      attr_reader config: Config
+      attr_reader llm: DeepSeekClient
+      attr_reader auto_compact: bool
+      attr_reader reserve_tokens: Integer
+      attr_reader keep_recent_tokens: Integer
+      attr_reader retention_days: Integer
+
+      def initialize: (config: Config, llm: DeepSeekClient, ?auto_compact: bool?, ?reserve_tokens: Integer?, ?keep_recent_tokens: Integer?, ?retention_days: Integer?) -> void
+      def compaction_prompt: () -> String
+      def compact_threshold: () -> Integer
+      def should_compact?: (Array[Hash[String, untyped]] messages, ?last_usage: Hash[String, untyped]?) -> bool
+      def choose_cut_index: (Array[Hash[String, untyped]] messages, ?keep_tokens: Integer) -> Integer?
+      def compact!: (Array[Hash[String, untyped]] messages, ?reason: String, ?instruction: String?, ?force: bool, ?async: bool, ?cancel: Rgr::CancelToken?) -> Hash[Symbol, untyped]
+      def remember!: (String text, ?section: String) -> String
+      def read_long_term: () -> String
+      def read_recent_daily: (?Integer days) -> Array[{ date: String, path: String, content: String }]
+      def prompt_section: () -> String
+      def status: (Array[Hash[String, untyped]] messages, ?last_usage: Hash[String, untyped]?) -> Hash[Symbol, untyped]
+      def overflow_error?: (untyped err) -> bool
+      def prune_expired_daily!: (?Time now) -> Integer
+    end
+
+    # Per-session SQLite-backed conversation state.
+    class Session
+      attr_reader id: String
+      attr_reader cwd: String
+      attr_reader messages: Array[Hash[String, untyped]]
+      attr_reader events: Array[Hash[String, untyped]]
+      attr_accessor last_usage: Hash[String, untyped]?
+      attr_accessor title: String
+      attr_accessor updated_at: String
+
+      def with_turn_lock: (?Rgr::CancelToken? cancel) { () -> untyped } -> untyped
+      def last_prompt_tokens: () -> Integer?
+      def record_event: (String event_type, **untyped fields) -> void
+      def clear_history!: () -> void
+    end
 
     # Rails `ActiveSupport::Concern`-style mixin helper for `Rgr::Agent::Base`.
     module Concern

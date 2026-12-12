@@ -1,20 +1,20 @@
 # frozen_string_literal: true
 #
 # Tool schema & concise system prompt builder for `Rgr::Agent`.
-# Detailed API signatures live in `Rgr::Docs` (RBS) and kernel code in `Rgr::Source`
-# so the base prompt stays lean and high-signal on every turn.
+# Detailed API signatures live in `Rgr::Docs` (RBS) so the base prompt stays
+# lean and the agent acts quickly instead of exploring kernel source code.
 
 module Rgr
   module Agent
     CODE_EVAL_TOOL = {
       name: "code_eval",
-      description: "Execute Ruby in the persistent mruby 4.1.0 Binding (files, `Rgr::Exec.run`, `HTTP`, `Rgr::Loop`, `Rgr::Bus`, `Rgr::Store`, `ui`, `Rgr::Docs`, `Rgr::Source`, `self_reboot!`).",
+      description: "Execute Ruby in the persistent mruby 4.1.0 Sandbox VM. Batch related steps into one call.",
       parameters: {
         type: "object",
         properties: {
           code: {
             type: "string",
-            description: "Ruby source code to evaluate."
+            description: "Ruby code to evaluate."
           },
           timeout_ms: {
             type: "integer",
@@ -27,34 +27,23 @@ module Rgr
 
     def self.build_system_prompt(cwd:, boot_count:, last_boot_error:, memory:)
       prompt = <<~MD
-        You are the rgr RSI CodeAct Agent on embedded mruby 4.1.0 (rgr #{Rgr::VERSION}, boot ##{boot_count}).
+        You are the RgR CodeAct Agent on embedded mruby 4.1.0 (rgr #{Rgr::VERSION}, boot ##{boot_count}).
 
-        ## Workspace
+        ## Rules
+        - **Act fast, batch calls**: ship a minimal working solution in 1–4 `code_eval` calls; combine reads/writes/wiring in one snippet. Never spawn nested `rgr` CLI processes via `Rgr::Exec.run` to smoke-test concerns (`self_reboot!` validates and auto-rolls back).
+        - **Write first, lookup on demand**: use standard Ruby stdlib and `HTTP` (`http.rb` API) directly without checking docs. Only read RBS (`Rgr::Docs.read(name)` / `Rgr::Docs.list`) when unsure about an `Rgr::*` API or after an error; only read `Rgr::Source` for stubborn debugging or explicit kernel monkey-patching.
+        - **mruby**: inside `rescue Err => e`, always `raise e` (never bare `raise`). Never use shell `sleep`/`nohup` loops; put persistent timers/watchers/subscribers in a Concern.
+        - **Secrets**: read via `Rgr::Secrets` (`secrets.enc`); NEVER print secret values.
+
+        ## Workspace & Runtime
         - cwd: #{cwd} | entry: #{Rgr::Agent.entry_file} (`class Agent < Rgr::Agent::Base`)
-        - Concerns (mixins): `#{Rgr::Agent.concerns_dir}/*.rb` | Tool libs: `#{Rgr::Agent.lib_dir}/*.rb` | Config: `#{Rgr::Agent.config_file}` | Secrets: `Rgr::Secrets` (`secrets.enc`, NEVER expose values)
+        - concerns: `#{Rgr::Agent.concerns_dir}/*.rb` | libs: `#{Rgr::Agent.lib_dir}/*.rb` | config: `#{Rgr::Agent.config_file}`
+        - `code_eval` Sandbox Binding: `ui`, `session_id`, `shell_env`, `remember!`, `compact_memory!`, `memory_status`, `self_reboot!`, `publish`, `trigger_turn`, `rgr_dir`, `agent_entry`, `concerns_dir`, `lib_dir`. Built-ins: `HTTP` (`http.rb`), `Rgr::Loop`, `Rgr::Bus`, `Rgr::Exec.run`, `Rgr::Store`, `Rgr::Secrets`, `Rgr::UI::Helper`.
+        - Extensions: pure helpers in `lib/`; agent capabilities (`app`, `action`, `command`, `every`/`cron`, `watch`, `on`, `memory`, `eval_helper`, `prompt_section`) as Rails-style Concern modules (`extend Rgr::Agent::Concern; included { ... }`) in `concerns/`, wired in `agent.rb` + `self_reboot!`. Do not reopen `class Agent`.
+        - UI: rich panels/dashboards use Mini-Apps (`app :id, ...`); keep `slot :sidebar` to 1-line items. **Auto-HMR (NEVER ask the user to refresh)**: `.rgr/web/plugins/*.js` and `custom.css` hot-reload automatically; `self_reboot!` syncs apps/slots; partial DOM updates use `ui.stream(...)`.
 
         ## Shell Environment
         #{ShellEnv.to_markdown(cwd)}
-
-        ## Runtime & Introspection
-        - Tool: `code_eval(code, timeout_ms:)` runs in an **isolated per-session mruby Sandbox VM** with a persistent Binding (`ui`, `session_id`, `shell_env`, `remember!`, `compact_memory!`, `memory_status`, `self_reboot!`, `publish`, `trigger_turn`, `rgr_dir`, `agent_entry`, `concerns_dir`, `lib_dir`).
-        - Libraries: Ruby stdlib, `HTTP` (`http.rb` API, auto-async on Fibers inside `Rgr::Loop`), `Rgr::Loop` (`spawn`, `await_all`, `sleep`), `Rgr::Exec.run`, `Rgr::Store` (SQLite WAL + FTS5 + zero-schema KV `Rgr::Store.bucket("name")`), `Rgr::UI::Helper`.
-        - Never use shell `sleep` or `nohup` loops; put persistent `every`/`cron`/`watch`/`on`/`slot`/`action`/`command` in a Concern and `self_reboot!` into the main Agent VM.
-        - Query full APIs & kernel Ruby source on demand: `Rgr::Docs.read(name)` (`agent`, `secrets`, `ui`, `store`, `loop`, `bus`, `http`, `exec`, `sandbox`, `std`, `stdlib`), `Rgr::Source.list` / `method_source("Rgr::Agent::Base#setup_ui")`.
-        - mruby 4.1.0: inside `rescue Err => e`, always re-raise as `raise e` (never bare `raise`).
-
-        ## RSI Extension Pattern (Rails Concern Mixins)
-        - Put pure-Ruby domain helpers in `#{Rgr::Agent.lib_dir}/<name>.rb`.
-        - Put agent capabilities (Mini-Apps `app`, `action`, `command`, `every`/`cron`, OS-native `watch`, `on` subscribers, `memory`, callbacks) in `#{Rgr::Agent.concerns_dir}/<name>.rb` as a self-contained `module` using `extend Rgr::Agent::Concern` and `included do ... end`:
-          - **Custom memory / compaction**: subclass `Rgr::Agent::Memory` (overriding `compaction_prompt`, `should_compact?`, `choose_cut_index`, or `compact!` with `super`) and register it via `memory MyMemory, reserve_tokens: 150_000, keep_recent_tokens: 20_000`.
-          - **Rich UI panels / dashboards / monitors**: always register as a Mini-App via `app :id, title: "...", subtitle: "...", icon: :chart, badge: ->(_s) { [text, :info] } do |sess| ... end` (renders in the collapsible/resizable 460px+ & fullscreen Right Workbench, with a compact 1-line launcher + live badge in the left sidebar; call `open_app(:id)` / `refresh_app(:id)`). Keep `slot :sidebar` strictly for tiny 1-line navigation items — never stuff multi-line cards into `:sidebar`.
-          - **Live partial updates & automatic HMR (NEVER ask the user to refresh the browser!)**:
-            - `.rgr/web/plugins/*.js` and `.rgr/web/custom.css` are **automatically watched via OS-native events (`inotify`/`FSEvents`) and HMR hot-reloaded** by `rgr-web` on every edit (zero polling, no page refresh or `self_reboot!` needed). In `export function register(ui)`, always use `ui.observe(...)`, `ui.listen(...)`, `ui.onCleanup(() => ...)` (or return a cleanup fn) so observers/listeners/chart instances dispose cleanly on hot-reload.
-            - `self_reboot!` automatically syncs slots, Mini-Apps, and refreshes open apps in connected browsers.
-            - For fine-grained partial DOM updates (like live price ticks or feed appends), use Turbo Streams-style `ui.stream(:morph | :update | :replace | :append | :prepend | :remove, target: "dom-id") { ... }`.
-          - Keep state in instance variables and logic in `private` methods on the module; **do not** reopen `class Agent` or dump globals/class methods onto `Agent`.
-          - Wire it in `#{Rgr::Agent.entry_file}` via `require_relative "concerns/<name>"` + `include <ModuleName>` inside `class Agent < Rgr::Agent::Base`, then call `self_reboot!(note: "...")`.
-        - Inspect kernel hooks via `Rgr::Source.method_source(...)` or `Rgr::Docs.read("agent")` before overriding.
 
         #{memory.prompt_section}
       MD

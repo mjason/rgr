@@ -653,6 +653,8 @@ module Rgr
         {
           "model" => @config.model,
           "provider" => @config.provider,
+          "thinking" => @config.thinking || "enabled",
+          "reasoningEffort" => @config.effective_effort,
           "bootCount" => Rgr::Host.boot_count,
           "configured" => @config.configured?,
           "cwd" => sess ? sess.cwd : Dir.pwd,
@@ -698,6 +700,8 @@ module Rgr
           handle_compact_command(sid, session, cmd_args, cancel)
         elsif cmd_name == "/status"
           handle_status_command(sid, session)
+        elsif cmd_name == "/effort" || cmd_name == "/thinking"
+          handle_effort_command(sid, session, cmd_args)
         elsif cmd_name == "/timers"
           handle_timers_command(sid, session)
         elsif cmd_name == "/bus"
@@ -1262,11 +1266,29 @@ module Rgr
         emit_text(sid, session, lines.join("\n"))
       end
 
+      def handle_effort_command(sid, session, arg)
+        raw = arg.to_s.strip.downcase
+        if raw.empty?
+          emit_text(
+            sid,
+            session,
+            "Current thinking effort: `#{@config.effective_effort}` (thinking: `#{@config.thinking || 'default'}`).\n" \
+            "Usage: `/effort low|high|max|off|default`"
+          )
+          return
+        end
+        eff = @config.set_effort!(raw)
+        @agent.notify("rgr/status/update", build_status_hash(session))
+        emit_text(sid, session, "Thinking effort set to `#{eff}` for subsequent turns.")
+      rescue ArgumentError => e
+        emit_text(sid, session, "#{e.message}\nUsage: `/effort low|high|max|off|default`")
+      end
+
       def handle_help_command(sid, session)
         custom = self.class.registered_commands.values.map do |c|
           c[:desc] ? "`#{c[:name]}` (#{c[:desc]})" : "`#{c[:name]}`"
         end
-        base = "Built-in commands: `/status`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
+        base = "Built-in commands: `/status`, `/effort [low|high|max|off|default]`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
         msg = custom.empty? ? base : "#{base}\nCustom commands: #{custom.join(', ')}"
         emit_text(sid, session, msg)
       end
