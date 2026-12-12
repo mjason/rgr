@@ -716,8 +716,7 @@ fn dispatch_oauth_callback(
     if let Some(err) = payload.error {
         let desc = payload
             .error_description
-            .map(|d| format!(" — {}", escape_html(&d)))
-            .unwrap_or_default();
+            .map_or_default(|d| format!(" — {}", escape_html(&d)));
         let body = format!(
             "Authorization was not granted (<code>{}</code>{}). You can close this tab and return to RgR.",
             escape_html(&err),
