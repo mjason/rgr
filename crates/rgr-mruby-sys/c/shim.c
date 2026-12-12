@@ -16,9 +16,8 @@
 #include <mruby/value.h>
 #include <mruby/variable.h>
 
-/* Keep Rust's `#[repr(C)] struct mrb_value { w: usize }` layout-checked at compile time. */
-_Static_assert(sizeof(mrb_value) == sizeof(uintptr_t),
-               "rgr-mruby-sys expects word-boxed mrb_value (sizeof(mrb_value) == sizeof(uintptr_t))");
+/* Keep Rust's `#[repr(C)] struct mrb_value { w: usize }` layout-checked at compile time (C89+ & MSVC safe). */
+typedef char rgr_mrb_value_size_check[(sizeof(mrb_value) == sizeof(uintptr_t)) ? 1 : -1];
 
 /* ---------- Value constructors ---------- */
 

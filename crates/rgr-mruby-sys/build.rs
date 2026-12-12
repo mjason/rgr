@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn parse_flags_mak(path: &Path) -> (Vec<String>, Vec<String>) {
+fn parse_flags_mak(path: &Path) -> (Vec<(String, Option<String>)>, Vec<String>) {
     let text = fs::read_to_string(path).unwrap_or_else(|e| {
         panic!(
             "rgr-mruby-sys: failed to read {} ({e}). Run `make mruby` first.",
@@ -16,20 +16,65 @@ fn parse_flags_mak(path: &Path) -> (Vec<String>, Vec<String>) {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MRUBY_CFLAGS = ") {
             for token in rest.split_whitespace() {
-                if token.starts_with("-D") {
-                    defines.push(token.to_owned());
+                if let Some(def) = token
+                    .strip_prefix("-D")
+                    .or_else(|| token.strip_prefix("/D"))
+                {
+                    if let Some((k, v)) = def.split_once('=') {
+                        defines.push((k.to_owned(), Some(v.to_owned())));
+                    } else if !def.is_empty() {
+                        defines.push((def.to_owned(), None));
+                    }
                 }
             }
         } else if let Some(rest) = line.strip_prefix("MRUBY_LIBS = ") {
             for token in rest.split_whitespace() {
                 if let Some(lib) = token.strip_prefix("-l") {
                     libs.push(lib.to_owned());
+                } else if let Some(lib) = token
+                    .strip_suffix(".lib")
+                    .or_else(|| token.strip_suffix(".LIB"))
+                {
+                    // Avoid absolute paths; extract bare library stem.
+                    if let Some(stem) = Path::new(lib).file_name().and_then(|s| s.to_str()) {
+                        libs.push(stem.to_owned());
+                    }
                 }
             }
         }
     }
 
     (defines, libs)
+}
+
+fn find_mruby_archive(lib_dir: &Path) -> (PathBuf, &'static str) {
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let candidates: &[(&str, &str)] = if is_msvc {
+        &[
+            ("libmruby.lib", "libmruby"),
+            ("mruby.lib", "mruby"),
+            ("libmruby.a", "mruby"),
+        ]
+    } else {
+        &[
+            ("libmruby.a", "mruby"),
+            ("libmruby.lib", "libmruby"),
+            ("mruby.lib", "mruby"),
+        ]
+    };
+
+    for &(filename, link_name) in candidates {
+        let candidate = lib_dir.join(filename);
+        if candidate.exists() {
+            return (candidate, link_name);
+        }
+    }
+
+    panic!(
+        "rgr-mruby-sys: no mruby static archive found in {} (checked libmruby.a / libmruby.lib). \
+         Run `make mruby` to build official mruby.",
+        lib_dir.display()
+    );
 }
 
 fn main() {
@@ -43,12 +88,7 @@ fn main() {
         )
     }));
 
-    let archive = lib_dir.join("libmruby.a");
-    assert!(
-        archive.exists(),
-        "rgr-mruby-sys: {} does not exist. Run `make mruby` to build official mruby.",
-        archive.display()
-    );
+    let (archive, link_name) = find_mruby_archive(&lib_dir);
 
     let include_dir = lib_dir.join("..").join("include");
     assert!(
@@ -65,15 +105,15 @@ fn main() {
 
     let mut build = cc::Build::new();
     build.file("c/shim.c").include(&include_dir);
-    for def in &defines {
-        build.flag(def);
+    for (key, val) in &defines {
+        build.define(key, val.as_deref());
     }
     build.compile("rgr_mruby_shim");
 
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    println!("cargo:rustc-link-lib=static=mruby");
+    println!("cargo:rustc-link-lib=static={link_name}");
     for lib in libs {
-        if lib != "mruby" {
+        if lib != "mruby" && lib != "libmruby" {
             println!("cargo:rustc-link-lib={lib}");
         }
     }
