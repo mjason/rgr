@@ -389,6 +389,7 @@ module Rgr
         @pending_reboot = nil
         @bg_cancels = {}
         @oauth_watchers = {}
+        @pending_tool_state = {}
         @last_boot_error = Rgr::Host.last_boot_error
 
         init_store
@@ -769,7 +770,7 @@ module Rgr
         run_hooks(self.class.before_turn_hooks, sid, session, text)
         publish("turn:started", { session_id: sid, text: text[0, 200], attachments: attachments.length }, source: "Rgr::Agent::Base")
 
-        llm_content = build_user_llm_content(text, attachments)
+        llm_content = build_user_llm_content(text, attachments, cancel: cancel)
         session.messages << { "role" => "user", "content" => llm_content }
         prune_old_inline_images!(session, keep: MAX_RETAINED_IMAGE_TURNS)
         system_prompt = build_system_prompt(session: session)
@@ -856,15 +857,26 @@ module Rgr
             break
           end
 
+          round_budget = { image_bytes: 0 }
           turn[:tool_calls].each do |tc|
             break if cancel.cancelled?
             total_tools += 1
-            output = execute_tool_call(sid, session, tc, cancel: cancel)
-            session.messages << {
+            @pending_tool_state[sid] = { attachments: [], budget: round_budget }
+            tool_atts = []
+            begin
+              output = execute_tool_call(sid, session, tc, cancel: cancel)
+            ensure
+              state = @pending_tool_state.delete(sid)
+              tool_atts = state ? state[:attachments] : []
+            end
+            tool_msg = {
               "role" => "tool",
               "tool_call_id" => tc[:id],
               "content" => output
             }
+            tool_msg["_attachments"] = tool_atts unless tool_atts.empty?
+            session.messages << tool_msg
+            prune_old_inline_images!(session, keep: MAX_RETAINED_IMAGE_TURNS) unless tool_atts.empty?
           end
         end
 
@@ -1075,6 +1087,23 @@ module Rgr
             session_id: p["session_id"] || sid
           )
           true
+        when "inspect_image"
+          inspect_image_for_session(
+            sid,
+            session,
+            p["path"].to_s,
+            label: p["label"],
+            cancel: cancel
+          )
+        when "inspect_file"
+          inspect_file_for_session(
+            sid,
+            session,
+            p["path"].to_s,
+            purpose: p["purpose"] || :auto,
+            label: p["label"],
+            cancel: cancel
+          )
         when "eval_helper"
           h_name = p["name"].to_s.to_sym
           blk = self.class.registered_eval_helpers[h_name]
@@ -1683,28 +1712,351 @@ module Rgr
         "#{fence}\n#{text}\n#{fence}"
       end
 
+      def sniff_image_mime(path)
+        return nil unless path && File.file?(path)
+        hdr = File.open(path, "rb") { |f| f.read(12) }.to_s
+        b = hdr.bytes
+        return "image/png" if b.length >= 8 && b[0, 8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        return "image/jpeg" if b.length >= 3 && b[0, 3] == [0xFF, 0xD8, 0xFF]
+        return "image/gif" if hdr.bytesize >= 6 && (hdr.byteslice(0, 6) == "GIF87a" || hdr.byteslice(0, 6) == "GIF89a")
+        return "image/webp" if hdr.bytesize >= 12 && hdr.byteslice(0, 4) == "RIFF" && hdr.byteslice(8, 4) == "WEBP"
+        nil
+      rescue SystemCallError
+        nil
+      end
+
+      def llm_supports_files_api?
+        @llm.respond_to?(:supports_files_api?) && @llm.supports_files_api?
+      end
+
+      def resolve_local_tool_path(session, raw_path)
+        p = raw_path.to_s.strip
+        return [:missing, nil] if p.empty?
+        expanded = File.expand_path(p, session.cwd)
+        return [:directory, expanded] if File.directory?(expanded)
+        return [:missing, nil] unless File.file?(expanded)
+        [:ok, File.realpath(expanded)]
+      rescue SystemCallError
+        [:missing, nil]
+      end
+
+      def trim_incomplete_utf8_tail(raw)
+        bytes = raw.bytes
+        len = bytes.length
+        return raw if len == 0
+        idx = len - 1
+        steps = 0
+        while idx >= 0 && steps < 3 && (bytes[idx] & 0xC0) == 0x80
+          idx -= 1
+          steps += 1
+        end
+        return raw if idx < 0
+        lead = bytes[idx]
+        expected =
+          if lead < 0x80
+            1
+          elsif lead >= 0xC2 && lead <= 0xDF
+            2
+          elsif lead >= 0xE0 && lead <= 0xEF
+            3
+          elsif lead >= 0xF0 && lead <= 0xF4
+            4
+          else
+            return raw
+          end
+        (len - idx) < expected ? raw.byteslice(0, idx) : raw
+      end
+
+      def resolve_image_part(path:, name:, mime:, size:, data: nil, budget:, cancel: nil)
+        detected = path ? sniff_image_mime(path) : nil
+        effective_mime = detected || (VISION_IMAGE_MIMES.include?(mime.to_s.downcase) ? mime.to_s.downcase : nil)
+        return { mode: :invalid, error: "not a supported raster image (PNG/JPEG/WebP/GIF)" } unless effective_mime
+
+        if path && llm_supports_files_api?
+          fid = @llm.upload_file(path, purpose: "user_data", filename: name, mime: effective_mime, cancel: cancel)
+          if fid && !fid.empty?
+            disk_size = (File.size(path) rescue size).to_i
+            return {
+              mode: :file_id,
+              file_id: fid,
+              mime: effective_mime,
+              size: disk_size,
+              block: {
+                "type" => "file",
+                "file_id" => fid,
+                "_meta" => { "name" => name, "path" => path, "mime" => effective_mime }
+              }
+            }
+          end
+        end
+
+        b64 = nil
+        actual_size = size.to_i
+        if data.is_a?(String) && !data.empty?
+          approx_bytes = (data.bytesize * 3) / 4
+          if approx_bytes <= MAX_VISION_IMAGE_BYTES && (budget[:image_bytes] + approx_bytes) <= MAX_VISION_TOTAL_BYTES
+            b64 = data
+            budget[:image_bytes] += approx_bytes
+            actual_size = approx_bytes if actual_size <= 0
+          end
+        elsif path && File.file?(path)
+          begin
+            disk_size = File.size(path)
+            actual_size = disk_size if actual_size <= 0
+            if disk_size > 0 && disk_size <= MAX_VISION_IMAGE_BYTES && (budget[:image_bytes] + disk_size) <= MAX_VISION_TOTAL_BYTES
+              raw = File.open(path, "rb") { |f| f.read }.to_s
+              if raw.bytesize <= MAX_VISION_IMAGE_BYTES && (budget[:image_bytes] + raw.bytesize) <= MAX_VISION_TOTAL_BYTES
+                b64 = Base64.strict_encode64(raw)
+                budget[:image_bytes] += raw.bytesize
+              end
+            end
+          rescue SystemCallError
+            b64 = nil
+          end
+        end
+
+        return { mode: :too_large, mime: effective_mime, size: actual_size } unless b64
+
+        {
+          mode: :inline_base64,
+          mime: effective_mime,
+          size: actual_size,
+          block: {
+            "type" => "image_url",
+            "image_url" => { "url" => "data:#{effective_mime};base64,#{b64}" },
+            "_meta" => { "name" => name, "path" => path, "mime" => effective_mime }
+          }
+        }
+      end
+
+      def resolve_file_part(path:, name:, mime:, size:, purpose: :auto, inline_small_text: true, allow_text_preview: false, budget:, cancel: nil)
+        return { mode: :missing, size: size.to_i } unless path && File.file?(path)
+
+        auto_purpose = purpose.nil? || purpose.to_sym == :auto
+        if auto_purpose && (img_mime = sniff_image_mime(path))
+          return resolve_image_part(
+            path: path,
+            name: name,
+            mime: img_mime,
+            size: size,
+            budget: budget,
+            cancel: cancel
+          )
+        end
+
+        disk_size = File.size(path)
+        actual_size = size.to_i > 0 ? size.to_i : disk_size
+        is_structured_doc = DeepSeekClient.structured_document?(path, mime)
+
+        if inline_small_text && auto_purpose && !is_structured_doc && disk_size > 0 && disk_size <= MAX_INLINE_TEXT_ATTACHMENT_BYTES
+          raw = File.open(path, "rb") { |f| f.read }.to_s
+          if raw.bytesize <= MAX_INLINE_TEXT_ATTACHMENT_BYTES && valid_utf8_text?(raw)
+            return { mode: :inline_text, text: raw, size: raw.bytesize }
+          end
+        end
+
+        if llm_supports_files_api?
+          fid = @llm.upload_file(path, purpose: purpose, filename: name, mime: mime, cancel: cancel)
+          if fid && !fid.empty?
+            return {
+              mode: :file_id,
+              file_id: fid,
+              mime: mime,
+              size: actual_size,
+              block: {
+                "type" => "file",
+                "file_id" => fid,
+                "_meta" => { "name" => name, "path" => path, "mime" => mime }
+              }
+            }
+          end
+        end
+
+        if allow_text_preview && !is_structured_doc && disk_size > 0
+          head = File.open(path, "rb") { |f| f.read(MAX_INLINE_TEXT_ATTACHMENT_BYTES) }.to_s
+          head = trim_incomplete_utf8_tail(head) if disk_size > head.bytesize
+          if !head.empty? && valid_utf8_text?(head)
+            return {
+              mode: :text_preview,
+              text: head,
+              truncated: disk_size > head.bytesize,
+              size: disk_size
+            }
+          end
+        end
+
+        { mode: :path_only, size: actual_size }
+      rescue SystemCallError => e
+        { mode: :error, error: e.message, size: size.to_i }
+      end
+
+      def active_tool_budget(sid)
+        state = @pending_tool_state[sid]
+        state ? state[:budget] : { image_bytes: 0 }
+      end
+
+      def queue_tool_attachment(sid, block)
+        state = @pending_tool_state[sid]
+        return false unless state && state[:attachments].is_a?(Array) && block.is_a?(Hash)
+        state[:attachments] << block
+        true
+      end
+
+      def inspect_image_for_session(sid, session, raw_path, label: nil, cancel: nil)
+        status, abs = resolve_local_tool_path(session, raw_path)
+        if status == :directory
+          return { "ok" => false, "error" => "path is a directory, not an image file: #{raw_path}" }
+        elsif status != :ok
+          return { "ok" => false, "error" => "image file not found: #{raw_path}" }
+        end
+
+        name = (label && !label.to_s.strip.empty?) ? label.to_s.strip : File.basename(abs)
+        budget = active_tool_budget(sid)
+        res = resolve_image_part(path: abs, name: name, mime: nil, size: 0, budget: budget, cancel: cancel)
+        case res[:mode]
+        when :file_id, :inline_base64
+          attached = queue_tool_attachment(sid, res[:block])
+          out = {
+            "ok" => true,
+            "mode" => res[:mode].to_s,
+            "path" => abs,
+            "name" => name,
+            "mime" => res[:mime],
+            "size" => res[:size],
+            "attached" => attached
+          }
+          out["file_id"] = res[:file_id] if res[:file_id]
+          out
+        when :invalid
+          { "ok" => false, "path" => abs, "error" => res[:error] }
+        else
+          {
+            "ok" => false,
+            "mode" => res[:mode].to_s,
+            "path" => abs,
+            "size" => res[:size],
+            "error" => "image exceeds inline vision budget (#{MAX_VISION_TOTAL_BYTES / (1024 * 1024)} MiB/turn) and Files API is unavailable"
+          }
+        end
+      end
+
+      def inspect_file_for_session(sid, session, raw_path, purpose: :auto, label: nil, cancel: nil)
+        p_str = purpose.nil? ? "auto" : purpose.to_s
+        if p_str != "auto" && !DeepSeekClient::VALID_FILE_PURPOSES.include?(p_str)
+          return {
+            "ok" => false,
+            "error" => "invalid purpose `#{p_str}` (expected: auto, #{DeepSeekClient::VALID_FILE_PURPOSES.join(', ')})"
+          }
+        end
+
+        status, abs = resolve_local_tool_path(session, raw_path)
+        if status == :directory
+          return { "ok" => false, "error" => "path is a directory, not a file: #{raw_path}" }
+        elsif status != :ok
+          return { "ok" => false, "error" => "file not found: #{raw_path}" }
+        end
+
+        name = (label && !label.to_s.strip.empty?) ? label.to_s.strip : File.basename(abs)
+        budget = active_tool_budget(sid)
+        res = resolve_file_part(
+          path: abs,
+          name: name,
+          mime: nil,
+          size: 0,
+          purpose: p_str,
+          inline_small_text: true,
+          allow_text_preview: true,
+          budget: budget,
+          cancel: cancel
+        )
+        case res[:mode]
+        when :file_id, :inline_base64
+          attached = queue_tool_attachment(sid, res[:block])
+          out = {
+            "ok" => true,
+            "mode" => res[:mode].to_s,
+            "path" => abs,
+            "name" => name,
+            "size" => res[:size],
+            "attached" => attached
+          }
+          out["file_id"] = res[:file_id] if res[:file_id]
+          out["mime"] = res[:mime] if res[:mime]
+          out
+        when :inline_text, :text_preview
+          {
+            "ok" => true,
+            "mode" => res[:mode].to_s,
+            "path" => abs,
+            "name" => name,
+            "size" => res[:size],
+            "truncated" => !!res[:truncated],
+            "attached" => false,
+            "content" => res[:text]
+          }
+        when :path_only
+          {
+            "ok" => true,
+            "mode" => "path_only",
+            "path" => abs,
+            "name" => name,
+            "size" => res[:size],
+            "attached" => false,
+            "note" => "Files API unavailable or format unsupported; inspect/parse directly in code_eval."
+          }
+        else
+          { "ok" => false, "path" => abs, "error" => res[:error] || "failed to inspect file" }
+        end
+      end
+
       def prune_old_inline_images!(session, keep: MAX_RETAINED_IMAGE_TURNS)
         img_indices = []
         session.messages.each_with_index do |m, idx|
           c = m["content"]
-          next unless c.is_a?(Array)
-          img_indices << idx if c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+          has_img = c.is_a?(Array) && c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+          if !has_img && m["_attachments"].is_a?(Array)
+            has_img = m["_attachments"].any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+          end
+          img_indices << idx if has_img
         end
         return if img_indices.length <= keep
 
         drop_count = img_indices.length - keep
         img_indices.first(drop_count).each do |idx|
           msg = session.messages[idx]
-          parts = msg["content"]
-          next unless parts.is_a?(Array)
-          msg["content"] = parts.map do |part|
-            if part.is_a?(Hash) && part["type"].to_s == "image_url"
-              meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
-              label = meta["name"] || "image"
-              path_hint = meta["path"] ? " (#{meta['path']})" : ""
-              { "type" => "text", "text" => "[earlier image omitted from payload: #{label}#{path_hint}]" }
+          if msg["content"].is_a?(Array)
+            msg["content"] = msg["content"].map do |part|
+              if part.is_a?(Hash) && part["type"].to_s == "image_url"
+                meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
+                label = meta["name"] || "image"
+                path_hint = meta["path"] ? " (#{meta['path']})" : ""
+                { "type" => "text", "text" => "[earlier image omitted from payload: #{label}#{path_hint}]" }
+              else
+                part
+              end
+            end
+          end
+          if msg["_attachments"].is_a?(Array)
+            kept = []
+            omitted = []
+            msg["_attachments"].each do |part|
+              if part.is_a?(Hash) && part["type"].to_s == "image_url"
+                meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
+                label = meta["name"] || "image"
+                path_hint = meta["path"] ? " (#{meta['path']})" : ""
+                omitted << "[earlier image omitted from payload: #{label}#{path_hint}]"
+              else
+                kept << part
+              end
+            end
+            if kept.empty?
+              msg.delete("_attachments")
             else
-              part
+              msg["_attachments"] = kept
+            end
+            unless omitted.empty?
+              note = omitted.join("\n")
+              msg["content"] = msg["content"].to_s.empty? ? note : "#{msg['content']}\n#{note}"
             end
           end
         end
@@ -1723,12 +2075,12 @@ module Rgr
         end
       end
 
-      def build_user_llm_content(text, attachments)
+      def build_user_llm_content(text, attachments, cancel: nil)
         return text if attachments.nil? || attachments.empty?
 
         notes = []
-        image_blocks = []
-        total_image_bytes = 0
+        media_blocks = []
+        budget = { image_bytes: 0 }
         attachments.each do |att|
           name = att["name"].to_s
           mime = att["mimeType"].to_s.downcase
@@ -1737,58 +2089,46 @@ module Rgr
           is_img = !!att["isImage"] && VISION_IMAGE_MIMES.include?(mime)
 
           if is_img
-            b64 = nil
-            if att["data"].is_a?(String) && !att["data"].empty?
-              approx_bytes = (att["data"].bytesize * 3) / 4
-              if approx_bytes <= MAX_VISION_IMAGE_BYTES && (total_image_bytes + approx_bytes) <= MAX_VISION_TOTAL_BYTES
-                b64 = att["data"]
-                total_image_bytes += approx_bytes
-              end
-            elsif path
-              begin
-                disk_size = File.size(path)
-                size = disk_size if size <= 0
-                if disk_size > 0 && disk_size <= MAX_VISION_IMAGE_BYTES && (total_image_bytes + disk_size) <= MAX_VISION_TOTAL_BYTES
-                  raw = File.open(path, "rb") { |f| f.read }.to_s
-                  if raw.bytesize <= MAX_VISION_IMAGE_BYTES && (total_image_bytes + raw.bytesize) <= MAX_VISION_TOTAL_BYTES
-                    b64 = Base64.strict_encode64(raw)
-                    total_image_bytes += raw.bytesize
-                  end
-                end
-              rescue SystemCallError
-                b64 = nil
-              end
-            end
-
-            if b64
-              image_blocks << {
-                "type" => "image_url",
-                "image_url" => { "url" => "data:#{mime};base64,#{b64}" },
-                "_meta" => { "name" => name, "path" => path, "mime" => mime }
-              }
+            res = resolve_image_part(
+              path: path,
+              name: name,
+              mime: mime,
+              size: size,
+              data: att["data"],
+              budget: budget,
+              cancel: cancel
+            )
+            if res[:block]
+              media_blocks << res[:block]
               path_info = path ? " (saved at `#{path}`)" : ""
-              notes << "[Attached image: `#{name}` (#{mime}, #{size} bytes)#{path_info}]"
+              notes << "[Attached image: `#{name}` (#{res[:mime]}, #{res[:size]} bytes)#{path_info}]"
             elsif path
               notes << "[Attached image `#{name}` exceeds inline vision budget or unreadable; saved at `#{path}`]"
             else
               notes << "[Attached image `#{name}` unavailable]"
             end
           elsif path
-            begin
-              disk_size = File.size(path)
-              size = disk_size if size <= 0
-              if disk_size > 0 && disk_size <= MAX_INLINE_TEXT_ATTACHMENT_BYTES
-                raw = File.open(path, "rb") { |f| f.read }.to_s
-                if raw.bytesize <= MAX_INLINE_TEXT_ATTACHMENT_BYTES && valid_utf8_text?(raw)
-                  notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes, path: `#{path}`)]\n#{fenced_attachment_block(raw)}"
-                else
-                  notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes) saved at `#{path}` — inspect via `code_eval`]"
-                end
-              else
-                notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes) saved at `#{path}` — inspect via `code_eval`]"
-              end
-            rescue SystemCallError
-              notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes) unreadable]"
+            res = resolve_file_part(
+              path: path,
+              name: name,
+              mime: mime,
+              size: size,
+              purpose: :auto,
+              inline_small_text: true,
+              allow_text_preview: false,
+              budget: budget,
+              cancel: cancel
+            )
+            case res[:mode]
+            when :inline_text
+              notes << "[Attached file: `#{name}` (#{mime}, #{res[:size]} bytes, path: `#{path}`)]\n#{fenced_attachment_block(res[:text])}"
+            when :file_id, :inline_base64
+              media_blocks << res[:block]
+              notes << "[Attached file: `#{name}` (#{mime}, #{res[:size]} bytes, saved at `#{path}`)]"
+            when :path_only
+              notes << "[Attached file: `#{name}` (#{mime}, #{res[:size]} bytes) saved at `#{path}` — inspect via `code_eval`]"
+            else
+              notes << "[Attached file: `#{name}` (#{mime}, #{res[:size]} bytes) unreadable]"
             end
           else
             notes << "[Attached file: `#{name}` (#{mime}, #{size} bytes)]"
@@ -1799,9 +2139,9 @@ module Rgr
         base_text = "Please inspect the attached item(s)." if base_text.empty?
         combined = notes.empty? ? base_text : "#{base_text}\n\n#{notes.join("\n\n")}"
 
-        return combined if image_blocks.empty?
+        return combined if media_blocks.empty?
 
-        [{ "type" => "text", "text" => combined }] + image_blocks
+        [{ "type" => "text", "text" => combined }] + media_blocks
       end
 
       def trigger_deferred_reboot_if_pending

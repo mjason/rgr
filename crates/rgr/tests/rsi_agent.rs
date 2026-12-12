@@ -2557,6 +2557,43 @@ fn build_multimodal_prompt(
     ])
 }
 
+fn verify_restarted_multimodal_search_and_fallbacks(tmp: &std::path::Path, sid: &str) {
+    let mut child2 = spawn_acp_child(tmp);
+    let mut stdin2 = child2.stdin.take().expect("stdin2");
+    let mut stdout2 = BufReader::new(child2.stdout.take().expect("stdout2"));
+    send_rpc(
+        &mut stdin2,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout2, 10);
+
+    let search_out = prompt_text_output(&mut stdin2, &mut stdout2, 11, sid, "/search shot.png");
+    assert!(
+        search_out.contains("shot.png"),
+        "expected FTS5 search to find attached filename: {search_out}"
+    );
+
+    // Without Files API (default on non-deepseek.com custom URL), inspect_image / inspect_file
+    // cleanly fall back to inline_base64 / inline_text / path_only.
+    fs::write(tmp.join("sample.pdf"), b"%PDF-1.7\x00binary-pdf").expect("write pdf");
+    let fallback_out = prompt_text_output(
+        &mut stdin2,
+        &mut stdout2,
+        12,
+        sid,
+        "/eval JSON.generate({ img: inspect_image('.rgr/uploads/abc123-shot.png')['mode'], txt: inspect_file('.rgr/uploads/def456-note.txt')['mode'], pdf: inspect_file('sample.pdf')['mode'] })",
+    );
+    assert!(
+        fallback_out.contains("inline_base64")
+            && fallback_out.contains("inline_text")
+            && fallback_out.contains("path_only"),
+        "expected clean fallback modes without Files API: {fallback_out}"
+    );
+
+    drop(stdin2);
+    assert!(child2.wait().expect("wait child2").success());
+}
+
 #[test]
 fn multimodal_image_and_file_attachments_reach_deepseek_and_replay_cleanly() {
     let (addr, server_handle) = spawn_mock_vision_deepseek();
@@ -2648,22 +2685,329 @@ fn multimodal_image_and_file_attachments_reach_deepseek_and_replay_cleanly() {
     server_handle.join().expect("mock vision server finished");
 
     // Restarting the agent must reconstruct attachment references from persisted events & FTS5.
-    let mut child2 = spawn_acp_child(&tmp);
-    let mut stdin2 = child2.stdin.take().expect("stdin2");
-    let mut stdout2 = BufReader::new(child2.stdout.take().expect("stdout2"));
+    verify_restarted_multimodal_search_and_fallbacks(&tmp, &sid);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn send_http_json(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn send_http_sse(stream: &mut std::net::TcpStream, sse: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+        sse.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn spawn_mock_files_api_deepseek() -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock files api server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = thread::spawn(move || {
+        let mut upload_seq = 0usize;
+        let mut chat_seq = 0usize;
+        // Expect 2 uploads (user PDF + tool-created PNG) and 2 chat rounds.
+        while chat_seq < 2 {
+            let (mut stream, _) = listener.accept().expect("accept files api req");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let req = read_http_request(&mut stream);
+            if req.starts_with("POST /v1/files ") {
+                upload_seq += 1;
+                let purpose_pos = req.find("name=\"purpose\"").expect("purpose field");
+                let file_pos = req.find("name=\"file\"").expect("file field");
+                assert!(
+                    purpose_pos < file_pos,
+                    "DeepSeek requires purpose before file in multipart:\n{req}"
+                );
+                if upload_seq == 1 {
+                    assert!(
+                        req.contains("rich_layout_recognition"),
+                        "PDF upload should default to rich_layout_recognition:\n{req}"
+                    );
+                } else {
+                    assert!(
+                        req.contains("user_data"),
+                        "PNG upload should default to user_data:\n{req}"
+                    );
+                }
+                let body = json!({ "id": format!("file-api-{upload_seq}") }).to_string();
+                send_http_json(&mut stream, "200 OK", &body);
+            } else if req.starts_with("POST /v1/chat/completions ") {
+                chat_seq += 1;
+                if chat_seq == 1 {
+                    assert!(
+                        req.contains("\"type\":\"file\"")
+                            && req.contains("\"file_id\":\"file-api-1\""),
+                        "first chat round missing uploaded PDF file_id:\n{req}"
+                    );
+                    let tc_chunk = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_img_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "code_eval",
+                                        "arguments": "{\"code\":\"File.binwrite('snap.png', \\\"\\\\x89PNG\\\\r\\\\n\\\\x1a\\\\nfake-snap\\\"); a = inspect_image('snap.png'); b = inspect_image('snap.png'); [a['file_id'], b['file_id']]\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    });
+                    let sse = format!("data: {tc_chunk}\n\ndata: [DONE]\n\n");
+                    send_http_sse(&mut stream, &sse);
+                } else {
+                    let tool_pos = req.find("\"role\":\"tool\"").expect("tool role");
+                    let synth_pos = req
+                        .find("Attached item(s) from tool result:")
+                        .expect("synthetic user batch after tool");
+                    assert!(
+                        tool_pos < synth_pos && req.contains("\"file_id\":\"file-api-2\""),
+                        "second chat round must flush tool role before synthetic user file_id:\n{req}"
+                    );
+                    let fin_chunk = json!({
+                        "choices": [{ "index": 0, "delta": { "content": "Inspected PDF and screenshot via Files API!" } }],
+                        "usage": { "prompt_tokens": 500, "completion_tokens": 12 }
+                    });
+                    let sse = format!("data: {fin_chunk}\n\ndata: [DONE]\n\n");
+                    send_http_sse(&mut stream, &sse);
+                }
+            } else {
+                panic!("unexpected request to mock files API server:\n{req}");
+            }
+        }
+        assert_eq!(upload_seq, 2, "expected 2 file uploads (PDF + PNG)");
+    });
+    (addr, handle)
+}
+
+#[test]
+fn files_api_uploads_documents_and_tool_inspect_image_batches_after_tool_role() {
+    let (addr, server_handle) = spawn_mock_files_api_deepseek();
+    let tmp = unique_tmp_dir("rgr_files_api_e2e");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+    rgr_init_isolated(&tmp);
+
+    fs::write(
+        tmp.join(".rgr/.env"),
+        format!(
+            "DEEPSEEK_API_KEY=test-key\nDEEPSEEK_BASE_URL=http://{addr}/v1\nDEEPSEEK_MODEL=deepseek-flash\nDEEPSEEK_FILES_API=true\n"
+        ),
+    )
+    .expect("write .rgr/.env");
+
+    let uploads = tmp.join(".rgr/uploads");
+    fs::create_dir_all(&uploads).expect("create uploads");
+    let pdf_path = uploads.join("aaa111-report.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n%mock-pdf-with-chart\n").expect("write pdf");
+
+    let mut child = spawn_acp_child(&tmp);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
     send_rpc(
-        &mut stdin2,
-        &json!({ "jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {} }),
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
     );
-    let _ = read_until_response(&mut stdout2, 10);
+    let _ = read_until_response(&mut stdout, 1);
 
-    let search_out = prompt_text_output(&mut stdin2, &mut stdout2, 11, &sid, "/search shot.png");
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    );
+    let (new_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [
+                    { "type": "text", "text": "Read this PDF and take a screenshot" },
+                    {
+                        "type": "file",
+                        "id": "aaa111-report.pdf",
+                        "name": "report.pdf",
+                        "mimeType": "application/pdf",
+                        "size": 28,
+                        "isImage": false,
+                        "url": "/uploads/aaa111-report.pdf",
+                        "path": pdf_path.to_string_lossy()
+                    }
+                ]
+            }
+        }),
+    );
+    let (prompt_resp, notifs) = read_until_response(&mut stdout, 3);
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+    let reply_text: String = notifs
+        .iter()
+        .filter_map(|n| {
+            n.pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+        })
+        .collect();
     assert!(
-        search_out.contains("shot.png"),
-        "expected FTS5 search to find attached filename: {search_out}"
+        reply_text.contains("Inspected PDF and screenshot via Files API!"),
+        "got: {reply_text}"
     );
 
-    drop(stdin2);
-    assert!(child2.wait().expect("wait child2").success());
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+    server_handle
+        .join()
+        .expect("mock files api server finished");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn spawn_mock_404_files_api_server() -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock 404 files server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = thread::spawn(move || {
+        let mut files_hits = 0usize;
+        let mut chat_hits = 0usize;
+        while chat_hits < 1 {
+            let (mut stream, _) = listener.accept().expect("accept 404 mock req");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let req = read_http_request(&mut stream);
+            if req.starts_with("POST /v1/files ") {
+                files_hits += 1;
+                send_http_json(&mut stream, "404 Not Found", r#"{"error":"not supported"}"#);
+            } else if req.starts_with("POST /v1/chat/completions ") {
+                chat_hits += 1;
+                assert!(
+                    req.contains("\"type\":\"image_url\"")
+                        && req.contains("data:image/png;base64,"),
+                    "expected automatic base64 image_url fallback after 404:\n{req}"
+                );
+                let chunk = json!({
+                    "choices": [{ "index": 0, "delta": { "content": "Fallback vision succeeded!" } }],
+                    "usage": { "prompt_tokens": 200, "completion_tokens": 5 }
+                });
+                let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                send_http_sse(&mut stream, &sse);
+            } else {
+                panic!("unexpected req:\n{req}");
+            }
+        }
+        assert_eq!(
+            files_hits, 1,
+            "second image must skip /v1/files after 404 auto-disable"
+        );
+    });
+    (addr, handle)
+}
+
+#[test]
+fn files_api_404_auto_downgrades_and_chinese_utf8_preview_trims_cleanly() {
+    let (addr, server_handle) = spawn_mock_404_files_api_server();
+    let tmp = unique_tmp_dir("rgr_files_404_utf8");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+    rgr_init_isolated(&tmp);
+
+    fs::write(
+        tmp.join(".rgr/.env"),
+        format!(
+            "DEEPSEEK_API_KEY=test-key\nDEEPSEEK_BASE_URL=http://{addr}/v1\nDEEPSEEK_MODEL=deepseek-flash\nDEEPSEEK_FILES_API=true\n"
+        ),
+    )
+    .expect("write .rgr/.env");
+
+    let uploads = tmp.join(".rgr/uploads");
+    fs::create_dir_all(&uploads).expect("create uploads");
+    let png1 = uploads.join("p1-a.png");
+    let png2 = uploads.join("p2-b.png");
+    fs::write(&png1, b"\x89PNG\r\n\x1a\nfirst-img").expect("write png1");
+    fs::write(&png2, b"\x89PNG\r\n\x1a\nsecond-img").expect("write png2");
+    // 12,000 Chinese chars = 36,000 UTF-8 bytes; 32,768 lands mid-character (32768 % 3 == 2).
+    fs::write(tmp.join("cn.md"), "中".repeat(12_000)).expect("write cn.md");
+    fs::create_dir_all(tmp.join("sub_dir")).expect("create sub_dir");
+
+    let mut child = spawn_acp_child(&tmp);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    );
+    let (new_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [
+                    { "type": "text", "text": "Two images on a gateway without /files" },
+                    { "type": "image", "id": "p1-a.png", "name": "a.png", "mimeType": "image/png", "size": 17, "isImage": true, "url": "/uploads/p1-a.png", "path": png1.to_string_lossy() },
+                    { "type": "image", "id": "p2-b.png", "name": "b.png", "mimeType": "image/png", "size": 18, "isImage": true, "url": "/uploads/p2-b.png", "path": png2.to_string_lossy() }
+                ]
+            }
+        }),
+    );
+    let (prompt_resp, notifs) = read_until_response(&mut stdout, 3);
+    assert_eq!(prompt_resp["result"]["stopReason"], "end_turn");
+    let reply_text: String = notifs
+        .iter()
+        .filter_map(|n| {
+            n.pointer("/params/update/content/text")
+                .and_then(Value::as_str)
+        })
+        .collect();
+    assert!(
+        reply_text.contains("Fallback vision succeeded!"),
+        "got: {reply_text}"
+    );
+
+    let edge_out = prompt_text_output(
+        &mut stdin,
+        &mut stdout,
+        4,
+        &sid,
+        "/eval JSON.generate({ cn: inspect_file('cn.md')['mode'], trunc: inspect_file('cn.md')['truncated'], dir: inspect_file('sub_dir')['error'], bad: inspect_file('cn.md', purpose: 'bogus')['error'] })",
+    );
+    assert!(
+        edge_out.contains("text_preview")
+            && edge_out.contains("true")
+            && edge_out.contains("directory")
+            && edge_out.contains("invalid purpose"),
+        "unexpected edge_out: {edge_out}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+    server_handle
+        .join()
+        .expect("mock 404 files server finished");
     let _ = fs::remove_dir_all(&tmp);
 }

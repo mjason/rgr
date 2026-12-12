@@ -6,9 +6,163 @@ module Rgr
   module Agent
     class DeepSeekClient
       MAX_INLINE_IMAGE_TURNS = 2
+      FILES_API_EXPIRES_SECONDS = 7 * 24 * 3600 # 7 days auto-expiry
+      FILE_CACHE_TTL_MARGIN_SECONDS = 300
+      MAX_FILE_CACHE_ENTRIES = 256
+      FILES_API_MAX_DOC_BYTES = 100 * 1024 * 1024
+      FILES_API_MAX_IMAGE_BYTES = 64 * 1024 * 1024
+      FILES_API_MAX_DATA_BYTES = 32 * 1024 * 1024
+      VALID_FILE_PURPOSES = %w[user_data text_recognition rich_layout_recognition].freeze
+      FILES_API_IMAGE_EXTS = %w[.png .jpg .jpeg .webp .gif .bmp .tiff .tif].freeze
+      FILES_API_RICH_DOC_EXTS = %w[.pdf .doc .docx .ppt .pptx].freeze
+      FILES_API_STRUCTURED_DOC_EXTS = %w[.pdf .doc .docx .ppt .pptx .xlsx .xls .epub .mobi].freeze
+      FILES_API_USER_DATA_EXTS = (
+        FILES_API_IMAGE_EXTS +
+        %w[
+          .txt .md .csv .json .xml .yaml .yml .toml .rb .rs .py .js .ts .html .css .sql .log
+          .xlsx .xls .epub .mobi
+        ]
+      ).freeze
+
+      def self.structured_document?(path, mime = nil)
+        ext = File.extname(path.to_s).downcase
+        return true if FILES_API_STRUCTURED_DOC_EXTS.include?(ext)
+        m = mime.to_s.downcase
+        m == "application/pdf" ||
+          m == "application/msword" ||
+          m == "application/vnd.ms-powerpoint" ||
+          m == "application/epub+zip" ||
+          m.include?("wordprocessingml") ||
+          m.include?("presentationml") ||
+          m.include?("spreadsheet")
+      end
 
       def initialize(config)
         @config = config
+        @files_api_disabled = false
+        @file_id_cache = {}
+      end
+
+      def supports_vision?
+        true
+      end
+
+      def supports_files_api?
+        return false if @files_api_disabled
+        @config.respond_to?(:files_api?) ? @config.files_api? : false
+      end
+
+      def default_file_purpose(path, mime: nil)
+        ext = File.extname(path.to_s).downcase
+        return "rich_layout_recognition" if FILES_API_RICH_DOC_EXTS.include?(ext)
+        return "user_data" if FILES_API_USER_DATA_EXTS.include?(ext)
+
+        m = mime.to_s.downcase
+        if m == "application/pdf" ||
+           m.include?("wordprocessingml") ||
+           m.include?("presentationml") ||
+           m == "application/msword" ||
+           m == "application/vnd.ms-powerpoint"
+          return "rich_layout_recognition"
+        end
+        if m.start_with?("image/", "text/") ||
+           m == "application/json" ||
+           m.include?("spreadsheet") ||
+           m == "application/epub+zip"
+          return "user_data"
+        end
+        nil
+      end
+
+      # Upload a local file to `POST /files` and return its `file_id` (cached by SHA-256 + purpose).
+      # Returns `nil` when Files API is unsupported/disabled, file exceeds limits, or upload fails.
+      def upload_file(path, purpose: :auto, filename: nil, mime: nil, async: true, cancel: nil)
+        return nil unless supports_files_api?
+        return nil unless path && File.file?(path)
+
+        resolved_purpose =
+          if purpose.nil? || purpose.to_sym == :auto
+            default_file_purpose(path, mime: mime)
+          else
+            p_str = purpose.to_s
+            VALID_FILE_PURPOSES.include?(p_str) ? p_str : nil
+          end
+        return nil unless resolved_purpose
+
+        disk_size = File.size(path)
+        ext = File.extname(path.to_s).downcase
+        is_image_file = FILES_API_IMAGE_EXTS.include?(ext) || mime.to_s.downcase.start_with?("image/")
+        max_bytes =
+          if resolved_purpose == "rich_layout_recognition" || resolved_purpose == "text_recognition"
+            FILES_API_MAX_DOC_BYTES
+          elsif is_image_file
+            FILES_API_MAX_IMAGE_BYTES
+          else
+            FILES_API_MAX_DATA_BYTES
+          end
+        return nil if disk_size <= 0 || disk_size > max_bytes
+
+        raw = File.open(path, "rb") { |f| f.read }.to_s
+        return nil if raw.empty? || raw.bytesize > max_bytes
+
+        now = Time.now.to_i
+        cache_key = "#{resolved_purpose}:#{Digest::SHA256.hexdigest(raw)}"
+        if (cached = @file_id_cache[cache_key])
+          return cached[:id] if cached[:expires_at] > now
+          @file_id_cache.delete(cache_key)
+        end
+
+        fname = (filename && !filename.to_s.empty?) ? filename.to_s : File.basename(path)
+        ct = (mime && !mime.to_s.empty?) ? mime.to_s : "application/octet-stream"
+        part = HTTP::FormData::Part.new(raw, filename: fname, content_type: ct)
+
+        # DeepSeek Files API requires `purpose` BEFORE `file` in multipart/form-data.
+        form = {
+          "purpose" => resolved_purpose,
+          "expires_after[anchor]" => "created_at",
+          "expires_after[seconds]" => FILES_API_EXPIRES_SECONDS.to_s,
+          "file" => part
+        }
+
+        url = "#{@config.base_url}/files"
+        client = HTTP.headers("Authorization" => "Bearer #{@config.api_key}")
+        resp =
+          if async
+            client.post_async(url, form: form, cancel: cancel)
+          else
+            client.post(url, form: form, sync: true)
+          end
+
+        if [404, 405, 501].include?(resp.code)
+          @files_api_disabled = true
+          Rgr.log("Files API unsupported by #{@config.base_url} (HTTP #{resp.code}); auto-falling back to inline/local mode")
+          return nil
+        end
+        unless resp.status.success?
+          Rgr.log("Files API upload failed (HTTP #{resp.code}): #{resp.to_s[0, 200]}")
+          return nil
+        end
+
+        data = parse_json_safe(resp.to_s)
+        fid = data.is_a?(Hash) ? data["id"].to_s : ""
+        return nil if fid.empty?
+        if @file_id_cache.length >= MAX_FILE_CACHE_ENTRIES
+          @file_id_cache.delete_if { |_k, v| v[:expires_at] <= now }
+          if @file_id_cache.length >= MAX_FILE_CACHE_ENTRIES
+            oldest_key = @file_id_cache.keys.first
+            @file_id_cache.delete(oldest_key) if oldest_key
+          end
+        end
+        @file_id_cache[cache_key] = {
+          id: fid,
+          expires_at: now + FILES_API_EXPIRES_SECONDS - FILE_CACHE_TTL_MARGIN_SECONDS
+        }
+        fid
+      rescue Rgr::Loop::CancelledError => e
+        raise e
+      rescue StandardError => e
+        Rgr.log("Files API upload error: #{e.class}: #{e.message}")
+        nil
       end
 
       def complete_json(system_prompt:, user_prompt:, async: true, cancel: nil)
@@ -50,12 +204,57 @@ module Rgr
         img_indices = []
         messages.each_with_index do |m, idx|
           c = m["content"]
-          img_indices << idx if c.is_a?(Array) && c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+          has_img = c.is_a?(Array) && c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+          if !has_img && m["_attachments"].is_a?(Array)
+            has_img = m["_attachments"].any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+          end
+          img_indices << idx if has_img
         end
         keep_from = img_indices.length > MAX_INLINE_IMAGE_TURNS ? img_indices[-MAX_INLINE_IMAGE_TURNS] : 0
-        messages.each_with_index do |m, idx|
-          api_messages << to_deepseek_message(m, include_images: idx >= keep_from)
+
+        # pi-ai style batching: OpenAI/DeepSeek Chat Completions require all `role: "tool"`
+        # replies immediately after `assistant(tool_calls)`. Any multimodal blocks attached
+        # by tools (`inspect_image` / `inspect_file`) are collected and flushed together in
+        # one synthetic `role: "user"` message immediately after the consecutive tool batch
+        # (or merged into a following `role: "user"` message to avoid consecutive user turns).
+        pending_tool_parts = []
+        flush_tool_attachments = lambda do |merge_into_user = nil|
+          parts = pending_tool_parts
+          pending_tool_parts = []
+          has_media = parts.any? { |p| p[:type] == "image_url" || p[:type] == "file" }
+          return merge_into_user unless has_media
+
+          prefix = [{ type: "text", text: "Attached item(s) from tool result:" }] + parts
+          if merge_into_user
+            existing = merge_into_user[:content]
+            merged =
+              if existing.is_a?(Array)
+                prefix + existing
+              else
+                txt = existing.to_s
+                txt.empty? ? prefix : (prefix + [{ type: "text", text: txt }])
+              end
+            return { role: "user", content: merged }
+          end
+          api_messages << { role: "user", content: prefix }
+          nil
         end
+
+        messages.each_with_index do |m, idx|
+          if m["role"] == "tool"
+            api_messages << to_deepseek_message(m, include_images: idx >= keep_from)
+            if m["_attachments"].is_a?(Array) && !m["_attachments"].empty?
+              pending_tool_parts.concat(serialize_content_parts(m["_attachments"], include_images: idx >= keep_from))
+            end
+          elsif m["role"] == "user" && !pending_tool_parts.empty?
+            user_msg = to_deepseek_message(m, include_images: idx >= keep_from)
+            api_messages << flush_tool_attachments.call(user_msg)
+          else
+            flush_tool_attachments.call
+            api_messages << to_deepseek_message(m, include_images: idx >= keep_from)
+          end
+        end
+        flush_tool_attachments.call
 
         tool_defs = (tools || [CODE_EVAL_TOOL]).map do |t|
           {
@@ -166,6 +365,32 @@ module Rgr
 
       private
 
+      def serialize_content_parts(content, include_images: true)
+        parts = []
+        content.each do |part|
+          next unless part.is_a?(Hash)
+          case part["type"].to_s
+          when "text"
+            parts << { type: "text", text: part["text"].to_s }
+          when "file"
+            fid = (part["file_id"] || part[:file_id]).to_s
+            parts << { type: "file", file_id: fid } unless fid.empty?
+          when "image_url"
+            if include_images
+              iu = part["image_url"]
+              url = iu.is_a?(Hash) ? (iu["url"] || iu[:url]).to_s : iu.to_s
+              parts << { type: "image_url", image_url: { url: url } } unless url.empty?
+            else
+              meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
+              label = meta["name"] || "image"
+              path_hint = meta["path"] ? " (#{meta['path']})" : ""
+              parts << { type: "text", text: "[earlier image omitted: #{label}#{path_hint}]" }
+            end
+          end
+        end
+        parts
+      end
+
       def to_deepseek_message(msg, include_images: true)
         case msg["role"]
         when "assistant"
@@ -195,26 +420,9 @@ module Rgr
         else
           content = msg["content"]
           if content.is_a?(Array)
-            parts = []
-            content.each do |part|
-              next unless part.is_a?(Hash)
-              case part["type"].to_s
-              when "text"
-                parts << { type: "text", text: part["text"].to_s }
-              when "image_url"
-                if include_images
-                  iu = part["image_url"]
-                  url = iu.is_a?(Hash) ? (iu["url"] || iu[:url]).to_s : iu.to_s
-                  parts << { type: "image_url", image_url: { url: url } } unless url.empty?
-                else
-                  meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
-                  label = meta["name"] || "image"
-                  path_hint = meta["path"] ? " (#{meta['path']})" : ""
-                  parts << { type: "text", text: "[earlier image omitted: #{label}#{path_hint}]" }
-                end
-              end
-            end
-            if include_images && parts.any? { |p| p[:type] == "image_url" }
+            parts = serialize_content_parts(content, include_images: include_images)
+            has_media = parts.any? { |p| p[:type] == "image_url" || p[:type] == "file" }
+            if has_media
               { role: msg["role"], content: parts }
             else
               text_only = parts.map { |p| p[:text].to_s }.reject(&:empty?).join("\n")

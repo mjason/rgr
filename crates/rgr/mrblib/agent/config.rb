@@ -182,7 +182,7 @@ module Rgr
       DEFAULT_AUTO_COMPACT       = true
 
       attr_reader :api_key, :base_url, :model, :max_tokens, :temperature,
-                  :thinking, :reasoning_effort,
+                  :thinking, :reasoning_effort, :files_api,
                   :context_window, :auto_compact, :reserve_tokens, :keep_recent_tokens,
                   :compact_tokens, :compact_ratio,
                   :max_tool_rounds, :eval_timeout_ms,
@@ -224,6 +224,8 @@ module Rgr
         @max_tokens = resolve_int(["DEEPSEEK_MAX_TOKENS", "LLM_MAX_TOKENS"], "model", "max_tokens", DEFAULT_MAX_TOKENS)
         temp = resolve_raw(["DEEPSEEK_TEMPERATURE", "LLM_TEMPERATURE"], "model", "temperature")
         @temperature = temp.nil? || temp.to_s.strip.empty? ? nil : temp.to_f
+        default_files_api = @base_url.downcase.include?("api.deepseek.com")
+        @files_api = resolve_bool(["DEEPSEEK_FILES_API", "LLM_FILES_API"], "model", "files_api", default_files_api)
 
         @context_window = resolve_int(["DEEPSEEK_CONTEXT_WINDOW", "LLM_CONTEXT_WINDOW"], "model", "context_window", DEFAULT_CONTEXT_WINDOW)
         @auto_compact = resolve_bool(["RGR_AUTO_COMPACT"], "memory", "auto_compact", DEFAULT_AUTO_COMPACT)
@@ -261,6 +263,10 @@ module Rgr
 
       def configured?
         !@api_key.empty?
+      end
+
+      def files_api?
+        !!@files_api
       end
 
       def effective_effort

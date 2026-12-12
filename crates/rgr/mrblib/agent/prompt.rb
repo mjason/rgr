@@ -38,7 +38,7 @@ module Rgr
         ## Workspace & Runtime
         - cwd: #{cwd} | entry: #{Rgr::Agent.entry_file} (`class Agent < Rgr::Agent::Base`)
         - concerns: `#{Rgr::Agent.concerns_dir}/*.rb` | libs: `#{Rgr::Agent.lib_dir}/*.rb` | config: `#{Rgr::Agent.config_file}`
-        - `code_eval` Sandbox Binding: `ui`, `logger`, `session_id`, `shell_env`, `remember!`, `compact_memory!`, `memory_status`, `self_reboot!`, `publish`, `trigger_turn`, `rgr_dir`, `agent_entry`, `concerns_dir`, `lib_dir`. Built-ins: `HTTP` (`http.rb`), `Rgr::OAuth`, `Rgr::Loop`, `Rgr::Bus`, `Rgr::Exec.run`, `Rgr::Store`, `Rgr::Secrets`, `Rgr::UI::Helper`.
+        - `code_eval` Sandbox Binding: `ui`, `logger`, `session_id`, `shell_env`, `remember!`, `compact_memory!`, `memory_status`, `self_reboot!`, `publish`, `trigger_turn`, `inspect_image`, `inspect_file`, `rgr_dir`, `agent_entry`, `concerns_dir`, `lib_dir`. Built-ins: `HTTP` (`http.rb`), `Rgr::OAuth`, `Rgr::Loop`, `Rgr::Bus`, `Rgr::Exec.run`, `Rgr::Store`, `Rgr::Secrets`, `Rgr::UI::Helper`.
         - Extensions: pure helpers in `lib/`; agent capabilities (`app`, `action`, `command`, `every`/`cron`, `watch`, `on`, `memory`, `eval_helper`, `prompt_section`) as Rails-style Concern modules (`extend Rgr::Agent::Concern; included { ... }`) in `concerns/`, wired in `agent.rb` + `self_reboot!`. Do not reopen `class Agent`.
         - UI: rich panels/dashboards use Mini-Apps (`app :id, ...`); keep `slot :sidebar` to 1-line items. **Auto-HMR (NEVER ask the user to refresh)**: `.rgr/web/plugins/*.js` and `custom.css` hot-reload automatically; `self_reboot!` syncs apps/slots; partial DOM updates use `ui.stream(...)`.
 

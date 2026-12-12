@@ -493,6 +493,14 @@ module Rgr
           raise "agent runtime unavailable" unless rt
           rt.trigger_turn(prompt_text, session_id: session_id, new_session: new_session, title: title, source: source)
         end
+        scope.define_singleton_method(:inspect_image) do |path, label: nil|
+          raise "agent runtime unavailable" unless rt
+          rt.inspect_image_for_session(sess.id, sess, path.to_s, label: label, cancel: Rgr::Loop.current_cancel)
+        end
+        scope.define_singleton_method(:inspect_file) do |path, purpose: :auto, label: nil|
+          raise "agent runtime unavailable" unless rt
+          rt.inspect_file_for_session(sess.id, sess, path.to_s, purpose: purpose, label: label, cancel: Rgr::Loop.current_cancel)
+        end
 
         rt.setup_eval_scope(scope, sess) if rt && rt.respond_to?(:setup_eval_scope)
         scope.instance_eval { binding }

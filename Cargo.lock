@@ -1383,7 +1383,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rgr"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -1407,7 +1407,7 @@ dependencies = [
 
 [[package]]
 name = "rgr-acp"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "rgr-core",
  "rgr-mruby",
@@ -1419,11 +1419,11 @@ dependencies = [
 
 [[package]]
 name = "rgr-core"
-version = "0.2.5"
+version = "0.2.6"
 
 [[package]]
 name = "rgr-exec"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "libc",
  "rgr-core",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "rgr-http"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1449,21 +1449,21 @@ dependencies = [
 
 [[package]]
 name = "rgr-mruby"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "rgr-mruby-sys",
 ]
 
 [[package]]
 name = "rgr-mruby-sys"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "rgr-rt"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "notify",
  "rgr-core",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "rgr-std"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "getrandom 0.4.4",
  "glob",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "rgr-store"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "rgr-mruby",
  "rgr-std",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "rgr-web"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "axum",
  "futures-util",

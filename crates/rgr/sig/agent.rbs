@@ -58,6 +58,7 @@ module Rgr
       attr_reader temperature: Float?
       attr_reader thinking: String?
       attr_reader reasoning_effort: String?
+      attr_reader files_api: bool
       attr_reader context_window: Integer
       attr_reader auto_compact: bool
       attr_reader reserve_tokens: Integer
@@ -76,14 +77,19 @@ module Rgr
       def initialize: (?env_path: String, ?config_path: String, ?global_env_path: String?, ?global_config_path: String?) -> void
       def provider: () -> String
       def configured?: () -> bool
+      def files_api?: () -> bool
       def effective_effort: () -> String
       def set_effort!: (String level) -> String
       def cycle_effort!: () -> String
     end
 
-    # DeepSeek V4 HTTP client (SSE streaming + non-thinking JSON mode).
+    # DeepSeek V4 HTTP client (SSE streaming, Files API, & non-thinking JSON mode).
     class DeepSeekClient
       def initialize: (Config config) -> void
+      def supports_vision?: () -> bool
+      def supports_files_api?: () -> bool
+      def default_file_purpose: (String path, ?mime: String?) -> String?
+      def upload_file: (String path, ?purpose: Symbol | String, ?filename: String?, ?mime: String?, ?async: bool, ?cancel: Rgr::CancelToken?) -> String?
       def complete_json: (system_prompt: String, user_prompt: String, ?async: bool, ?cancel: Rgr::CancelToken?) -> String
       def stream_turn: (
         system_prompt: String,
@@ -190,6 +196,13 @@ module Rgr
       def subscribe: (String | Regexp pattern, ?name: String?, ?once: bool, ?replace: bool) { (Rgr::Bus::Event event) -> untyped } -> Rgr::Bus::Subscription
       def unsubscribe: (Rgr::Bus::Subscription | Integer | String target) -> bool
       def trigger_turn: (String prompt_text, ?session_id: String?, ?new_session: bool, ?title: String?, ?source: String) -> { session_id: String, queued: bool, source: String }
+      # Multimodal inspection helpers also exposed directly inside `code_eval` as
+      # `inspect_image(path, label: nil)` and `inspect_file(path, purpose: :auto, label: nil)`.
+      # Uses `llm.upload_file` (`file_id`) when `llm.supports_files_api?` is true, and
+      # automatically falls back to inline base64 `image_url` (images), bounded UTF-8
+      # text preview (text files), or local path metadata (other binaries).
+      def inspect_image_for_session: (String sid, Session session, String raw_path, ?label: String?, ?cancel: Rgr::CancelToken?) -> Hash[String, untyped]
+      def inspect_file_for_session: (String sid, Session session, String raw_path, ?purpose: Symbol | String, ?label: String?, ?cancel: Rgr::CancelToken?) -> Hash[String, untyped]
       def setup_eval_scope: (Object scope, Session session) -> void
       def extra_system_prompt: (session: Session) -> String?
       def build_system_prompt: (session: Session) -> String

@@ -153,7 +153,7 @@ module Rgr
       def estimate_message_tokens(msg)
         return 0 unless msg.is_a?(Hash)
         bytes = 0
-        image_tokens = 0
+        media_tokens = 0
         content = msg["content"]
         if content.is_a?(Array)
           content.each do |part|
@@ -162,11 +162,24 @@ module Rgr
             when "text"
               bytes += part["text"].to_s.bytesize
             when "image_url"
-              image_tokens += 1_000
+              media_tokens += 1_000
+            when "file"
+              media_tokens += 2_000
             end
           end
         else
           bytes += content.to_s.bytesize
+        end
+        if msg["_attachments"].is_a?(Array)
+          msg["_attachments"].each do |part|
+            next unless part.is_a?(Hash)
+            case part["type"].to_s
+            when "image_url"
+              media_tokens += 1_000
+            when "file"
+              media_tokens += 2_000
+            end
+          end
         end
         bytes += msg["reasoning_content"].to_s.bytesize
         if msg["tool_calls"].is_a?(Array)
@@ -175,7 +188,7 @@ module Rgr
             bytes += JSON.generate(tc["arguments"] || {}).bytesize
           end
         end
-        (bytes / 3) + image_tokens + 6
+        (bytes / 3) + media_tokens + 6
       end
 
       def estimate_tokens(messages, extra_text: nil)
@@ -389,6 +402,11 @@ module Rgr
             label = meta["name"] || "image"
             path_hint = meta["path"] ? " (#{meta['path']})" : ""
             parts << "[image: #{label}#{path_hint}]"
+          when "file"
+            meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
+            label = meta["name"] || part["file_id"] || "file"
+            path_hint = meta["path"] ? " (#{meta['path']})" : ""
+            parts << "[file: #{label}#{path_hint}]"
           end
         end
         parts.join("\n")
@@ -399,6 +417,10 @@ module Rgr
         msgs.each_with_index do |m, i|
           role = m["role"].to_s.upcase
           body = format_message_content(m["content"])
+          if m["_attachments"].is_a?(Array) && !m["_attachments"].empty?
+            att_summary = format_message_content(m["_attachments"])
+            body = body.empty? ? att_summary : "#{body}\n#{att_summary}" unless att_summary.empty?
+          end
           body = "#{body[0, 1500]}...[truncated]" if body.length > 1500
           line = "[#{i + 1}] #{role}: #{body}"
           if m["tool_calls"].is_a?(Array) && !m["tool_calls"].empty?

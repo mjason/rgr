@@ -273,6 +273,18 @@ module Rgr
             }
           )
         end
+        @scope.define_singleton_method(:inspect_image) do |path, label: nil|
+          WorkerSession.host_call(
+            "inspect_image",
+            { "path" => path.to_s, "label" => label }
+          )
+        end
+        @scope.define_singleton_method(:inspect_file) do |path, purpose: :auto, label: nil|
+          WorkerSession.host_call(
+            "inspect_file",
+            { "path" => path.to_s, "purpose" => purpose ? purpose.to_s : "auto", "label" => label }
+          )
+        end
       end
     end
   end
