@@ -39,7 +39,7 @@ curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh 
 指定版本或安装路径：
 
 ```sh
-RGR_VERSION=v0.2.1 RGR_INSTALL_DIR="$HOME/.local/bin" \
+RGR_VERSION=v0.2.2 RGR_INSTALL_DIR="$HOME/.local/bin" \
   curl -fsSL https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.sh | sh
 ```
 
