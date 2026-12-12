@@ -745,7 +745,7 @@ export class RgrComposer extends RgrElement {
       const pct = Math.min(100, Math.max(0, Number(st.usagePercent) || 0));
       const visualPct = used > 0 ? Math.max(pct, 3) : 0;
       fgCircle.setAttribute("stroke-dashoffset", (circ * (1 - visualPct / 100)).toFixed(2));
-      ctxMeterBtn.dataset.warn = String(pct >= 60);
+      ctxMeterBtn.dataset.warn = String(pct >= 80);
       const cache = st.cacheHitTokens ? ` · ${fmtCompact(st.cacheHitTokens)} cached` : "";
       ctxTextEl.textContent = `${fmtCompact(used)} / ${fmtCompact(st.contextWindow || 1_000_000)} (${pct}%)${cache}`;
       syncSendState();

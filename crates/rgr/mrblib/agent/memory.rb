@@ -1,8 +1,11 @@
 # frozen_string_literal: true
 #
-# RSI Memory subsystem for `Rgr::Agent`:
-# - Stage 1: zero-cost pruner trimming older oversized tool outputs
-# - Stage 2: DeepSeek JSON-mode compaction updating daily logs (3-day TTL) + `MEMORY.md`
+# RSI Memory subsystem for `Rgr::Agent` inspired by `earendil-works/pi`:
+# - Append-only history (no mid-history pruning) to preserve DeepSeek prefix KV Cache
+# - Proactive compaction only when `context_tokens > context_window - reserve_tokens` (default 85% / 850K on 1M ctx)
+# - Token-budget verbatim tail (`keep_recent_tokens`, default 20K) snapped to valid turn boundaries
+# - Reactive overflow recovery + manual `/compact [instruction]`
+# - Subclass `Rgr::Agent::Memory` and register via `memory MyMemory, reserve_tokens: ..., keep_recent_tokens: ...`
 
 module Rgr
   module Agent
@@ -21,24 +24,48 @@ module Rgr
            Keep ONLY durable, high-value information:
            - User preferences & working style
            - Project architecture conventions & gotchas
-           - Reusable tools/libs in `.rgr/lib/` and RSI extensions in `.rgr/patches/`
+           - Reusable tools/libs in `.rgr/lib/` and RSI extensions in `.rgr/concerns/`
            - Active multi-session plans or milestones
            Preserve still-valid items from the existing `MEMORY.md`, remove obsolete noise,
            and keep it concise (< 120 lines).
       MD
 
       MAX_MEMORY_PROMPT_BYTES = 8 * 1024
-      PRUNED_TOOL_KEEP_BYTES = 600
 
-      def initialize(config:, llm:)
+      OVERFLOW_PATTERNS = [
+        "context length",
+        "context_length_exceeded",
+        "maximum context",
+        "too many tokens",
+        "token limit",
+        "exceeds the limit",
+        "prompt is too long",
+        "input is too long"
+      ].freeze
+
+      attr_reader :config, :llm, :auto_compact, :reserve_tokens, :keep_recent_tokens, :retention_days
+
+      def initialize(config:, llm:, auto_compact: nil, reserve_tokens: nil, keep_recent_tokens: nil, retention_days: nil)
         @config = config
         @llm = llm
+        @auto_compact = auto_compact.nil? ? @config.auto_compact : !!auto_compact
+        raw_reserve = reserve_tokens.nil? ? @config.reserve_tokens : reserve_tokens.to_i
+        @reserve_tokens = Config.clamp_reserve_tokens(raw_reserve, @config.context_window)
+        raw_keep = keep_recent_tokens.nil? ? @config.keep_recent_tokens : keep_recent_tokens.to_i
+        @keep_recent_tokens = [raw_keep, 512].max
+        @retention_days = retention_days.nil? ? @config.memory_retention_days : [retention_days.to_i, 1].max
+
         ensure_dirs
         prune_expired_daily!
       end
 
+      # Override in a subclass of `Rgr::Agent::Memory` to customize the compaction prompt.
       def compaction_prompt
         COMPACTION_PROMPT
+      end
+
+      def compact_threshold
+        [@config.context_window - @reserve_tokens, 1024].max
       end
 
       def ensure_dirs
@@ -53,7 +80,7 @@ module Rgr
         daily = Rgr::Agent.daily_dir
         return [] unless File.directory?(daily)
 
-        cutoff_epoch = now.to_i - (@config.memory_retention_days * 86_400)
+        cutoff_epoch = now.to_i - (@retention_days * 86_400)
         removed = []
         Dir.glob("*.md", base: daily).each do |name|
           m = /\A(\d{4})-(\d{2})-(\d{2})\.md\z/.match(name)
@@ -76,7 +103,7 @@ module Rgr
         return "" unless File.exist?(path)
         content = File.read(path).to_s.strip
         return content if content.bytesize <= MAX_MEMORY_PROMPT_BYTES
-        "#{content.byteslice(0, MAX_MEMORY_PROMPT_BYTES)}\n... [truncated MEMORY.md]"
+        "#{truncate_utf8_bytes(content, MAX_MEMORY_PROMPT_BYTES)}\n... [truncated MEMORY.md]"
       end
 
       def write_long_term(markdown)
@@ -102,7 +129,7 @@ module Rgr
         if File.exist?(path)
           File.write(path, entry, mode: "a")
         else
-          header = "# Daily Memory — #{Time.now.strftime('%Y-%m-%d')} (TTL: #{@config.memory_retention_days} days)\n"
+          header = "# Daily Memory — #{Time.now.strftime('%Y-%m-%d')} (TTL: #{@retention_days} days)\n"
           File.write(path, "#{header}#{entry}")
         end
         path
@@ -123,20 +150,23 @@ module Rgr
         Dir.glob("*.md", base: daily).sort
       end
 
-      def estimate_tokens(messages, extra_text: nil)
-        bytes = extra_text ? extra_text.to_s.bytesize : 0
-        messages.each do |m|
-          next unless m.is_a?(Hash)
-          bytes += m["content"].to_s.bytesize
-          bytes += m["reasoning_content"].to_s.bytesize
-          if m["tool_calls"].is_a?(Array)
-            m["tool_calls"].each do |tc|
-              bytes += tc["name"].to_s.bytesize
-              bytes += JSON.generate(tc["arguments"] || {}).bytesize
-            end
+      def estimate_message_tokens(msg)
+        return 0 unless msg.is_a?(Hash)
+        bytes = msg["content"].to_s.bytesize
+        bytes += msg["reasoning_content"].to_s.bytesize
+        if msg["tool_calls"].is_a?(Array)
+          msg["tool_calls"].each do |tc|
+            bytes += tc["name"].to_s.bytesize
+            bytes += JSON.generate(tc["arguments"] || {}).bytesize
           end
         end
-        (bytes / 3) + (messages.length * 6)
+        (bytes / 3) + 6
+      end
+
+      def estimate_tokens(messages, extra_text: nil)
+        total = extra_text ? (extra_text.to_s.bytesize / 3) : 0
+        messages.each { |m| total += estimate_message_tokens(m) }
+        total
       end
 
       def effective_tokens(messages, system_prompt: nil, last_prompt_tokens: nil)
@@ -145,34 +175,62 @@ module Rgr
         reported > est ? reported : est
       end
 
-      # Stage-1 zero-LLM-cost pruner: trim oversized tool outputs from older turns.
-      def prune_old_tool_outputs!(messages)
-        limit_idx = messages.length - @config.keep_recent_messages
-        return 0 if limit_idx <= 0
+      # pi-style proactive compaction check: `context_tokens > context_window - reserve_tokens`.
+      # Override in a `Memory` subclass to customize when auto-compaction fires.
+      def should_compact?(messages, system_prompt: nil, last_prompt_tokens: nil)
+        return false unless @auto_compact
+        return false if messages.length < 2
+        effective_tokens(messages, system_prompt: system_prompt, last_prompt_tokens: last_prompt_tokens) > compact_threshold
+      end
+      alias needs_compaction? should_compact?
 
-        saved_bytes = 0
-        limit_idx.times do |i|
-          msg = messages[i]
-          next unless msg.is_a?(Hash) && msg["role"] == "tool"
-          content = msg["content"].to_s
-          next if content.bytesize <= PRUNED_TOOL_KEEP_BYTES + 128
+      # Detect provider context-overflow errors for reactive overflow compaction + retry.
+      def context_overflow_error?(err)
+        msg = err.is_a?(Exception) ? err.message.to_s : err.to_s
+        lower = msg.downcase
+        OVERFLOW_PATTERNS.any? { |pat| lower.include?(pat) }
+      end
 
-          head = content.byteslice(0, PRUNED_TOOL_KEEP_BYTES)
-          trimmed = "#{head}\n... [pruned #{content.bytesize - PRUNED_TOOL_KEEP_BYTES} bytes of older tool output]"
-          saved_bytes += content.bytesize - trimmed.bytesize
-          msg["content"] = trimmed
+      # pi-style cut point: walk backward from the latest message accumulating tokens
+      # up to `@keep_recent_tokens`, snapping cleanly so a `tool` result is never orphaned
+      # from its preceding assistant `tool_calls` message.
+      def choose_cut_index(messages)
+        return messages.length if messages.length < 2
+
+        kept_tokens = 0
+        idx = messages.length
+        reached_budget = false
+        i = messages.length - 1
+        while i >= 1
+          kept_tokens += estimate_message_tokens(messages[i])
+          idx = i
+          if kept_tokens >= @keep_recent_tokens
+            reached_budget = true
+            break
+          end
+          i -= 1
         end
-        saved_bytes
-      end
 
-      def needs_pruning?(messages, system_prompt: nil, last_prompt_tokens: nil)
-        return false if messages.length <= @config.keep_recent_messages
-        effective_tokens(messages, system_prompt: system_prompt, last_prompt_tokens: last_prompt_tokens) >= @config.prune_tokens
-      end
+        # If the entire history fits inside keep_recent_tokens (e.g. manual /compact on a
+        # short session), keep only the latest turn and compact everything before it.
+        unless reached_budget
+          idx = messages.length - 1
+        end
 
-      def needs_compaction?(messages, system_prompt: nil, last_prompt_tokens: nil)
-        return false if messages.length <= @config.keep_recent_messages + 1
-        effective_tokens(messages, system_prompt: system_prompt, last_prompt_tokens: last_prompt_tokens) >= @config.compact_tokens
+        # Never leave orphaned `tool` messages at the start of `recent_tail`.
+        while idx < messages.length && messages[idx].is_a?(Hash) && messages[idx]["role"] == "tool"
+          idx += 1
+        end
+
+        # If snapping forward consumed everything (e.g. only 1 assistant+tool turn exists),
+        # step backward to the start of that turn so we don't compact nothing unless impossible.
+        if idx >= messages.length
+          j = messages.length - 1
+          j -= 1 while j > 0 && messages[j].is_a?(Hash) && messages[j]["role"] == "tool"
+          idx = j > 0 ? j : messages.length
+        end
+
+        idx
       end
 
       def status(messages, last_usage: nil)
@@ -182,30 +240,32 @@ module Rgr
         pct = @config.context_window > 0 ? ((used.to_f / @config.context_window) * 100.0).round(2) : 0.0
         ltm_path = Rgr::Agent.long_term_memory_file
         {
+          memory_class: self.class.name,
+          auto_compact: @auto_compact,
           estimated_tokens: est,
           last_prompt_tokens: reported > 0 ? reported : nil,
           cache_hit_tokens: last_usage.is_a?(Hash) ? last_usage["prompt_cache_hit_tokens"] : nil,
           context_window: @config.context_window,
           usage_percent: pct,
-          compact_ratio: @config.compact_ratio,
-          compact_threshold: @config.compact_tokens,
-          prune_threshold: @config.prune_tokens,
+          reserve_tokens: @reserve_tokens,
+          keep_recent_tokens: @keep_recent_tokens,
+          compact_threshold: compact_threshold,
           messages_count: messages.length,
-          retention_days: @config.memory_retention_days,
+          retention_days: @retention_days,
           long_term_file: ltm_path,
           long_term_exists: File.exist?(ltm_path),
           daily_files: list_daily_files
         }
       end
 
-      def compact!(messages, reason: nil, async: true, cancel: nil)
+      def compact!(messages, reason: nil, instruction: nil, async: true, cancel: nil)
         return { compacted: false, reason: "DEEPSEEK_API_KEY is not configured" } unless @config.configured?
         return { compacted: false, reason: "not enough messages to compact (#{messages.length})" } if messages.length < 2
 
         before_msgs = messages.length
         before_tokens = estimate_tokens(messages)
 
-        split_idx = choose_split_index(messages)
+        split_idx = choose_cut_index(messages)
         to_compact = messages[0, split_idx]
         recent_tail = messages[split_idx..-1] || []
         return { compacted: false, reason: "nothing to compact" } if to_compact.empty?
@@ -213,10 +273,17 @@ module Rgr
         existing_ltm = read_long_term
         transcript = format_transcript(to_compact)
 
+        focus_block =
+          if instruction && !instruction.to_s.strip.empty?
+            "\n## User Focus Instruction\n#{instruction.to_s.strip}\n"
+          else
+            ""
+          end
+
         user_payload = <<~MD
           ## Compaction Reason
           #{reason || 'context approaching threshold'}
-
+          #{focus_block}
           ## Existing MEMORY.md
           #{existing_ltm.empty? ? '(empty)' : existing_ltm}
 
@@ -266,9 +333,10 @@ module Rgr
       def prompt_section
         ltm = read_long_term
         daily = list_daily_files
+        mode = @auto_compact ? "#{compact_threshold / 1000}K (reserve #{@reserve_tokens / 1000}K, keep #{@keep_recent_tokens / 1000}K)" : "manual only"
         lines = [
           "## Memory",
-          "- Long-term: `#{Rgr::Agent.long_term_memory_file}` (`remember!(fact)`) | Daily (#{@config.memory_retention_days}d TTL): #{daily.empty? ? 'none' : daily.join(', ')} | Auto-compact: #{@config.compact_tokens / 1000}K tok (prune at #{@config.prune_tokens / 1000}K, `compact_memory!`)."
+          "- Long-term: `#{Rgr::Agent.long_term_memory_file}` (`remember!(fact)`) | Daily (#{@retention_days}d TTL): #{daily.empty? ? 'none' : daily.join(', ')} | Compaction: #{mode} (`compact_memory!`)."
         ]
         unless ltm.empty?
           lines << ""
@@ -279,20 +347,17 @@ module Rgr
 
       private
 
-      def choose_split_index(messages)
-        keep = @config.keep_recent_messages
-        if messages.length <= keep
-          return messages.length if messages.length <= 2
-          idx = messages.length - 1
-        else
-          idx = messages.length - keep
+      def truncate_utf8_bytes(str, max_bytes)
+        return str if str.bytesize <= max_bytes
+        out = +""
+        bytes = 0
+        str.each_char do |ch|
+          ch_bytes = ch.bytesize
+          break if bytes + ch_bytes > max_bytes
+          out << ch
+          bytes += ch_bytes
         end
-
-        while idx < messages.length && messages[idx]["role"] == "tool"
-          idx += 1
-        end
-        idx = messages.length if idx <= 0
-        idx
+        out
       end
 
       def format_transcript(msgs)

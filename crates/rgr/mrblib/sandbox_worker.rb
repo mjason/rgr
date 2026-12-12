@@ -227,8 +227,8 @@ module Rgr
         @scope.define_singleton_method(:memory_status) do
           WorkerSession.host_call("memory_status", { "session_id" => sid })
         end
-        @scope.define_singleton_method(:compact_memory!) do |reason: nil|
-          WorkerSession.host_call("compact_memory", { "session_id" => sid, "reason" => reason })
+        @scope.define_singleton_method(:compact_memory!) do |reason: nil, instruction: nil|
+          WorkerSession.host_call("compact_memory", { "session_id" => sid, "reason" => reason, "instruction" => instruction })
         end
         @scope.define_singleton_method(:publish) do |topic, payload = nil, source: "code_eval"|
           Rgr::Sandbox::WorkerNative.proxy_notify(

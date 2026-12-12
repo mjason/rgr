@@ -53,6 +53,7 @@ module Rgr
       def self.after_tool_eval: (?Symbol? method_name) ?{ (String sid, Session session, String code, String output, bool ok) -> untyped } -> untyped
       def self.eval_helper: (Symbol name) { (*untyped args) -> untyped } -> untyped
       def self.prompt_section: (?String? title) { (Session session) -> String? } -> untyped
+      def self.memory: (?Class | Module | nil impl, ?reserve_tokens: Integer, ?keep_recent_tokens: Integer, ?auto_compact: bool, ?retention_days: Integer) -> Hash[Symbol, untyped]
       def self.run!: () -> void
 
       # --- Overridable lifecycle hooks (call `super` in subclass) ---

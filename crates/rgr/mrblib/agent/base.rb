@@ -74,6 +74,7 @@ module Rgr
       @after_tool_hooks = []
       @registered_eval_helpers = {}
       @registered_prompt_sections = []
+      @memory_spec = { class: Memory, mixins: [], options: {} }
 
       class << self
         def inherited(subclass)
@@ -92,6 +93,15 @@ module Rgr
           subclass.instance_variable_set(:@after_tool_hooks, after_tool_hooks.dup)
           subclass.instance_variable_set(:@registered_eval_helpers, registered_eval_helpers.dup)
           subclass.instance_variable_set(:@registered_prompt_sections, registered_prompt_sections.dup)
+          cur_mem = memory_spec
+          subclass.instance_variable_set(
+            :@memory_spec,
+            {
+              class: cur_mem[:class],
+              mixins: cur_mem[:mixins].dup,
+              options: cur_mem[:options].dup
+            }
+          )
         end
 
         def registered_commands
@@ -148,6 +158,49 @@ module Rgr
 
         def registered_prompt_sections
           @registered_prompt_sections ||= []
+        end
+
+        def memory_spec
+          @memory_spec ||= { class: Memory, mixins: [], options: {} }
+        end
+
+        # Configure the Memory class (subclass of `Rgr::Agent::Memory`), optional mixin module,
+        # and/or pi-style compaction options (`reserve_tokens:`, `keep_recent_tokens:`,
+        # `auto_compact:`, `retention_days:`).
+        #
+        #   class ProjectMemory < Rgr::Agent::Memory
+        #     def compaction_prompt
+        #       super + "\nPreserve all key file paths and architectural decisions."
+        #     end
+        #   end
+        #
+        #   class Agent < Rgr::Agent::Base
+        #     memory ProjectMemory, reserve_tokens: 150_000, keep_recent_tokens: 20_000
+        #   end
+        MEMORY_BUILTIN_OPTIONS = [:auto_compact, :reserve_tokens, :keep_recent_tokens, :retention_days].freeze
+
+        def memory(impl = nil, **opts)
+          spec = memory_spec
+          if impl.is_a?(Class)
+            unless impl <= Memory
+              raise ArgumentError, "memory class must inherit from Rgr::Agent::Memory (got #{impl})"
+            end
+            spec[:class] = impl
+          elsif impl.is_a?(Module)
+            spec[:mixins] << impl unless spec[:mixins].include?(impl)
+          elsif !impl.nil?
+            raise ArgumentError, "memory expects a Rgr::Agent::Memory subclass, Module mixin, or nil"
+          end
+          unless opts.empty?
+            if spec[:class] == Memory
+              unknown = opts.keys.reject { |k| MEMORY_BUILTIN_OPTIONS.include?(k.to_sym) }
+              unless unknown.empty?
+                raise ArgumentError, "unknown memory option(s): #{unknown.join(', ')} (supported: #{MEMORY_BUILTIN_OPTIONS.join(', ')})"
+              end
+            end
+            spec[:options].merge!(opts)
+          end
+          spec
         end
 
         # Declare a custom `/slash` command on this agent class.
@@ -353,7 +406,12 @@ module Rgr
       end
 
       def build_memory(config:, llm:)
-        Memory.new(config: config, llm: llm)
+        spec = self.class.memory_spec
+        mem_cls = spec[:class] || Memory
+        opts = spec[:options] || {}
+        mem = opts.empty? ? mem_cls.new(config: config, llm: llm) : mem_cls.new(config: config, llm: llm, **opts)
+        (spec[:mixins] || []).each { |mod| mem.extend(mod) }
+        mem
       end
 
       # Override in subclass with `super` to inject additional methods into `code_eval`.
@@ -686,7 +744,11 @@ module Rgr
 
         session.messages << { "role" => "user", "content" => text }
         system_prompt = build_system_prompt(session: session)
-        system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "auto context threshold")
+        begin
+          system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "auto context threshold")
+        rescue Rgr::Loop::CancelledError
+          return "cancelled"
+        end
 
         round = 0
         total_tools = 0
@@ -699,9 +761,14 @@ module Rgr
           round += 1
 
           if round > 1
-            system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "mid-turn auto context threshold")
+            begin
+              system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "mid-turn auto context threshold")
+            rescue Rgr::Loop::CancelledError
+              return "cancelled"
+            end
           end
 
+          overflow_retried = false
           begin
             turn = @llm.stream_turn(
               system_prompt: system_prompt,
@@ -713,6 +780,18 @@ module Rgr
           rescue Rgr::Loop::CancelledError
             return "cancelled"
           rescue StandardError => e
+            if !overflow_retried && @memory.context_overflow_error?(e)
+              overflow_retried = true
+              begin
+                recovered = recover_from_overflow(sid, session, cancel)
+              rescue Rgr::Loop::CancelledError
+                return "cancelled"
+              end
+              if recovered
+                system_prompt = recovered
+                retry
+              end
+            end
             emit_text(sid, session, "\n[LLM Error: #{e.message}]")
             return "end_turn"
           end
@@ -952,7 +1031,7 @@ module Rgr
         when "memory_status"
           @memory.status(session.messages, last_usage: session.last_usage)
         when "compact_memory"
-          res = @memory.compact!(session.messages, reason: p["reason"], async: true, cancel: cancel)
+          res = @memory.compact!(session.messages, reason: p["reason"], instruction: p["instruction"], async: true, cancel: cancel)
           session.last_usage = nil if res[:compacted]
           res
         when "self_reboot"
@@ -980,21 +1059,7 @@ module Rgr
       end
 
       def maybe_auto_compact(sid, session, system_prompt, cancel, reason:)
-        # Stage 1 (zero LLM cost): trim oversized tool outputs from older turns early (default 64K)
-        if @memory.needs_pruning?(
-          session.messages,
-          system_prompt: system_prompt,
-          last_prompt_tokens: session.last_prompt_tokens
-        )
-          pruned_bytes = @memory.prune_old_tool_outputs!(session.messages)
-          if pruned_bytes > 0
-            session.last_usage = nil
-            emit_thought(sid, session, "[pruned #{pruned_bytes} bytes from older tool outputs]\n")
-          end
-        end
-
-        # Stage 2 (LLM compaction): summarize older turns & update MEMORY.md (default 160K)
-        return system_prompt unless @memory.needs_compaction?(
+        return system_prompt unless @memory.should_compact?(
           session.messages,
           system_prompt: system_prompt,
           last_prompt_tokens: session.last_prompt_tokens
@@ -1006,13 +1071,33 @@ module Rgr
           summary = "Auto-compacted #{res[:before_messages]} -> #{res[:after_messages]} messages (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
           session.record_event("compaction", summary: summary)
           @agent.send_update(sid, { sessionUpdate: "compaction", summary: summary })
+          @agent.notify("rgr/status/update", build_status_hash(session))
           publish("memory:compacted", res.merge(session_id: sid, reason: reason), source: "Rgr::Agent::Memory")
           return build_system_prompt(session: session)
         end
         system_prompt
+      rescue Rgr::Loop::CancelledError => e
+        raise e
       rescue StandardError => e
         Rgr.log("auto compaction failed: #{e.message}")
         system_prompt
+      end
+
+      def recover_from_overflow(sid, session, cancel)
+        res = @memory.compact!(session.messages, reason: "context overflow recovery", async: true, cancel: cancel)
+        return nil unless res[:compacted]
+        session.last_usage = nil
+        summary = "Overflow recovery compacted #{res[:before_messages]} -> #{res[:after_messages]} messages (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
+        session.record_event("compaction", summary: summary)
+        @agent.send_update(sid, { sessionUpdate: "compaction", summary: summary })
+        @agent.notify("rgr/status/update", build_status_hash(session))
+        publish("memory:compacted", res.merge(session_id: sid, reason: "context overflow recovery"), source: "Rgr::Agent::Memory")
+        build_system_prompt(session: session)
+      rescue Rgr::Loop::CancelledError => e
+        raise e
+      rescue StandardError => e
+        Rgr.log("overflow recovery compaction failed: #{e.message}")
+        nil
       end
 
       def split_slash_command(text)
@@ -1062,9 +1147,11 @@ module Rgr
         st = @memory.status(session.messages, last_usage: session.last_usage)
         ltm = @memory.read_long_term
         reported = st[:last_prompt_tokens] ? " (last API prompt_tokens: #{st[:last_prompt_tokens]}, cache_hit: #{st[:cache_hit_tokens] || 0})" : ""
+        auto_label = st[:auto_compact] ? "#{st[:compact_threshold]} tok (reserve #{st[:reserve_tokens]}, keep #{st[:keep_recent_tokens]})" : "disabled (manual /compact only)"
         body = <<~MD
-          ### Memory Status
-          - **Tokens**: ~#{st[:estimated_tokens]} / #{st[:compact_threshold]} compact (#{st[:prune_threshold]} prune · #{st[:usage_percent]}% of #{st[:context_window]} ctx)#{reported}
+          ### Memory Status (`#{st[:memory_class]}`)
+          - **Tokens**: ~#{st[:estimated_tokens]} / #{st[:compact_threshold]} compact (#{st[:usage_percent]}% of #{st[:context_window]} ctx)#{reported}
+          - **Auto-Compact**: #{auto_label}
           - **Messages**: #{st[:messages_count]}
           - **Daily chunks (#{st[:retention_days]}-day TTL)**: #{st[:daily_files].empty? ? '(none)' : st[:daily_files].join(', ')}
           - **MEMORY.md**: #{st[:long_term_exists] ? "`#{st[:long_term_file]}`" : '(not yet created)'}
@@ -1073,10 +1160,17 @@ module Rgr
         emit_text(sid, session, body.strip)
       end
 
-      def handle_compact_command(sid, session, reason_arg, cancel)
-        reason = reason_arg.empty? ? "manual /compact" : reason_arg
+      def handle_compact_command(sid, session, instruction_arg, cancel)
+        instruction = instruction_arg.to_s.strip
+        reason = instruction.empty? ? "manual /compact" : "manual /compact: #{instruction}"
         begin
-          res = @memory.compact!(session.messages, reason: reason, async: true, cancel: cancel)
+          res = @memory.compact!(
+            session.messages,
+            reason: reason,
+            instruction: instruction.empty? ? nil : instruction,
+            async: true,
+            cancel: cancel
+          )
           if res[:compacted]
             session.last_usage = nil
             summary = "Memory compacted: #{res[:before_messages]} -> #{res[:after_messages]} messages (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
@@ -1099,11 +1193,11 @@ module Rgr
       def handle_status_command(sid, session)
         mem = @memory.status(session.messages, last_usage: session.last_usage)
         lines = [
-          "- agent: `#{self.class.name}` (< `Rgr::Agent::Base`)",
+          "- agent: `#{self.class.name}` (< `Rgr::Agent::Base`) | memory: `#{mem[:memory_class]}`",
           "- provider: `#{@config.provider}` | model: `#{@config.model}` | thinking: `#{@config.thinking || 'default'}` | effort: `#{@config.reasoning_effort || 'default'}`",
           "- configured: #{@config.configured?} | boot_count: #{Rgr::Host.boot_count}",
-          "- messages: #{session.messages.length} | tokens: ~#{mem[:estimated_tokens]}/#{mem[:compact_threshold]} tokens (#{mem[:usage_percent]}% of #{mem[:context_window]} ctx)",
-          "- patches: #{Rgr::Agent.loaded_patches.length} loaded, #{Rgr::Agent.patch_errors.length} failed | timers: #{Rgr::Loop.timers.length} | subs: #{Rgr::Bus.subscriptions.length}",
+          "- messages: #{session.messages.length} | tokens: ~#{mem[:estimated_tokens]}/#{mem[:compact_threshold]} tokens (#{mem[:usage_percent]}% of #{mem[:context_window]} ctx, reserve #{mem[:reserve_tokens]}, keep #{mem[:keep_recent_tokens]})",
+          "- patches: #{Rgr::Agent.loaded_patches.length} loaded, #{Rgr::Agent.patch_errors.length} failed | timers: #{Rgr::Loop.timers.length} | watchers: #{Rgr::Loop.watchers.length} | subs: #{Rgr::Bus.subscriptions.length}",
           "- entry: `#{Rgr::Agent.entry_file}`"
         ]
         if mem[:last_prompt_tokens]
@@ -1172,7 +1266,7 @@ module Rgr
         custom = self.class.registered_commands.values.map do |c|
           c[:desc] ? "`#{c[:name]}` (#{c[:desc]})" : "`#{c[:name]}`"
         end
-        base = "Built-in commands: `/status`, `/env`, `/memory`, `/compact [reason]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
+        base = "Built-in commands: `/status`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
         msg = custom.empty? ? base : "#{base}\nCustom commands: #{custom.join(', ')}"
         emit_text(sid, session, msg)
       end

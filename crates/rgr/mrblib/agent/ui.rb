@@ -84,7 +84,7 @@ module Rgr
                 value: used,
                 max: st["contextWindow"].to_i,
                 label: "Context",
-                tone: pct >= 60 ? :warn : :info
+                tone: pct >= 80 ? :warn : :info
               )
               kv_list(
                 "Model" => st["model"],
@@ -243,20 +243,23 @@ module Rgr
         @ui.open_inspector(title: "RSI Memory") do
           stack(gap: :md) do
             inspector_tabs(:memory)
-            card(title: "Context Budget", badge: "#{mem[:usage_percent]}%", badge_tone: mem[:usage_percent] >= 60 ? :warn : :info) do
+            card(title: "Context Budget", badge: "#{mem[:usage_percent]}%", badge_tone: mem[:usage_percent] >= 80 ? :warn : :info) do
               stack(gap: :sm) do
                 progress(
                   value: mem[:last_prompt_tokens] || mem[:estimated_tokens],
                   max: mem[:context_window],
                   label: "1M Window Usage",
-                  tone: mem[:usage_percent] >= 60 ? :warn : :info
+                  tone: mem[:usage_percent] >= 80 ? :warn : :info
                 )
+                auto_label = mem[:auto_compact] ? "#{mem[:compact_threshold]} tok (reserve #{mem[:reserve_tokens]})" : "manual only"
                 kv_list(
+                  "Memory Class" => mem[:memory_class],
                   "Messages" => mem[:messages_count],
                   "Estimated" => mem[:estimated_tokens],
                   "Last Prompt" => mem[:last_prompt_tokens] || "-",
                   "Cache Hit" => mem[:cache_hit_tokens] || 0,
-                  "Auto-Compact" => "#{mem[:compact_threshold]} tok (prune #{mem[:prune_threshold]})"
+                  "Auto-Compact" => auto_label,
+                  "Keep Recent" => "#{mem[:keep_recent_tokens]} tok"
                 )
                 row(gap: :xs) do
                   btn("Compact Now", action: "memory:compact", variant: :primary)

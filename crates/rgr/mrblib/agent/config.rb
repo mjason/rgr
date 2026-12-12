@@ -135,18 +135,28 @@ module Rgr
 
     # DeepSeek V4 runtime configuration.
     class Config
-      DEFAULT_BASE_URL       = "https://api.deepseek.com"
-      DEFAULT_MODEL          = "deepseek-flash"
-      DEFAULT_CONTEXT_WINDOW = 1_000_000 # DeepSeek-V4 Flash & Pro 1M context window
-      DEFAULT_MAX_TOKENS     = 65_536    # DeepSeek-V4 output budget (thinking + content)
-      DEFAULT_COMPACT_TOKENS = 160_000   # Stage-2 LLM compaction threshold (keeps coding focus sharp)
-      DEFAULT_PRUNE_TOKENS   = 64_000    # Stage-1 zero-LLM-cost pruner threshold for old tool outputs
+      DEFAULT_BASE_URL           = "https://api.deepseek.com"
+      DEFAULT_MODEL              = "deepseek-flash"
+      DEFAULT_CONTEXT_WINDOW     = 1_000_000 # DeepSeek-V4 Flash & Pro 1M context window
+      DEFAULT_MAX_TOKENS         = 65_536    # DeepSeek-V4 output budget (thinking + content)
+      DEFAULT_RESERVE_TOKENS     = 150_000   # pi-style reserve headroom -> 85% (850K) trigger on 1M ctx
+      DEFAULT_KEEP_RECENT_TOKENS = 20_000    # pi-style verbatim recent tail preserved during compaction
+      DEFAULT_AUTO_COMPACT       = true
 
       attr_reader :api_key, :base_url, :model, :max_tokens, :temperature,
                   :thinking, :reasoning_effort,
-                  :context_window, :compact_ratio, :compact_tokens, :prune_tokens,
+                  :context_window, :auto_compact, :reserve_tokens, :keep_recent_tokens,
+                  :compact_tokens, :compact_ratio,
                   :max_tool_rounds, :eval_timeout_ms,
-                  :keep_recent_messages, :memory_retention_days
+                  :memory_retention_days
+
+      def self.clamp_reserve_tokens(raw_reserve, context_window)
+        ctx = context_window.to_i
+        raw = raw_reserve.to_i
+        return [raw, 0].max if ctx < 4096
+        max_reserve = (ctx * 0.30).to_i
+        [[raw, 1024].max, max_reserve].min
+      end
 
       def initialize(env_path: Rgr::Agent.env_file)
         Dotenv.load(env_path)
@@ -165,23 +175,16 @@ module Rgr
         @temperature = temp.empty? ? nil : temp.to_f
 
         @context_window = env_int("DEEPSEEK_CONTEXT_WINDOW", env_int("LLM_CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW))
-        explicit_tokens = env_str("RGR_COMPACT_TOKENS")
-        ratio_str = env_str("RGR_COMPACT_RATIO")
-        @compact_tokens =
-          if !explicit_tokens.empty?
-            [explicit_tokens.to_i, 1024].max
-          elsif !ratio_str.empty?
-            r = [[ratio_str.to_f, 0.05].max, 0.95].min
-            (@context_window * r).to_i
-          else
-            [DEFAULT_COMPACT_TOKENS, (@context_window * 0.65).to_i].min
-          end
-        @compact_ratio = @context_window > 0 ? (@compact_tokens.to_f / @context_window).round(4) : 0.16
-        @prune_tokens = env_int("RGR_PRUNE_TOKENS", [DEFAULT_PRUNE_TOKENS, (@compact_tokens * 0.5).to_i].min)
+        @auto_compact = env_bool("RGR_AUTO_COMPACT", DEFAULT_AUTO_COMPACT)
 
+        raw_reserve = env_int("RGR_RESERVE_TOKENS", DEFAULT_RESERVE_TOKENS)
+        @reserve_tokens = self.class.clamp_reserve_tokens(raw_reserve, @context_window)
+        @compact_tokens = [@context_window - @reserve_tokens, 1024].max
+        @compact_ratio = @context_window > 0 ? (@compact_tokens.to_f / @context_window).round(4) : 0.85
+
+        @keep_recent_tokens = [env_int("RGR_KEEP_RECENT_TOKENS", DEFAULT_KEEP_RECENT_TOKENS), 512].max
         @max_tool_rounds = env_int("RGR_MAX_TOOL_ROUNDS", 0) # 0 = unlimited
         @eval_timeout_ms = env_int("RGR_EVAL_TIMEOUT_MS", 30_000)
-        @keep_recent_messages = env_int("RGR_KEEP_RECENT_MESSAGES", 6)
         @memory_retention_days = env_int("RGR_MEMORY_RETENTION_DAYS", 3)
       end
 
@@ -203,6 +206,12 @@ module Rgr
       def env_int(name, fallback)
         s = env_str(name)
         s.empty? ? fallback : s.to_i
+      end
+
+      def env_bool(name, fallback)
+        s = env_str(name)
+        return fallback if s.empty?
+        !%w[0 false no off].include?(s.downcase)
       end
     end
   end

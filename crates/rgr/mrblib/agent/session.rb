@@ -435,8 +435,8 @@ module Rgr
         end
         scope.define_singleton_method(:remember!) { |fact| mem.remember!(fact) }
         scope.define_singleton_method(:memory_status) { mem.status(sess.messages, last_usage: sess.last_usage) }
-        scope.define_singleton_method(:compact_memory!) do |reason: nil|
-          res = mem.compact!(sess.messages, reason: reason, async: true, cancel: Rgr::Loop.current_cancel)
+        scope.define_singleton_method(:compact_memory!) do |reason: nil, instruction: nil|
+          res = mem.compact!(sess.messages, reason: reason, instruction: instruction, async: true, cancel: Rgr::Loop.current_cancel)
           sess.last_usage = nil if res[:compacted]
           res
         end

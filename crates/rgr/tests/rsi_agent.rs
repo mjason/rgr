@@ -385,8 +385,8 @@ fn verify_rollback_after_broken_self_edit(
         "expected boot_count: 3 after rollback, got:\n{status_text}"
     );
     assert!(
-        status_text.contains("/160000 tokens") && status_text.contains("1000000 ctx"),
-        "expected DeepSeek 1M context window with 160000 compact threshold, got:\n{status_text}"
+        status_text.contains("/850000 tokens") && status_text.contains("1000000 ctx"),
+        "expected DeepSeek 1M context window with 85% (850000) compact threshold, got:\n{status_text}"
     );
     assert!(
         status_text.contains("last_boot_error:"),
@@ -1217,4 +1217,267 @@ fn verify_sqlite_persistence_after_restart(tmp: &std::path::Path) {
 
     drop(stdin);
     assert!(child.wait().expect("wait child 2").success());
+}
+
+fn spawn_mock_overflow_deepseek() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind overflow mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let handle = thread::spawn(move || {
+        for step in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let req = read_http_request(&mut stream);
+            let resp = match step {
+                0 => {
+                    assert!(
+                        req.contains("\"stream\":false")
+                            && req.contains("CUSTOM_RULE: preserve_rust_symbols")
+                            && req.contains("preserve_kline_rules"),
+                        "manual /compact request missing subclass prompt or user instruction:\n{req}"
+                    );
+                    let payload = json!({
+                        "rolling_summary": "Manual compact summary keeping kline rules.",
+                        "daily_note": "- Manual compact with focus instruction",
+                        "long_term_memory": "# Long-Term Memory\n- Keep kline rules."
+                    });
+                    let body = json!({
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": payload.to_string() }
+                        }]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                1 => {
+                    let body = json!({
+                        "error": {
+                            "message": "This model's maximum context length is 1000000 tokens."
+                        }
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                2 => {
+                    assert!(
+                        req.contains("\"stream\":false")
+                            && req.contains("context overflow recovery"),
+                        "expected reactive overflow compaction request:\n{req}"
+                    );
+                    let payload = json!({
+                        "rolling_summary": "Recovered summary after context overflow.",
+                        "daily_note": "- Overflow recovery compaction",
+                        "long_term_memory": "# Long-Term Memory\n- Overflow recovered."
+                    });
+                    let body = json!({
+                        "choices": [{
+                            "index": 0,
+                            "message": { "role": "assistant", "content": payload.to_string() }
+                        }]
+                    })
+                    .to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                }
+                _ => {
+                    assert!(
+                        req.contains("Recovered summary after context overflow."),
+                        "retried turn should include compacted summary:\n{req}"
+                    );
+                    let chunk = json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "role": "assistant", "content": "Recovered after overflow!" },
+                            "finish_reason": "stop"
+                        }],
+                        "usage": { "prompt_tokens": 1200, "completion_tokens": 10, "prompt_cache_hit_tokens": 0 }
+                    });
+                    let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    )
+                }
+            };
+            stream.write_all(resp.as_bytes()).expect("write mock resp");
+            stream.flush().expect("flush mock resp");
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+const PI_MEMORY_TEST_AGENT_RB: &str = r##"
+class ProjectMemory < Rgr::Agent::Memory
+  def compaction_prompt
+    "#{super}\nCUSTOM_RULE: preserve_rust_symbols"
+  end
+end
+
+class Agent < Rgr::Agent::Base
+  memory ProjectMemory,
+         reserve_tokens: 150_000,
+         keep_recent_tokens: 20_000,
+         auto_compact: true
+
+  command "/test-mem" do |_args, _sid, sess|
+    raise "wrong class: #{@memory.class}" unless @memory.is_a?(ProjectMemory)
+    raise "subclass super failed" unless @memory.compaction_prompt.include?("CUSTOM_RULE: preserve_rust_symbols") && @memory.compaction_prompt.include?("rolling_summary")
+    raise "bad threshold: #{@memory.compact_threshold}" unless @memory.compact_threshold == 850_000
+
+    # DSL validation rejects non-Memory class and unknown options on default Memory
+    bad_cls_raised = false
+    begin
+      Class.new(Rgr::Agent::Base) { memory String }
+    rescue ArgumentError
+      bad_cls_raised = true
+    end
+    raise "expected ArgumentError for non-Memory class" unless bad_cls_raised
+
+    bad_opt_raised = false
+    begin
+      Class.new(Rgr::Agent::Base) { memory compact_tokens: 100 }
+    rescue ArgumentError
+      bad_opt_raised = true
+    end
+    raise "expected ArgumentError for unknown memory option" unless bad_opt_raised
+
+    msgs = [
+      { "role" => "user", "content" => "old " * 1000 },
+      { "role" => "assistant", "content" => "reply1", "tool_calls" => [{ "id" => "c1", "name" => "code_eval", "arguments" => { "code" => "1" } }] },
+      { "role" => "tool", "tool_call_id" => "c1", "content" => "tool_out " * 400 },
+      { "role" => "user", "content" => "recent question" },
+      { "role" => "assistant", "content" => "recent answer" }
+    ]
+    raise "should not compact at 800k" if @memory.should_compact?(msgs, last_prompt_tokens: 800_000)
+    raise "should compact above 850k" unless @memory.should_compact?(msgs, last_prompt_tokens: 850_001)
+
+    manual_only = Rgr::Agent::Memory.new(config: @config, llm: nil, auto_compact: false)
+    raise "manual_only should never auto-compact" if manual_only.should_compact?(msgs, last_prompt_tokens: 990_000)
+
+    # Short-session manual /compact cut point must compact earlier turns (cut == 4, keeping latest message)
+    short_cut = @memory.choose_cut_index(msgs)
+    raise "short session cut should be 4, got #{short_cut}" unless short_cut == 4
+
+    # Budget-exceeded cut point walks backward and never orphans a `tool` message
+    small_tail = Rgr::Agent::Memory.new(config: @config, llm: nil, keep_recent_tokens: 1_000)
+    cut = small_tail.choose_cut_index(msgs)
+    raise "bad cut: #{cut}" if cut <= 0 || cut >= msgs.length
+    raise "cut orphaned a tool message" if msgs[cut]["role"] == "tool"
+
+    # Seed short history onto this session so manual `/compact preserve_kline_rules` compacts 5 -> 2 msgs
+    sess.messages.replace(msgs.map(&:dup))
+
+    "pi_memory_ok"
+  end
+end
+
+Rgr::Agent.load_patches!
+Agent.run!
+"##;
+
+#[test]
+fn pi_style_memory_subclass_dsl_cut_point_and_overflow_recovery() {
+    let (mock_url, mock_handle) = spawn_mock_overflow_deepseek();
+    let tmp = unique_tmp_dir("rgr_pi_memory_test");
+    let init_out = Command::new(rgr_bin())
+        .arg("init")
+        .arg(&tmp)
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    fs::write(
+        tmp.join(".rgr/.env"),
+        format!("DEEPSEEK_API_KEY=test-key\nDEEPSEEK_BASE_URL={mock_url}\nDEEPSEEK_MODEL=deepseek-flash\n"),
+    )
+    .expect("write .rgr/.env");
+
+    // Write a custom Memory subclass & wire it in `.rgr/agent.rb` via `memory CustomMemory, ...`
+    fs::write(tmp.join(".rgr/agent.rb"), PI_MEMORY_TEST_AGENT_RB).expect("write custom agent.rb");
+
+    let mut child = spawn_acp_child(&tmp);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": tmp.to_string_lossy() } }),
+    );
+    let (sess_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = sess_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    // 1. `/status` and `/memory` reflect the custom Memory subclass & pi-style reserve/keep params
+    let status = prompt_text_output(&mut stdin, &mut stdout, 3, &sid, "/status");
+    assert!(
+        status.contains("memory: `ProjectMemory`")
+            && status.contains("/850000 tokens")
+            && status.contains("reserve 150000, keep 20000"),
+        "unexpected /status output:\n{status}"
+    );
+
+    let mem_cmd = prompt_text_output(&mut stdin, &mut stdout, 4, &sid, "/memory");
+    assert!(
+        mem_cmd.contains("ProjectMemory") && mem_cmd.contains("reserve 150000, keep 20000"),
+        "unexpected /memory output:\n{mem_cmd}"
+    );
+
+    // 2. Exercise @memory (ProjectMemory) & seed 5 messages
+    let eval_out = prompt_text_output(&mut stdin, &mut stdout, 5, &sid, "/test-mem");
+    assert!(
+        eval_out.contains("pi_memory_ok"),
+        "expected pi_memory_ok, got:\n{eval_out}"
+    );
+
+    // 3. Manual `/compact preserve_kline_rules` compacts 5 -> 2 messages using subclass prompt + user instruction
+    let compact_out = prompt_text_output(
+        &mut stdin,
+        &mut stdout,
+        6,
+        &sid,
+        "/compact preserve_kline_rules",
+    );
+    assert!(
+        compact_out.contains("5 -> 2 messages"),
+        "expected short-session manual /compact to shrink 5 -> 2 messages, got:\n{compact_out}"
+    );
+
+    // 4. End-to-end reactive overflow recovery: HTTP 400 -> automatic compact -> retry -> HTTP 200 reply
+    let overflow_out = prompt_text_output(
+        &mut stdin,
+        &mut stdout,
+        7,
+        &sid,
+        "trigger reactive overflow recovery",
+    );
+    assert!(
+        overflow_out.contains("Recovered after overflow!"),
+        "expected automatic overflow recovery reply, got:\n{overflow_out}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+    mock_handle.join().expect("mock deepseek thread finished");
+    let _ = fs::remove_dir_all(&tmp);
 }
