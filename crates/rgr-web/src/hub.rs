@@ -71,20 +71,16 @@ impl Drop for HubClient {
 impl HubClient {
     /// Receive the next outbound JSON-RPC line destined for this browser client.
     pub async fn next_outbound(&mut self) -> Option<String> {
-        loop {
-            tokio::select! {
-                biased;
-                direct = self.direct_rx.recv() => {
-                    return direct;
-                }
-                bcast = self.broadcast_rx.recv() => {
-                    match bcast {
-                        Ok(line) => return Some(line),
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => return None,
-                    }
-                }
-            }
+        tokio::select! {
+            biased;
+            direct = self.direct_rx.recv() => direct,
+            bcast = self.broadcast_rx.recv() => match bcast {
+                Ok(line) => Some(line),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => Some(format!(
+                    r#"{{"jsonrpc":"2.0","method":"rgr/ws/lagged","params":{{"skipped":{skipped}}}}}"#
+                )),
+                Err(broadcast::error::RecvError::Closed) => None,
+            },
         }
     }
 

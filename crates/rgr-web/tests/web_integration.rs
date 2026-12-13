@@ -242,6 +242,31 @@ async fn web_server_enforces_token_cookie_and_origin() {
     .await;
     assert!(unauth.starts_with("HTTP/1.1 401"), "expected 401: {unauth}");
 
+    let favicon = raw_http_request(
+        port,
+        &format!(
+            "GET /favicon.svg HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        favicon.starts_with("HTTP/1.1 200")
+            && favicon.contains("image/svg+xml")
+            && favicon.contains("<svg"),
+        "expected public SVG favicon: {favicon}"
+    );
+    let favicon_ico = raw_http_request(
+        port,
+        &format!(
+            "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        favicon_ico.starts_with("HTTP/1.1 200") && favicon_ico.contains("<svg"),
+        "expected /favicon.ico fallback: {favicon_ico}"
+    );
+
     let exchange = raw_http_request(
         port,
         &format!(
@@ -360,6 +385,23 @@ async fn web_server_multiplexes_concurrent_ws_clients_and_broadcasts() {
             .any(|m| m["method"] == "rgr/ui/toast" && m["params"]["message"] == "hello-all"),
         "ws2 frames: {ws2_frames:?}"
     );
+
+    // Direct Rust fast-path `rgr/ping` returns `{ "ok": true }` without hitting the Agent VM.
+    ws1.send(Message::Text(
+        r#"{"jsonrpc":"2.0","id":99,"method":"rgr/ping","params":{}}"#.into(),
+    ))
+    .await
+    .expect("send rgr/ping");
+    let pong_txt = ws1
+        .next()
+        .await
+        .expect("ws1 pong")
+        .expect("ok")
+        .into_text()
+        .expect("txt");
+    let pong: serde_json::Value = serde_json::from_str(&pong_txt).expect("valid pong json");
+    assert_eq!(pong["id"], 99);
+    assert_eq!(pong["result"]["ok"], true);
 
     server.shutdown().await.expect("clean shutdown");
     agent_task.await.expect("agent task exited");

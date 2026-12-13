@@ -21,6 +21,19 @@ function svgIcon(pathD, extraAttrs = {}) {
 }
 
 const CHEVRON_SVG = () => svgIcon("M9 6l6 6-6 6", { class: "rgr-row-chevron" });
+const CHEVRON_DOWN_SVG = () => svgIcon("M6 9l6 6 6-6", { class: "rgr-pill-caret" });
+const SLIDERS_SVG = () =>
+  svgIcon([
+    "M4 21v-7",
+    "M4 10V3",
+    "M12 21v-9",
+    "M12 8V3",
+    "M20 21v-5",
+    "M20 12V3",
+    "M1 14h6",
+    "M9 8h6",
+    "M17 16h6",
+  ]);
 const SPARK_SVG = () =>
   svgIcon("M12 3l1.9 5.3L19 10l-5.1 1.7L12 17l-1.9-5.3L5 10l5.1-1.7L12 3z");
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -776,30 +789,190 @@ export class RgrComposer extends RgrElement {
       PAPERCLIP_SVG(),
     );
 
-    const modelNameEl = h("span", null, "deepseek-flash");
+    const EFFORT_OPTIONS = [
+      { id: "high", label: "High", desc: "Balanced deep reasoning" },
+      { id: "max", label: "Max", desc: "Maximum reasoning depth" },
+      { id: "low", label: "Low", desc: "Faster, lighter reasoning" },
+      { id: "off", label: "Off", desc: "Direct response, no thinking" },
+    ];
+    const EFFORT_LABELS = { high: "High", max: "Max", low: "Low", off: "Off" };
+
+    const modelNameEl = h("span", { class: "rgr-pill-label" }, "deepseek-flash");
     const modelPill = h(
       "button",
       {
         type: "button",
         class: "rgr-model-pill",
-        title: "Switch model or configure OpenAI Responses API providers (SGLang, DeepSeek, vLLM, ...)",
-        "data-rgr-action": "model:inspect",
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+        title: "Switch model",
       },
       SPARK_SVG(),
       modelNameEl,
+      CHEVRON_DOWN_SVG(),
     );
+    const modelMenu = h("div", { class: "rgr-popover-menu rgr-model-menu", role: "menu", hidden: true });
+    const modelPicker = h("div", { class: "rgr-picker-wrap" }, modelPill, modelMenu);
 
-    const effortLabelEl = h("span", null, "effort: high");
+    const effortLabelEl = h("span", { class: "rgr-pill-label" }, "High");
     const effortBtn = h(
       "button",
       {
         type: "button",
         class: "rgr-effort-pill",
-        title: "Click to cycle thinking effort (high → low → max → off)",
-        "data-rgr-action": "model:cycle_effort",
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+        title: "Select thinking level",
       },
+      h("span", { class: "rgr-pill-prefix" }, "Thinking:"),
       effortLabelEl,
+      CHEVRON_DOWN_SVG(),
     );
+    const effortMenu = h("div", { class: "rgr-popover-menu rgr-effort-menu", role: "menu", hidden: true });
+    const effortPicker = h("div", { class: "rgr-picker-wrap" }, effortBtn, effortMenu);
+
+    let openPicker = null;
+    const setOpenPicker = (which) => {
+      openPicker = which;
+      const modelOpen = which === "model";
+      const effortOpen = which === "effort";
+      modelMenu.hidden = !modelOpen;
+      effortMenu.hidden = !effortOpen;
+      modelPill.setAttribute("aria-expanded", String(modelOpen));
+      effortBtn.setAttribute("aria-expanded", String(effortOpen));
+      modelPill.dataset.open = String(modelOpen);
+      effortBtn.dataset.open = String(effortOpen);
+    };
+
+    let lastModelMenuSig = "";
+    const renderModelMenu = (st) => {
+      const list = Array.isArray(st.models) && st.models.length > 0
+        ? st.models
+        : [{
+            key: st.activeModelKey || `${st.provider || "deepseek"}/${st.model || "deepseek-flash"}`,
+            provider: st.provider || "deepseek",
+            id: st.model || "deepseek-flash",
+            display_name: st.modelDisplay || st.model || "deepseek-flash",
+            context_window: st.contextWindow || 1_000_000,
+            active: true,
+            configured: st.configured !== false,
+          }];
+      const sig = JSON.stringify(list);
+      if (sig === lastModelMenuSig) return;
+      lastModelMenuSig = sig;
+
+      const nodes = [h("div", { class: "rgr-popover-title" }, "Model")];
+      for (const m of list) {
+        const display = m.display_name || m.id;
+        const ctxStr = m.context_window ? fmtCompact(m.context_window) : "";
+        const metaParts = [m.provider, ctxStr];
+        if (m.alias && m.alias !== m.id) metaParts.push(m.id);
+        const item = h(
+          "button",
+          {
+            type: "button",
+            role: "menuitemradio",
+            class: "rgr-menu-item",
+            "aria-checked": String(Boolean(m.active)),
+            "data-active": String(Boolean(m.active)),
+            "data-rgr-action": "model:select",
+            "data-rgr-params": JSON.stringify({ key: m.key, silent: true }),
+            title: `${m.key}${m.base_url ? ` (${m.base_url})` : ""}`,
+            onClick: () => setOpenPicker(null),
+          },
+          h(
+            "span",
+            { class: "rgr-menu-item-main" },
+            h("span", { class: "rgr-menu-item-label" }, display),
+            h("span", { class: "rgr-menu-item-sub" }, metaParts.filter(Boolean).join(" · ")),
+          ),
+          h(
+            "span",
+            { class: "rgr-menu-item-right" },
+            m.configured === false ? h("span", { class: "rgr-menu-warn" }, "No key") : null,
+            m.active ? h("span", { class: "rgr-menu-check" }, CHECK_SVG()) : null,
+          ),
+        );
+        nodes.push(item);
+      }
+
+      nodes.push(h("div", { class: "rgr-popover-divider" }));
+      nodes.push(
+        h(
+          "button",
+          {
+            type: "button",
+            role: "menuitem",
+            class: "rgr-menu-item rgr-menu-footer",
+            "data-rgr-action": "model:inspect",
+            onClick: () => setOpenPicker(null),
+          },
+          h("span", { class: "rgr-menu-footer-icon" }, SLIDERS_SVG()),
+          h("span", { class: "rgr-menu-item-label" }, "Add & manage models…"),
+        ),
+      );
+      modelMenu.replaceChildren(...nodes);
+    };
+
+    let lastEffortMenuSig = "";
+    const renderEffortMenu = (activeEff) => {
+      if (activeEff === lastEffortMenuSig) return;
+      lastEffortMenuSig = activeEff;
+      const nodes = [h("div", { class: "rgr-popover-title" }, "Thinking")];
+      for (const opt of EFFORT_OPTIONS) {
+        const isActive = opt.id === activeEff;
+        nodes.push(
+          h(
+            "button",
+            {
+              type: "button",
+              role: "menuitemradio",
+              class: "rgr-menu-item",
+              "aria-checked": String(isActive),
+              "data-active": String(isActive),
+              "data-rgr-action": "model:set_effort",
+              "data-rgr-params": JSON.stringify({ effort: opt.id }),
+              onClick: () => setOpenPicker(null),
+            },
+            h(
+              "span",
+              { class: "rgr-menu-item-main" },
+              h("span", { class: "rgr-menu-item-label" }, opt.label),
+              h("span", { class: "rgr-menu-item-sub" }, opt.desc),
+            ),
+            h(
+              "span",
+              { class: "rgr-menu-item-right" },
+              isActive ? h("span", { class: "rgr-menu-check" }, CHECK_SVG()) : null,
+            ),
+          ),
+        );
+      }
+      effortMenu.replaceChildren(...nodes);
+    };
+
+    this.listen(modelPill, "click", (ev) => {
+      ev.stopPropagation();
+      setOpenPicker(openPicker === "model" ? null : "model");
+    });
+
+    this.listen(effortBtn, "click", (ev) => {
+      ev.stopPropagation();
+      setOpenPicker(openPicker === "effort" ? null : "effort");
+    });
+
+    this.listen(document, "click", (ev) => {
+      if (!openPicker) return;
+      if (!modelPicker.contains(ev.target) && !effortPicker.contains(ev.target)) {
+        setOpenPicker(null);
+      }
+    });
+
+    this.listen(document, "keydown", (ev) => {
+      if (ev.key === "Escape" && openPicker) {
+        setOpenPicker(null);
+      }
+    });
 
     // 15px SVG ContextMeter ring
     const ns = "http://www.w3.org/2000/svg";
@@ -1128,13 +1301,16 @@ export class RgrComposer extends RgrElement {
       void conn;
       modelNameEl.textContent = st.modelDisplay || st.model || "deepseek-flash";
       modelPill.title = st.activeModelKey
-        ? `Active: ${st.activeModelKey} — click to switch or configure providers`
-        : "Switch model or configure providers";
+        ? `Model: ${st.activeModelKey} — click to switch`
+        : "Switch model";
       const supportsThinking = st.supportsThinking !== false;
-      effortBtn.hidden = !supportsThinking;
+      effortPicker.hidden = !supportsThinking;
+      if (!supportsThinking && openPicker === "effort") setOpenPicker(null);
       const eff = st.reasoningEffort || "high";
-      effortLabelEl.textContent = eff === "off" ? "thinking: off" : `effort: ${eff}`;
+      effortLabelEl.textContent = EFFORT_LABELS[eff] || eff;
       effortBtn.dataset.effort = eff;
+      renderModelMenu(st);
+      renderEffortMenu(eff);
       const used = st.promptTokens || st.estimatedTokens || 0;
       const pct = Math.min(100, Math.max(0, Number(st.usagePercent) || 0));
       const visualPct = used > 0 ? Math.max(pct, 3) : 0;
@@ -1154,7 +1330,7 @@ export class RgrComposer extends RgrElement {
       h(
         "div",
         { class: "rgr-composer-bar" },
-        h("div", { class: "rgr-composer-meta" }, attachBtn, modelPill, effortBtn, ctxMeterBtn),
+        h("div", { class: "rgr-composer-meta" }, attachBtn, modelPicker, effortPicker, ctxMeterBtn),
         h(
           "div",
           { class: "rgr-composer-right" },

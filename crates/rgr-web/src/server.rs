@@ -23,6 +23,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 const PLUGIN_WATCH_DEBOUNCE: Duration = Duration::from_millis(120);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
 const PLUGIN_RELOAD_NOTIFICATION: &str =
     r#"{"jsonrpc":"2.0","method":"rgr/ui/reload_plugins","params":{"source":"watcher"}}"#;
 
@@ -272,6 +275,8 @@ fn default_uploads_dir(web_dir: &Path) -> PathBuf {
 fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(handle_root))
+        .route("/favicon.svg", get(handle_favicon))
+        .route("/favicon.ico", get(handle_favicon))
         .route("/ws", get(handle_ws))
         .route("/oauth/callback", get(handle_oauth_callback))
         .route("/custom.css", get(handle_custom_css))
@@ -482,6 +487,10 @@ async fn handle_root(
     serve_overlay_or_embedded(state.web_dir, "index.html").await
 }
 
+async fn handle_favicon(State(state): State<AppState>) -> Response {
+    serve_overlay_or_embedded(state.web_dir, "favicon.svg").await
+}
+
 async fn handle_asset(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -678,35 +687,109 @@ async fn handle_ws(
     ws.on_upgrade(move |socket| drive_ws(socket, hub))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WsPingAction {
+    NotPing,
+    Consumed,
+    Reply(String),
+}
+
+fn try_handle_ws_ping(text: &str) -> WsPingAction {
+    if !text.contains("rgr/ping") {
+        return WsPingAction::NotPing;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return WsPingAction::NotPing;
+    };
+    let Some(obj) = val.as_object() else {
+        return WsPingAction::NotPing;
+    };
+    if obj.get("method").and_then(serde_json::Value::as_str) != Some("rgr/ping") {
+        return WsPingAction::NotPing;
+    }
+    match obj.get("id") {
+        Some(id) => WsPingAction::Reply(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "ok": true }
+            })
+            .to_string(),
+        ),
+        None => WsPingAction::Consumed,
+    }
+}
+
+async fn send_ws_frame(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    msg: Message,
+) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn close_ws_sink(ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>) {
+    let _ = tokio::time::timeout(WS_SEND_TIMEOUT, ws_tx.close()).await;
+}
+
 async fn drive_ws(socket: WebSocket, hub: AcpHub) {
     let mut client = hub.attach();
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+    let mut last_inbound = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
             outbound = client.next_outbound() => {
                 let Some(line) = outbound else {
-                    let _ = ws_tx.close().await;
+                    close_ws_sink(&mut ws_tx).await;
                     break;
                 };
-                if ws_tx.send(Message::Text(line.into())).await.is_err() {
+                if !send_ws_frame(&mut ws_tx, Message::Text(line.into())).await {
                     break;
                 }
             }
             inbound = ws_rx.next() => {
                 match inbound {
                     Some(Ok(Message::Text(text))) => {
+                        last_inbound = tokio::time::Instant::now();
+                        match try_handle_ws_ping(&text) {
+                            WsPingAction::Reply(reply) => {
+                                if !send_ws_frame(&mut ws_tx, Message::Text(reply.into())).await {
+                                    break;
+                                }
+                                continue;
+                            }
+                            WsPingAction::Consumed => continue,
+                            WsPingAction::NotPing => {}
+                        }
                         if client.forward_inbound(&text).is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        if ws_tx.send(Message::Pong(payload)).await.is_err() {
+                        last_inbound = tokio::time::Instant::now();
+                        if !send_ws_frame(&mut ws_tx, Message::Pong(payload)).await {
                             break;
                         }
                     }
+                    Some(Ok(Message::Pong(_) | Message::Binary(_))) => {
+                        last_inbound = tokio::time::Instant::now();
+                    }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    Some(Ok(_)) => {}
+                }
+            }
+            _ = ping_interval.tick() => {
+                if last_inbound.elapsed() > WS_IDLE_TIMEOUT {
+                    close_ws_sink(&mut ws_tx).await;
+                    break;
+                }
+                if !send_ws_frame(&mut ws_tx, Message::Ping(Bytes::new())).await {
+                    break;
                 }
             }
         }
@@ -752,6 +835,7 @@ fn unauthorized_page() -> Response {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>RgR — Authentication Required</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: grid; place-items: center; min-height: 100dvh; margin: 0; background: #151517; color: #f9fafb; }
     main { max-width: 420px; padding: 28px; border-radius: 16px; background: #1b1b1c; border: 1px solid rgba(255,255,255,0.12); }
@@ -877,6 +961,7 @@ fn oauth_result_page(status: StatusCode, title: &str, message_html: &str) -> Res
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>RgR — {safe_title}</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: grid; place-items: center; min-height: 100dvh; margin: 0; background: #151517; color: #f9fafb; }}
     main {{ max-width: 440px; padding: 28px; border-radius: 16px; background: #1b1b1c; border: 1px solid rgba(255,255,255,0.12); }}
@@ -899,4 +984,30 @@ fn oauth_result_page(status: StatusCode, title: &str, message_html: &str) -> Res
         HeaderValue::from_static("no-referrer"),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WsPingAction, try_handle_ws_ping};
+
+    #[test]
+    fn ws_ping_fast_path_handles_requests_and_ignores_normal_rpc() {
+        let WsPingAction::Reply(reply) =
+            try_handle_ws_ping(r#"{"jsonrpc":"2.0","id":42,"method":"rgr/ping","params":{}}"#)
+        else {
+            panic!("should produce JSON-RPC response");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&reply).expect("valid json");
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["result"]["ok"], true);
+
+        assert_eq!(
+            try_handle_ws_ping(r#"{"jsonrpc":"2.0","method":"rgr/ping"}"#),
+            WsPingAction::Consumed
+        );
+        assert_eq!(
+            try_handle_ws_ping(r#"{"jsonrpc":"2.0","id":1,"method":"rgr/status","params":{}}"#),
+            WsPingAction::NotPing
+        );
+    }
 }

@@ -25,6 +25,7 @@ pub(crate) enum OverlayLookup {
 }
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
+const FAVICON_SVG: &str = include_str!("../assets/favicon.svg");
 const TOKENS_CSS: &str = include_str!("../assets/tokens.css");
 const LAYOUT_CSS: &str = include_str!("../assets/layout.css");
 const COMPONENTS_CSS: &str = include_str!("../assets/components.css");
@@ -45,6 +46,10 @@ pub(crate) fn embedded_asset(rel_path: &str) -> Option<EmbeddedAsset> {
         "" | "index.html" => Some(EmbeddedAsset {
             content_type: "text/html; charset=utf-8",
             body: INDEX_HTML,
+        }),
+        "favicon.svg" | "assets/favicon.svg" => Some(EmbeddedAsset {
+            content_type: "image/svg+xml",
+            body: FAVICON_SVG,
         }),
         "assets/tokens.css" => Some(EmbeddedAsset {
             content_type: "text/css; charset=utf-8",
@@ -232,6 +237,7 @@ pub(crate) fn mime_for_path(path: &Path) -> &'static str {
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("json") => "application/json; charset=utf-8",
         Some("svg") => "image/svg+xml",
+        Some("ico") => "image/x-icon",
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",

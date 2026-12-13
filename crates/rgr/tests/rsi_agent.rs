@@ -3231,6 +3231,96 @@ fn verify_sglang_memory_budget_and_encrypted_secret_save(
     );
 }
 
+fn verify_composer_popover_actions(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid: &str,
+) {
+    // Direct thinking-level selection from Gemini-style composer popover (`model:set_effort`)
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 11, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid, "action": "model:set_effort",
+                "params": { "effort": "low" }
+            }
+        }),
+    );
+    let (eff_resp, eff_notifs) = read_until_response(stdout, 11);
+    assert_eq!(eff_resp["result"]["result"]["effort"], "low");
+    let status_update = eff_notifs
+        .iter()
+        .find(|n| n["method"] == "rgr/status/update")
+        .expect("model:set_effort must push rgr/status/update");
+    assert_eq!(status_update["params"]["reasoningEffort"], "low");
+    assert!(
+        status_update["params"]["models"]
+            .as_array()
+            .is_some_and(|arr| arr.len() >= 3),
+        "rgr/status/update must expose live models list for composer popover: {status_update}"
+    );
+
+    // Silent model selection from composer popover (`model:select` with `silent: true`) must NOT open Inspector
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 12, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid, "action": "model:select",
+                "params": { "key": "deepseek/deepseek-flash", "silent": true }
+            }
+        }),
+    );
+    let (sel_resp, sel_notifs) = read_until_response(stdout, 12);
+    assert_eq!(
+        sel_resp["result"]["result"]["active"],
+        "deepseek/deepseek-flash"
+    );
+    assert!(
+        !sel_notifs.iter().any(|n| n["method"] == "rgr/ui/inspector"),
+        "silent model:select must not pop open the Inspector drawer: {sel_notifs:?}"
+    );
+    let sel_status = sel_notifs
+        .iter()
+        .find(|n| n["method"] == "rgr/status/update")
+        .expect("silent model:select must push rgr/status/update");
+    assert_eq!(
+        sel_status["params"]["activeModelKey"],
+        "deepseek/deepseek-flash"
+    );
+
+    // Verify `session/prompt` broadcasts `turn_end` and `rgr/session/replay` exposes `busy: false`.
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 13, "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "/eval puts 'turn_end_check'" }]
+            }
+        }),
+    );
+    let (_turn_resp, turn_notifs) = read_until_response(stdout, 13);
+    assert!(
+        turn_notifs.iter().any(|n| {
+            n["method"] == "session/update"
+                && n.pointer("/params/update/sessionUpdate") == Some(&json!("turn_end"))
+        }),
+        "session/prompt must broadcast session/update turn_end: {turn_notifs:?}"
+    );
+
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 14, "method": "rgr/session/replay",
+            "params": { "sessionId": sid, "afterSeq": 0 }
+        }),
+    );
+    let (replay_resp, _) = read_until_response(stdout, 14);
+    assert_eq!(replay_resp["result"]["busy"], false);
+}
+
 #[test]
 fn sglang_multi_provider_toml_probe_keyless_responses_and_ui_save() {
     let (addr, server_handle) = spawn_mock_sglang_responses_server();
@@ -3308,6 +3398,7 @@ fn sglang_multi_provider_toml_probe_keyless_responses_and_ui_save() {
         &sid,
         &global_dir,
     );
+    verify_composer_popover_actions(&mut stdin, &mut stdout, &sid);
 
     drop(stdin);
     assert!(child.wait().expect("wait child").success());

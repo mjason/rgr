@@ -45,6 +45,16 @@ module Rgr
         @ui.on_action("model:edit_provider") { |params, sid| handle_ui_model_edit_provider(params, sid) }
         @ui.on_action("model:save_provider") { |params, sid| handle_ui_model_save_provider(params, sid) }
         @ui.on_action("model:delete_provider") { |params, sid| handle_ui_model_delete_provider(params, sid) }
+        @ui.on_action("model:set_effort") do |params, sid|
+          level = (params["effort"] || params["level"]).to_s
+          eff = @config.set_effort!(level)
+          @agent.notify("rgr/status/update", build_status_hash(current_session(sid)))
+          @ui.toast("Thinking: #{eff}", level: :info)
+          { effort: eff }
+        rescue ArgumentError => e
+          @ui.toast(e.message, level: :err)
+          { error: e.message }
+        end
         @ui.on_action("model:cycle_effort") do |_params, sid|
           eff = @config.cycle_effort!
           @agent.notify("rgr/status/update", build_status_hash(current_session(sid)))
@@ -581,74 +591,18 @@ module Rgr
               badge_tone: @config.configured? ? :ok : :warn,
               compact: true
             ) do
+              caps_list = [
+                @config.vision? ? "vision" : nil,
+                @config.supports_thinking? ? "thinking (#{@config.effective_effort})" : nil,
+                @config.files_api? ? "files_api" : nil
+              ].compact
               kv_list(
                 "Active" => @config.model_alias ? "#{@config.model_alias} (#{@config.active_model_key})" : @config.active_model_key,
                 "Endpoint" => "#{@config.base_url}/responses",
                 "Context / Max" => "#{@config.context_window} / #{@config.max_tokens} tok",
-                "Capabilities" => [
-                  @config.vision? ? "vision" : nil,
-                  @config.supports_thinking? ? "thinking (#{@config.effective_effort})" : nil,
-                  @config.files_api? ? "files_api" : nil
-                ].compact.join(", "),
+                "Capabilities" => caps_list.empty? ? "text" : caps_list.join(", "),
                 "Auth" => auth_label
               )
-            end
-
-            card(title: "Configured Models", badge: models.length.to_s, compact: true) do
-              stack(gap: :sm) do
-                @config.providers.keys.sort.each do |pid|
-                  prov = @config.providers[pid]
-                  p_models = models.select { |m| m["provider"] == pid }
-                  next if p_models.empty?
-
-                  row(justify: :between) do
-                    row(gap: :xs) do
-                      text(pid, mono: true)
-                      badge(prov["source"].to_s, tone: :neutral)
-                    end
-                    row(gap: :xs) do
-                      btn("Edit", action: "model:edit_provider", params: { id: pid }, variant: :ghost, size: :xs)
-                      if prov["source"] != "builtin"
-                        btn(
-                          "Delete",
-                          action: "model:delete_provider",
-                          params: { id: pid, scope: prov["source"] },
-                          variant: :ghost,
-                          size: :xs
-                        )
-                      end
-                    end
-                  end
-                  text(prov["base_url"].to_s, muted: true, mono: true)
-
-                  p_models.each do |m|
-                    row(justify: :between) do
-                      stack(gap: :xs) do
-                        label = m["alias"].to_s.empty? ? m["id"].to_s : "#{m['alias']} (#{m['id']})"
-                        text(label, mono: true)
-                        caps = []
-                        caps << "ctx #{m['context_window']}"
-                        caps << "max #{m['max_tokens']}"
-                        caps << "vision" if m["vision"]
-                        caps << "thinking" if m["thinking"]
-                        text(caps.join(" · "), muted: true)
-                      end
-                      if m["active"]
-                        badge("Active", tone: :ok)
-                      else
-                        btn(
-                          "Use",
-                          action: "model:select",
-                          params: { key: m["key"] },
-                          variant: :primary,
-                          size: :xs
-                        )
-                      end
-                    end
-                  end
-                  divider
-                end
-              end
             end
 
             card(title: "Add / Edit Provider", subtitle: "Saved to config.toml (API keys encrypted in Secrets)") do
@@ -777,6 +731,63 @@ module Rgr
                 end
               end
             end
+
+            card(title: "Configured Models", badge: models.length.to_s, compact: true) do
+              stack(gap: :sm) do
+                @config.providers.keys.sort.each do |pid|
+                  prov = @config.providers[pid]
+                  p_models = models.select { |m| m["provider"] == pid }
+                  next if p_models.empty?
+
+                  row(justify: :between) do
+                    row(gap: :xs) do
+                      text(pid, mono: true)
+                      badge(prov["source"].to_s, tone: :neutral)
+                    end
+                    row(gap: :xs) do
+                      btn("Edit", action: "model:edit_provider", params: { id: pid }, variant: :ghost, size: :xs)
+                      if prov["source"] != "builtin"
+                        btn(
+                          "Delete",
+                          action: "model:delete_provider",
+                          params: { id: pid, scope: prov["source"] },
+                          variant: :ghost,
+                          size: :xs
+                        )
+                      end
+                    end
+                  end
+                  text(prov["base_url"].to_s, muted: true, mono: true)
+
+                  p_models.each do |m|
+                    row(justify: :between) do
+                      stack(gap: :xs) do
+                        label = m["alias"].to_s.empty? ? m["id"].to_s : "#{m['alias']} (#{m['id']})"
+                        text(label, mono: true)
+                        caps = []
+                        caps << "ctx #{m['context_window']}"
+                        caps << "max #{m['max_tokens']}"
+                        caps << "vision" if m["vision"]
+                        caps << "thinking" if m["thinking"]
+                        text(caps.join(" · "), muted: true)
+                      end
+                      if m["active"]
+                        badge("Active", tone: :ok)
+                      else
+                        btn(
+                          "Use",
+                          action: "model:select",
+                          params: { key: m["key"] },
+                          variant: :primary,
+                          size: :xs
+                        )
+                      end
+                    end
+                  end
+                  divider
+                end
+              end
+            end
           end
         end
         "ok"
@@ -806,9 +817,9 @@ module Rgr
         sess = current_session(sid)
         @agent.notify("rgr/status/update", build_status_hash(sess))
         refresh_workspace_slot(sess, notify: true)
-        render_models_inspector(sid)
-        @ui.toast("Switched model to #{selected}", level: :ok)
-        { active: selected }
+        render_models_inspector(sid) unless params["silent"] == true || params["silent"].to_s == "true"
+        @ui.toast("Switched model to #{@config.display_name}", level: :ok)
+        { active: selected, display: @config.display_name }
       rescue StandardError => e
         @ui.toast("Switch model failed: #{e.message}", level: :err)
         { error: e.message }

@@ -32,6 +32,10 @@ module Rgr
         defined?(Rgr::Store) && Rgr::Store.open?
       end
 
+      def busy?
+        !!@turn_busy
+      end
+
       # Acquire exclusive turn access on this session in FIFO order (Fiber-cooperative & cancel-safe).
       def with_turn_lock(cancel = nil)
         if @turn_busy

@@ -609,15 +609,22 @@ module Rgr
                 end
 
               sess.record_event("turn_end", stopReason: stop_reason, usage: sess.last_usage)
+              @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: stop_reason })
               refresh_workspace_slot(sess)
-              @agent.notify("rgr/status/update", build_status_hash(sess))
+              @agent.notify("rgr/status/update", build_status_hash(sess, busy: false))
               @agent.notify("rgr/sessions/updated", {})
               trigger_deferred_reboot_if_pending
             end
           rescue Rgr::Loop::CancelledError
             # Cancelled cleanly by user Stop button.
+            sess.record_event("turn_end", stopReason: "cancelled", usage: sess.last_usage)
+            @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: "cancelled" })
+            @agent.notify("rgr/status/update", build_status_hash(sess, busy: false))
           rescue StandardError, ScriptError => e
             Rgr.log("trigger_turn (#{source}) failed: #{e.class}: #{e.message}")
+            sess.record_event("turn_end", stopReason: "error", usage: sess.last_usage)
+            @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: "error" })
+            @agent.notify("rgr/status/update", build_status_hash(sess, busy: false))
             publish("turn:error", { session_id: sid, source: source, error: "#{e.class}: #{e.message}" }, source: "Rgr::Agent::Base")
           ensure
             list = @bg_cancels[sid]
@@ -651,12 +658,13 @@ module Rgr
         @sessions.values.max_by { |s| s.updated_at.to_s }
       end
 
-      def build_status_hash(session = nil)
+      def build_status_hash(session = nil, busy: nil)
         sess = session || current_session
         msgs = sess ? sess.messages : []
         usage = sess ? sess.last_usage : nil
         mem = @memory.status(msgs, last_usage: usage)
         env = ShellEnv.snapshot(sess ? sess.cwd : Dir.pwd)
+        is_busy = busy.nil? ? (sess ? sess.busy? : false) : !!busy
         {
           "model" => @config.model,
           "modelAlias" => @config.model_alias,
@@ -664,6 +672,7 @@ module Rgr
           "provider" => @config.provider,
           "activeModelKey" => @config.active_model_key,
           "baseUrl" => @config.base_url,
+          "models" => @config.available_models,
           "thinking" => @config.thinking || "enabled",
           "supportsThinking" => @config.supports_thinking?,
           "vision" => @config.vision?,
@@ -671,6 +680,7 @@ module Rgr
           "reasoningEffort" => @config.effective_effort,
           "bootCount" => Rgr::Host.boot_count,
           "configured" => @config.configured?,
+          "busy" => is_busy,
           "cwd" => sess ? sess.cwd : Dir.pwd,
           "promptTokens" => mem[:last_prompt_tokens] || 0,
           "estimatedTokens" => mem[:estimated_tokens],
@@ -2256,6 +2266,7 @@ module Rgr
             refresh_workspace_slot(sess, notify: false)
             {
               sessionId: sess.id,
+              busy: sess.busy?,
               events: sess.replay_since(after_seq),
               slots: @ui.snapshot,
               apps: apps_manifest(sess),
@@ -2314,15 +2325,24 @@ module Rgr
                   end
 
                 session.record_event("turn_end", stopReason: reason, usage: session.last_usage)
+                @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: reason })
                 refresh_workspace_slot(session)
-                @agent.notify("rgr/status/update", build_status_hash(session))
+                @agent.notify("rgr/status/update", build_status_hash(session, busy: false))
                 @agent.notify("rgr/sessions/updated", {})
 
                 trigger_deferred_reboot_if_pending
                 reason
               end
             rescue Rgr::Loop::CancelledError
+              session.record_event("turn_end", stopReason: "cancelled", usage: session.last_usage)
+              @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: "cancelled" })
+              @agent.notify("rgr/status/update", build_status_hash(session, busy: false))
               "cancelled"
+            rescue StandardError, ScriptError => e
+              session.record_event("turn_end", stopReason: "error", usage: session.last_usage)
+              @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: "error" })
+              @agent.notify("rgr/status/update", build_status_hash(session, busy: false))
+              raise e
             end
 
           { stopReason: stop_reason }

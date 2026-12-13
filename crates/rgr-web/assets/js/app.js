@@ -100,6 +100,11 @@ class RgrApp extends RgrElement {
     this._currentAssistantMsg = null;
     this._autoScroll = true;
     this._lastSeq = 0;
+    this._loadingSession = false;
+    this._loadGen = 0;
+    this._promptGen = 0;
+    this._lagResyncTimer = 0;
+    this._unsentPrompt = null;
   }
 
   mount() {
@@ -169,7 +174,17 @@ class RgrApp extends RgrElement {
     const headerBranchEl = h("span", { class: "rgr-header-branch", hidden: true }, "");
     const connDotEl = h("span", { class: "rgr-conn-dot", "data-state": "connecting" });
     const connLabelEl = h("span", { class: "rgr-conn-label" }, "Connecting");
-    const connPill = h("span", { class: "rgr-conn-pill" }, connDotEl, connLabelEl);
+    const connPill = h(
+      "button",
+      {
+        type: "button",
+        class: "rgr-conn-pill",
+        title: "Connection status — click to verify or reconnect",
+        onClick: () => acp.reconnectNow(),
+      },
+      connDotEl,
+      connLabelEl,
+    );
     const headerSlotsEl = h("div", { class: "rgr-header-slots" });
 
     // Quick 1-click Workbench / Mini-Apps triggers in Header (useful when sidebar is collapsed)
@@ -620,7 +635,7 @@ class RgrApp extends RgrElement {
 
     this.watch(() => {
       const st = store.status.value;
-      heroModelSpan.textContent = st.model || "deepseek-flash";
+      heroModelSpan.textContent = st.modelDisplay || st.model || "deepseek-flash";
       heroRuntimeSpan.textContent = `mruby 4.1.1 · boot #${st.bootCount || 1}`;
       heroBranchSpan.textContent = st.gitBranch ? `git:${st.gitBranch}` : "local";
       if (st.gitBranch) {
@@ -826,8 +841,21 @@ class RgrApp extends RgrElement {
     initUiBridge((text) => this.sendPrompt(text));
 
     acp.on("session/update", (params) => {
+      if (this._unsentPrompt && params.sessionId === this._unsentPrompt.sid) {
+        this._unsentPrompt = null;
+      }
+      if (this._loadingSession) return;
       if (params.sessionId && params.sessionId !== store.activeSessionId.peek()) return;
       this.applyUpdate(params.update || {});
+    });
+
+    acp.on("rgr/ws/lagged", () => {
+      if (this._lagResyncTimer) return;
+      this._lagResyncTimer = window.setTimeout(() => {
+        this._lagResyncTimer = 0;
+        const sid = store.activeSessionId.peek();
+        if (sid) void this.loadSession(sid);
+      }, 200);
     });
 
     acp.on("rgr/status/update", (st) => {
@@ -1026,16 +1054,21 @@ class RgrApp extends RgrElement {
   }
 
   async loadSession(sessionId) {
+    const gen = ++this._loadGen;
     store.activeSessionId.value = sessionId;
     try {
       localStorage.setItem("rgr-active-session", sessionId);
     } catch (_) {}
-    this._currentAssistantMsg = null;
-    this._transcript.replaceChildren();
-    this._lastSeq = 0;
+    this._loadingSession = true;
 
     try {
       const res = await acp.call("rgr/session/replay", { sessionId, afterSeq: 0 });
+      if (gen !== this._loadGen) return;
+
+      this._currentAssistantMsg = null;
+      this._transcript.replaceChildren();
+      this._lastSeq = 0;
+
       if (res?.slots) applySlotSnapshot(res.slots);
       if (res?.apps) applyAppsManifest(res.apps);
       if (res?.status) store.status.value = { ...store.status.peek(), ...res.status };
@@ -1044,10 +1077,46 @@ class RgrApp extends RgrElement {
       for (const ev of events) {
         this.replayEvent(ev);
       }
+
+      if (res?.busy) {
+        if (this._unsentPrompt?.sid === sessionId) {
+          this._unsentPrompt = null;
+        }
+        store.streaming.value = true;
+        if (this._currentAssistantMsg) {
+          this._currentAssistantMsg._isReplay = false;
+        } else {
+          this.ensureAssistantMessage().setPending("Resuming live turn…");
+        }
+      } else {
+        this.finalizeCurrentAssistant(true);
+        store.streaming.value = false;
+        if (this._unsentPrompt?.sid === sessionId) {
+          const lost = this._unsentPrompt;
+          this._unsentPrompt = null;
+          let lastUserText = null;
+          for (let i = events.length - 1; i >= 0; i -= 1) {
+            if (events[i]?.type === "user_message") {
+              lastUserText = String(events[i].text || "").trim();
+              break;
+            }
+          }
+          if (lost.text && lastUserText !== lost.text) {
+            this._composer?.setDraft(lost.text);
+            showToast("Connection dropped before message was sent — restored to input", "warn", 4500);
+          }
+        }
+      }
+
       store.hasMessages.value = this._transcript.children.length > 0;
       this.scrollToBottom();
     } catch (err) {
+      if (gen !== this._loadGen) return;
       showToast(err?.message || "Failed to load session", "danger");
+    } finally {
+      if (gen === this._loadGen) {
+        this._loadingSession = false;
+      }
     }
   }
 
@@ -1104,12 +1173,15 @@ class RgrApp extends RgrElement {
   applyUpdate(update) {
     switch (update.sessionUpdate) {
       case "agent_thought_chunk":
+        if (!store.streaming.peek()) store.streaming.value = true;
         this.ensureAssistantMessage().appendThought(update.content?.text || "");
         break;
       case "agent_message_chunk":
+        if (!store.streaming.peek()) store.streaming.value = true;
         this.ensureAssistantMessage().appendText(update.content?.text || "");
         break;
       case "tool_call":
+        if (!store.streaming.peek()) store.streaming.value = true;
         this.ensureAssistantMessage().upsertToolCall({
           toolCallId: update.toolCallId,
           title: update.title,
@@ -1119,6 +1191,7 @@ class RgrApp extends RgrElement {
         });
         break;
       case "tool_call_update":
+        if (!store.streaming.peek()) store.streaming.value = true;
         this.ensureAssistantMessage().upsertToolCall({
           toolCallId: update.toolCallId,
           status: update.status,
@@ -1130,6 +1203,12 @@ class RgrApp extends RgrElement {
         break;
       case "compaction":
         this.ensureAssistantMessage().appendCompaction(update.summary || "Context compacted");
+        break;
+      case "turn_end":
+        this.finalizeCurrentAssistant();
+        store.streaming.value = false;
+        void this.refreshStatus();
+        void this.refreshSessions();
         break;
       default:
         break;
@@ -1196,6 +1275,9 @@ class RgrApp extends RgrElement {
       });
     }
 
+    const promptGen = ++this._promptGen;
+    let disconnectedMidTurn = false;
+    this._unsentPrompt = trimmed ? { sid, text: trimmed } : null;
     store.streaming.value = true;
     this.ensureAssistantMessage().setPending(
       atts.length > 0 ? "Preparing attachments & thinking…" : "Thinking…",
@@ -1206,13 +1288,33 @@ class RgrApp extends RgrElement {
         sessionId: sid,
         prompt: promptBlocks,
       });
+      if (this._unsentPrompt?.sid === sid) {
+        this._unsentPrompt = null;
+      }
     } catch (err) {
-      this.ensureAssistantMessage().appendText(`\n\n**[Error]** ${err?.message || String(err)}`);
+      const isSameSession = store.activeSessionId.peek() === sid;
+      if (err?.code === "WS_DISCONNECTED") {
+        disconnectedMidTurn = true;
+        if (isSameSession) {
+          this.ensureAssistantMessage().setPending("Connection lost — reconnecting to live turn…");
+          showToast("Connection interrupted — reconnecting…", "warn", 3000);
+        }
+      } else {
+        if (this._unsentPrompt?.sid === sid) {
+          this._unsentPrompt = null;
+        }
+        if (isSameSession) {
+          this.ensureAssistantMessage().appendText(`\n\n**[Error]** ${err?.message || String(err)}`);
+        }
+      }
     } finally {
-      this.finalizeCurrentAssistant();
-      store.streaming.value = false;
-      await this.refreshStatus();
-      await this.refreshSessions();
+      const isSameSession = store.activeSessionId.peek() === sid;
+      if (!disconnectedMidTurn && promptGen === this._promptGen && isSameSession) {
+        this.finalizeCurrentAssistant();
+        store.streaming.value = false;
+        await this.refreshStatus();
+        await this.refreshSessions();
+      }
     }
   }
 }
