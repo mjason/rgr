@@ -636,7 +636,8 @@ class RgrApp extends RgrElement {
     this.watch(() => {
       const st = store.status.value;
       heroModelSpan.textContent = st.modelDisplay || st.model || "deepseek-flash";
-      heroRuntimeSpan.textContent = `mruby 4.1.1 · boot #${st.bootCount || 1}`;
+      const verPrefix = st.version ? `v${st.version} · ` : "";
+      heroRuntimeSpan.textContent = `${verPrefix}mruby 4.1.1 · boot #${st.bootCount || 1}`;
       heroBranchSpan.textContent = st.gitBranch ? `git:${st.gitBranch}` : "local";
       if (st.gitBranch) {
         headerBranchEl.textContent = st.gitBranch;

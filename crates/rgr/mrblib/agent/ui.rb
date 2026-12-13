@@ -115,7 +115,7 @@ module Rgr
               kv_list(
                 "Model" => st["modelDisplay"] || st["model"],
                 "Cache" => cache_hit > 0 ? "#{cache_hit} tok" : "0",
-                "Boot" => "##{st['bootCount']}"
+                "Version" => "v#{st['version']} · ##{st['bootCount']}"
               )
             end
           end

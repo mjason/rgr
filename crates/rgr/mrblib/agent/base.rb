@@ -679,6 +679,7 @@ module Rgr
           "filesApi" => @config.files_api?,
           "reasoningEffort" => @config.effective_effort,
           "bootCount" => Rgr::Host.boot_count,
+          "version" => Rgr::VERSION,
           "configured" => @config.configured?,
           "busy" => is_busy,
           "cwd" => sess ? sess.cwd : Dir.pwd,
