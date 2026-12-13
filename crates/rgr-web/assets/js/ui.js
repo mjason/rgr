@@ -258,13 +258,13 @@ export function initUiBridge(sendPromptFn) {
     const form = ev.target?.closest?.("form[data-rgr-action]");
     if (!form) return;
     ev.preventDefault();
-    const action = form.getAttribute("data-rgr-action");
+    const submitter = ev.submitter || form.querySelector('button[type="submit"], input[type="submit"]');
+    const action = submitter?.getAttribute?.("data-rgr-action") || form.getAttribute("data-rgr-action");
     const data = {};
     for (const [k, v] of new FormData(form).entries()) {
       data[k] = typeof v === "string" ? v : v.name;
     }
-    const submitBtn = form.querySelector('button[type="submit"], input[type="submit"]');
-    dispatchRubyAction(action, data, submitBtn);
+    dispatchRubyAction(action, data, submitter);
   });
 
   // Global escape hatch for optional `.rgr/web/plugins/*.js` modules

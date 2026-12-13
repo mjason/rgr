@@ -67,12 +67,38 @@ fn read_http_request(stream: &mut impl Read) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn mock_responses_turn0_sse() -> String {
+    let eval_code = "FileUtils.mkdir_p(File.join(rgr_dir, 'lib')); \
+                     File.write(File.join(rgr_dir, 'lib', 'greet.rb'), 'GREET = :hello'); \
+                     Digest::SHA256.hexdigest('rgr-rsi')[0, 12]";
+    let args_json = serde_json::to_string(&json!({ "code": eval_code })).unwrap();
+    let (part1, part2) = args_json.split_at(args_json.len() / 2);
+
+    let r1 = json!({ "type": "response.reasoning_text.delta", "delta": "thinking..." });
+    let added = json!({
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": { "type": "function_call", "id": "fc_eval_1", "call_id": "call_eval_1", "name": "code_eval", "arguments": "" }
+    });
+    let d1 = json!({ "type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_eval_1", "delta": part1 });
+    let d2 = json!({ "type": "response.function_call_arguments.delta", "output_index": 0, "item_id": "fc_eval_1", "delta": part2 });
+    let done = json!({ "type": "response.completed", "response": { "status": "completed", "output": [] } });
+    format!(
+        "event: response.reasoning_text.delta\ndata: {r1}\n\n\
+         event: response.output_item.added\ndata: {added}\n\n\
+         event: response.function_call_arguments.delta\ndata: {d1}\n\n\
+         event: response.function_call_arguments.delta\ndata: {d2}\n\n\
+         event: response.completed\ndata: {done}\n\n"
+    )
+}
+
 fn build_mock_http_response(turn: usize, req: &str) -> String {
     if turn == 2 {
         assert!(
-            req.contains("\"stream\":false")
-                && req.contains("\"thinking\":{\"type\":\"disabled\"}")
-                && req.contains("\"response_format\":{\"type\":\"json_object\"}")
+            req.starts_with("POST /v1/responses ")
+                && req.contains("\"stream\":false")
+                && req.contains("\"reasoning\":{\"effort\":\"none\"}")
+                && req.contains("\"format\":{\"type\":\"json_object\"}")
                 && req.contains("Memory Compactor"),
             "compaction request unexpected:\n{req}"
         );
@@ -82,13 +108,10 @@ fn build_mock_http_response(turn: usize, req: &str) -> String {
             "long_term_memory": "# Long-Term Memory\n- Project uses `.rgr/lib/greet.rb` helper.\n- User prefers DeepSeek V4 with RSI memory compaction."
         });
         let body = json!({
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": compact_payload.to_string()
-                }
-            }]
+            "id": "resp_compact_1",
+            "object": "response",
+            "status": "completed",
+            "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": compact_payload.to_string() }] }]
         })
         .to_string();
         return format!(
@@ -100,56 +123,39 @@ fn build_mock_http_response(turn: usize, req: &str) -> String {
 
     let sse_body = if turn == 0 {
         assert!(
-            req.contains("\"model\":\"deepseek-flash\"")
-                && req.contains("\"thinking\":{\"type\":\"enabled\"}")
-                && req.contains("\"reasoning_effort\":\"high\"")
+            req.starts_with("POST /v1/responses ")
+                && req.contains("\"model\":\"deepseek-flash\"")
+                && req.contains("\"reasoning\":{\"effort\":\"high\"}")
                 && req.contains("## Shell Environment"),
-            "first request missing DeepSeek V4 thinking params or Shell Environment:\n{req}"
+            "first request missing Responses API reasoning params or Shell Environment:\n{req}"
         );
-        let eval_code = "FileUtils.mkdir_p(File.join(rgr_dir, 'lib')); \
-                         File.write(File.join(rgr_dir, 'lib', 'greet.rb'), 'GREET = :hello'); \
-                         Digest::SHA256.hexdigest('rgr-rsi')[0, 12]";
-        let args_json = serde_json::to_string(&json!({ "code": eval_code })).unwrap();
-        let (part1, part2) = args_json.split_at(args_json.len() / 2);
-
-        let c1 = json!({
-            "choices": [{
-                "index": 0,
-                "delta": {
-                    "role": "assistant",
-                    "reasoning_content": "thinking...",
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": "call_eval_1",
-                        "type": "function",
-                        "function": { "name": "code_eval", "arguments": part1 }
-                    }]
-                }
-            }]
-        });
-        let c2 = json!({
-            "choices": [{
-                "index": 0,
-                "delta": {
-                    "tool_calls": [{
-                        "index": 0,
-                        "function": { "arguments": part2 }
-                    }]
-                }
-            }]
-        });
-        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+        mock_responses_turn0_sse()
     } else {
         assert!(
-            req.contains("call_eval_1") && req.contains("tool") && req.contains("thinking..."),
-            "second request missing tool result or reasoning_content:\n{req}"
+            req.starts_with("POST /v1/responses ")
+                && req.contains("call_eval_1")
+                && req.contains("function_call_output"),
+            "second request missing function_call_output:\n{req}"
         );
-        let c1 = json!({ "choices": [{ "index": 0, "delta": { "content": "RSI " } }] });
-        let c2 = json!({
-            "choices": [{ "index": 0, "delta": { "content": "complete!" } }],
-            "usage": { "prompt_tokens": 1234, "completion_tokens": 20, "prompt_cache_hit_tokens": 1000 }
+        let t1 = json!({ "type": "response.output_text.delta", "delta": "RSI " });
+        let t2 = json!({ "type": "response.output_text.delta", "delta": "complete!" });
+        let done = json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "usage": {
+                    "input_tokens": 1234,
+                    "output_tokens": 20,
+                    "total_tokens": 1254,
+                    "input_tokens_details": { "cached_tokens": 1000 }
+                }
+            }
         });
-        format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+        format!(
+            "event: response.output_text.delta\ndata: {t1}\n\n\
+             event: response.output_text.delta\ndata: {t2}\n\n\
+             event: response.completed\ndata: {done}\n\n"
+        )
     };
 
     format!(
@@ -1673,10 +1679,7 @@ fn spawn_mock_overflow_deepseek() -> (String, thread::JoinHandle<()>) {
                         "long_term_memory": "# Long-Term Memory\n- Keep kline rules."
                     });
                     let body = json!({
-                        "choices": [{
-                            "index": 0,
-                            "message": { "role": "assistant", "content": payload.to_string() }
-                        }]
+                        "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": payload.to_string() }] }]
                     })
                     .to_string();
                     format!(
@@ -1686,12 +1689,7 @@ fn spawn_mock_overflow_deepseek() -> (String, thread::JoinHandle<()>) {
                     )
                 }
                 1 => {
-                    let body = json!({
-                        "error": {
-                            "message": "This model's maximum context length is 1000000 tokens."
-                        }
-                    })
-                    .to_string();
+                    let body = json!({ "error": { "message": "This model's maximum context length is 1000000 tokens." } }).to_string();
                     format!(
                         "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),
@@ -1710,10 +1708,7 @@ fn spawn_mock_overflow_deepseek() -> (String, thread::JoinHandle<()>) {
                         "long_term_memory": "# Long-Term Memory\n- Overflow recovered."
                     });
                     let body = json!({
-                        "choices": [{
-                            "index": 0,
-                            "message": { "role": "assistant", "content": payload.to_string() }
-                        }]
+                        "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": payload.to_string() }] }]
                     })
                     .to_string();
                     format!(
@@ -1727,15 +1722,18 @@ fn spawn_mock_overflow_deepseek() -> (String, thread::JoinHandle<()>) {
                         req.contains("Recovered summary after context overflow."),
                         "retried turn should include compacted summary:\n{req}"
                     );
-                    let chunk = json!({
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "role": "assistant", "content": "Recovered after overflow!" },
-                            "finish_reason": "stop"
-                        }],
-                        "usage": { "prompt_tokens": 1200, "completion_tokens": 10, "prompt_cache_hit_tokens": 0 }
+                    let delta = json!({
+                        "type": "response.output_text.delta",
+                        "delta": "Recovered after overflow!"
                     });
-                    let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                    let done = json!({
+                        "type": "response.completed",
+                        "response": {
+                            "status": "completed",
+                            "usage": { "input_tokens": 1200, "output_tokens": 10, "input_tokens_details": { "cached_tokens": 0 } }
+                        }
+                    });
+                    let sse = format!("data: {delta}\n\ndata: {done}\n\n");
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         sse.len(),
@@ -1956,7 +1954,7 @@ fn effort_command_config_cycle_and_agent_rbs_completeness() {
         has_config: rbs.include?("class Config"),
         has_memory: rbs.include?("class Memory"),
         has_session: rbs.include?("class Session"),
-        has_client: rbs.include?("class DeepSeekClient"),
+        has_client: rbs.include?("class ResponsesClient"),
         has_concern: rbs.include?("module Concern"),
         has_base: rbs.include?("class Base"),
         has_set_effort: rbs.include?("def set_effort!")
@@ -1980,7 +1978,7 @@ fn effort_command_config_cycle_and_agent_rbs_completeness() {
     assert_eq!(data["init_eff"], "high");
     assert_eq!(data["cycle"], json!(["low", "max", "off", "high"]));
     assert_eq!(data["low_pair"], json!(["enabled", "low", "low"]));
-    assert_eq!(data["off_pair"], json!(["disabled", null, "off"]));
+    assert_eq!(data["off_pair"], json!(["disabled", "none", "off"]));
     assert_eq!(data["def_pair"], json!([null, null, "high"]));
     assert_eq!(data["bad_raised"], true);
     assert_eq!(data["has_config"], true);
@@ -2036,7 +2034,7 @@ fn verify_effort_acp_commands(tmp: &std::path::Path) {
     );
     let status_low = prompt_text_output(&mut stdin, &mut stdout, 4, &sid, "/status");
     assert!(
-        status_low.contains("thinking: `enabled` | effort: `low`"),
+        status_low.contains("effort: `low`"),
         "unexpected /status after /effort low:\n{status_low}"
     );
 
@@ -2047,7 +2045,7 @@ fn verify_effort_acp_commands(tmp: &std::path::Path) {
     );
     let status_off = prompt_text_output(&mut stdin, &mut stdout, 6, &sid, "/status");
     assert!(
-        status_off.contains("thinking: `disabled` | effort: `default`"),
+        status_off.contains("effort: `off`"),
         "unexpected /status after /thinking off:\n{status_off}"
     );
 
@@ -2494,18 +2492,23 @@ fn spawn_mock_vision_deepseek() -> (std::net::SocketAddr, thread::JoinHandle<()>
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let req = read_http_request(&mut stream);
         assert!(
-            req.contains("\"type\":\"image_url\"")
+            req.starts_with("POST /v1/responses ")
+                && req.contains("\"type\":\"input_image\"")
                 && req.contains("data:image/png;base64,")
                 && req.contains("hello-from-attached-note")
                 && req.contains("shot.png")
                 && !req.contains("DEEPSEEK_API_KEY=test-key"),
             "multimodal request missing expected fields or leaked outside-uploads path:\n{req}"
         );
-        let chunk = json!({
-            "choices": [{ "index": 0, "delta": { "content": "Saw the PNG and note!" } }],
-            "usage": { "prompt_tokens": 1120, "completion_tokens": 8 }
+        let delta = json!({
+            "type": "response.output_text.delta",
+            "delta": "Saw the PNG and note!"
         });
-        let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        let done = json!({
+            "type": "response.completed",
+            "response": { "status": "completed", "usage": { "input_tokens": 1120, "output_tokens": 8 } }
+        });
+        let sse = format!("data: {delta}\n\ndata: {done}\n\n");
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             sse.len(),
@@ -2739,46 +2742,51 @@ fn spawn_mock_files_api_deepseek() -> (std::net::SocketAddr, thread::JoinHandle<
                 }
                 let body = json!({ "id": format!("file-api-{upload_seq}") }).to_string();
                 send_http_json(&mut stream, "200 OK", &body);
-            } else if req.starts_with("POST /v1/chat/completions ") {
+            } else if req.starts_with("POST /v1/responses ") {
                 chat_seq += 1;
                 if chat_seq == 1 {
                     assert!(
-                        req.contains("\"type\":\"file\"")
+                        req.contains("\"type\":\"input_file\"")
                             && req.contains("\"file_id\":\"file-api-1\""),
                         "first chat round missing uploaded PDF file_id:\n{req}"
                     );
-                    let tc_chunk = json!({
-                        "choices": [{
-                            "index": 0,
-                            "delta": {
-                                "tool_calls": [{
-                                    "index": 0,
-                                    "id": "call_img_1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "code_eval",
-                                        "arguments": "{\"code\":\"File.binwrite('snap.png', \\\"\\\\x89PNG\\\\r\\\\n\\\\x1a\\\\nfake-snap\\\"); a = inspect_image('snap.png'); b = inspect_image('snap.png'); [a['file_id'], b['file_id']]\"}"
-                                    }
-                                }]
-                            }
-                        }]
+                    let tc_done = json!({
+                        "type": "response.output_item.done",
+                        "output_index": 0,
+                        "item": {
+                            "type": "function_call",
+                            "id": "fc_img_1",
+                            "call_id": "call_img_1",
+                            "name": "code_eval",
+                            "arguments": "{\"code\":\"File.binwrite('snap.png', \\\"\\\\x89PNG\\\\r\\\\n\\\\x1a\\\\nfake-snap\\\"); a = inspect_image('snap.png'); b = inspect_image('snap.png'); [a['file_id'], b['file_id']]\"}"
+                        }
                     });
-                    let sse = format!("data: {tc_chunk}\n\ndata: [DONE]\n\n");
+                    let done = json!({
+                        "type": "response.completed",
+                        "response": { "status": "completed" }
+                    });
+                    let sse = format!("data: {tc_done}\n\ndata: {done}\n\n");
                     send_http_sse(&mut stream, &sse);
                 } else {
-                    let tool_pos = req.find("\"role\":\"tool\"").expect("tool role");
+                    let tool_pos = req
+                        .find("\"type\":\"function_call_output\"")
+                        .expect("function_call_output item");
                     let synth_pos = req
                         .find("Attached item(s) from tool result:")
                         .expect("synthetic user batch after tool");
                     assert!(
                         tool_pos < synth_pos && req.contains("\"file_id\":\"file-api-2\""),
-                        "second chat round must flush tool role before synthetic user file_id:\n{req}"
+                        "second chat round must flush function_call_output before synthetic user file_id:\n{req}"
                     );
-                    let fin_chunk = json!({
-                        "choices": [{ "index": 0, "delta": { "content": "Inspected PDF and screenshot via Files API!" } }],
-                        "usage": { "prompt_tokens": 500, "completion_tokens": 12 }
+                    let fin_delta = json!({
+                        "type": "response.output_text.delta",
+                        "delta": "Inspected PDF and screenshot via Files API!"
                     });
-                    let sse = format!("data: {fin_chunk}\n\ndata: [DONE]\n\n");
+                    let done = json!({
+                        "type": "response.completed",
+                        "response": { "status": "completed", "usage": { "input_tokens": 500, "output_tokens": 12 } }
+                    });
+                    let sse = format!("data: {fin_delta}\n\ndata: {done}\n\n");
                     send_http_sse(&mut stream, &sse);
                 }
             } else {
@@ -2889,18 +2897,22 @@ fn spawn_mock_404_files_api_server() -> (std::net::SocketAddr, thread::JoinHandl
             if req.starts_with("POST /v1/files ") {
                 files_hits += 1;
                 send_http_json(&mut stream, "404 Not Found", r#"{"error":"not supported"}"#);
-            } else if req.starts_with("POST /v1/chat/completions ") {
+            } else if req.starts_with("POST /v1/responses ") {
                 chat_hits += 1;
                 assert!(
-                    req.contains("\"type\":\"image_url\"")
+                    req.contains("\"type\":\"input_image\"")
                         && req.contains("data:image/png;base64,"),
-                    "expected automatic base64 image_url fallback after 404:\n{req}"
+                    "expected automatic base64 input_image fallback after 404:\n{req}"
                 );
-                let chunk = json!({
-                    "choices": [{ "index": 0, "delta": { "content": "Fallback vision succeeded!" } }],
-                    "usage": { "prompt_tokens": 200, "completion_tokens": 5 }
+                let delta = json!({
+                    "type": "response.output_text.delta",
+                    "delta": "Fallback vision succeeded!"
                 });
-                let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let done = json!({
+                    "type": "response.completed",
+                    "response": { "status": "completed", "usage": { "input_tokens": 200, "output_tokens": 5 } }
+                });
+                let sse = format!("data: {delta}\n\ndata: {done}\n\n");
                 send_http_sse(&mut stream, &sse);
             } else {
                 panic!("unexpected req:\n{req}");
@@ -3010,4 +3022,296 @@ fn files_api_404_auto_downgrades_and_chinese_utf8_preview_trims_cleanly() {
         .join()
         .expect("mock 404 files server finished");
     let _ = fs::remove_dir_all(&tmp);
+}
+
+fn spawn_mock_sglang_responses_server() -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock sglang server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = thread::spawn(move || {
+        let mut models_hits = 0usize;
+        let mut resp_hits = 0usize;
+        while resp_hits < 1 {
+            let (mut stream, _) = listener.accept().expect("accept sglang mock req");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let req = read_http_request(&mut stream);
+            if req.starts_with("GET /v1/models ") {
+                models_hits += 1;
+                let body = json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "demo-sglang-32b-instruct-fp8",
+                        "object": "model",
+                        "owned_by": "sglang",
+                        "max_model_len": 131_072
+                    }]
+                })
+                .to_string();
+                send_http_json(&mut stream, "200 OK", &body);
+            } else if req.starts_with("POST /v1/responses ") {
+                resp_hits += 1;
+                let lower_headers = req
+                    .split("\r\n\r\n")
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                assert!(
+                    !lower_headers.contains("authorization:"),
+                    "keyless SGLang provider must not send Authorization header:\n{req}"
+                );
+                assert!(
+                    req.contains("\"model\":\"demo-sglang-32b-instruct-fp8\"")
+                        && req.contains("\"max_output_tokens\":16384")
+                        && req.contains("\"store\":false"),
+                    "SGLang Responses request missing expected model/budget fields:\n{req}"
+                );
+                let r1 = json!({
+                    "type": "response.reasoning_text.delta",
+                    "delta": "sglang thinking..."
+                });
+                let t1 = json!({
+                    "type": "response.output_text.delta",
+                    "delta": "Hello from SGLang Responses API!"
+                });
+                let done = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "usage": {
+                            "input_tokens": 42,
+                            "output_tokens": 11,
+                            "total_tokens": 53,
+                            "input_tokens_details": { "cached_tokens": 16 },
+                            "output_tokens_details": { "reasoning_tokens": 4 }
+                        }
+                    }
+                });
+                let sse = format!(
+                    "event: response.reasoning_text.delta\ndata: {r1}\n\n\
+                     event: response.output_text.delta\ndata: {t1}\n\n\
+                     event: response.completed\ndata: {done}\n\n"
+                );
+                send_http_sse(&mut stream, &sse);
+            } else {
+                panic!("unexpected SGLang mock request:\n{req}");
+            }
+        }
+        assert_eq!(models_hits, 1, "expected 1 GET /v1/models discovery call");
+    });
+    (addr, handle)
+}
+
+fn run_sglang_ui_probe_and_save(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid: &str,
+    addr: std::net::SocketAddr,
+    global_dir: &std::path::Path,
+) {
+    // 1. Trigger Web UI `model:probe` with pasted `/v1/models` URL -> auto-normalizes & discovers model.
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid, "action": "model:probe",
+                "params": { "base_url": format!("http://{addr}/v1/models"), "provider_id": "", "api_key_env": "", "scope": "global" }
+            }
+        }),
+    );
+    let (probe_resp, _) = read_until_response(stdout, 3);
+    assert_eq!(probe_resp["result"]["result"]["count"], 1);
+    assert_eq!(
+        probe_resp["result"]["result"]["models"][0]["id"],
+        "demo-sglang-32b-instruct-fp8"
+    );
+    assert_eq!(
+        probe_resp["result"]["result"]["models"][0]["context_window"],
+        131_072
+    );
+
+    // 2. Trigger Web UI `model:save_provider` -> writes global config.toml & activates SGLang immediately.
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid, "action": "model:save_provider",
+                "params": {
+                    "provider_id": "sglang",
+                    "base_url": format!("http://{addr}/v1/models"),
+                    "api_key_env": "", "api_key_value": "",
+                    "model_ids": "demo-sglang-32b-instruct-fp8",
+                    "model_alias": "demo32b",
+                    "context_window": "131072", "max_tokens": "16384",
+                    "vision": "false", "thinking": "true", "files_api": "false",
+                    "scope": "global", "activate": "true"
+                }
+            }
+        }),
+    );
+    let (save_resp, _) = read_until_response(stdout, 4);
+    assert_eq!(
+        save_resp["result"]["result"]["active"],
+        "sglang/demo-sglang-32b-instruct-fp8"
+    );
+
+    let saved_toml = fs::read_to_string(global_dir.join("config.toml")).expect("read global toml");
+    assert!(
+        saved_toml.contains("active = \"sglang/demo-sglang-32b-instruct-fp8\"")
+            && saved_toml.contains("alias = \"demo32b\"")
+            && saved_toml.contains(&format!("base_url = \"http://{addr}/v1\""))
+            && saved_toml.contains("context_window = 131072"),
+        "unexpected global config.toml:\n{saved_toml}"
+    );
+}
+
+fn verify_sglang_memory_budget_and_encrypted_secret_save(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid: &str,
+    global_dir: &std::path::Path,
+) {
+    // Switching from 1M DeepSeek -> 128K SGLang must dynamically recompute Memory's
+    // reserve_tokens (15% of 131072 = 19660) and compact_threshold (111412), not stay at 150K!
+    let mem_out = prompt_text_output(
+        stdin,
+        stdout,
+        7,
+        sid,
+        "/eval puts JSON.generate({ ctx: memory_status['context_window'], res: memory_status['reserve_tokens'], thr: memory_status['compact_threshold'] })",
+    );
+    assert!(
+        mem_out.contains("\"ctx\":131072")
+            && mem_out.contains("\"res\":19660")
+            && mem_out.contains("\"thr\":111412"),
+        "Memory budget did not dynamically recompute after switching to 128K SGLang: {mem_out}"
+    );
+
+    // Saving a provider with an API key must encrypt the key into Rgr::Secrets and
+    // NEVER write plaintext secret values into config.toml.
+    let secret_val = "sk-test-secret-never-in-toml-987654";
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 8, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid, "action": "model:save_provider",
+                "params": {
+                    "provider_id": "vllm",
+                    "base_url": "https://vllm.example.test/v1",
+                    "api_key_env": "VLLM_TEST_KEY",
+                    "api_key_value": secret_val,
+                    "model_ids": "qwen-coder",
+                    "context_window": "65536", "max_tokens": "8192",
+                    "vision": "false", "thinking": "false", "files_api": "false",
+                    "scope": "global", "activate": "false"
+                }
+            }
+        }),
+    );
+    let (vllm_resp, _) = read_until_response(stdout, 8);
+    assert_eq!(vllm_resp["result"]["result"]["saved"], "vllm");
+
+    let saved_toml = fs::read_to_string(global_dir.join("config.toml")).expect("read global toml");
+    assert!(
+        saved_toml.contains("api_key_env = \"VLLM_TEST_KEY\"") && !saved_toml.contains(secret_val),
+        "TOML must reference env key name only and never store plaintext secret:\n{saved_toml}"
+    );
+
+    let secret_check = prompt_text_output(
+        stdin,
+        stdout,
+        9,
+        sid,
+        "/eval puts JSON.generate({ ok: Rgr::Secrets.get('VLLM_TEST_KEY') == 'sk-test-secret-never-in-toml-987654' })",
+    );
+    assert!(
+        secret_check.contains("\"ok\":true"),
+        "expected encrypted VLLM_TEST_KEY in Rgr::Secrets: {secret_check}"
+    );
+}
+
+#[test]
+fn sglang_multi_provider_toml_probe_keyless_responses_and_ui_save() {
+    let (addr, server_handle) = spawn_mock_sglang_responses_server();
+    let tmp = unique_tmp_dir("rgr_sglang_e2e");
+    let global_dir = unique_tmp_dir("rgr_sglang_global");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+    fs::create_dir_all(&global_dir).expect("create global dir");
+
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["init", tmp.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    let mut child = Command::new(rgr_bin())
+        .arg("--acp")
+        .current_dir(&tmp)
+        .env("RGR_CONFIG_DIR", &global_dir)
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .env_remove("DEEPSEEK_API_KEY")
+        .env_remove("DEEPSEEK_BASE_URL")
+        .env_remove("DEEPSEEK_MODEL")
+        .env_remove("RGR_MODEL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn acp child for sglang test");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    );
+    let (new_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = new_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_owned();
+
+    run_sglang_ui_probe_and_save(&mut stdin, &mut stdout, &sid, addr, &global_dir);
+
+    let reply = prompt_text_output(&mut stdin, &mut stdout, 5, &sid, "Hi SGLang");
+    assert!(
+        reply.contains("Hello from SGLang Responses API!"),
+        "unexpected SGLang reply: {reply}"
+    );
+
+    let model_list = prompt_text_output(&mut stdin, &mut stdout, 6, &sid, "/model");
+    assert!(
+        model_list.contains("sglang/demo-sglang-32b-instruct-fp8")
+            && model_list.contains("alias: `demo32b`")
+            && model_list.contains("deepseek/deepseek-flash"),
+        "unexpected /model list: {model_list}"
+    );
+
+    let by_alias = prompt_text_output(&mut stdin, &mut stdout, 10, &sid, "/model demo32b");
+    assert!(
+        by_alias.contains("sglang/demo-sglang-32b-instruct-fp8"),
+        "switching by alias failed: {by_alias}"
+    );
+
+    verify_sglang_memory_budget_and_encrypted_secret_save(
+        &mut stdin,
+        &mut stdout,
+        &sid,
+        &global_dir,
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+    server_handle.join().expect("mock sglang server finished");
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&global_dir);
 }

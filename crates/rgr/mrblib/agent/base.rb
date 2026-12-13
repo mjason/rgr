@@ -409,7 +409,7 @@ module Rgr
       end
 
       def build_llm(config)
-        DeepSeekClient.new(config)
+        ResponsesClient.new(config)
       end
 
       def build_memory(config:, llm:)
@@ -659,8 +659,15 @@ module Rgr
         env = ShellEnv.snapshot(sess ? sess.cwd : Dir.pwd)
         {
           "model" => @config.model,
+          "modelAlias" => @config.model_alias,
+          "modelDisplay" => @config.display_name,
           "provider" => @config.provider,
+          "activeModelKey" => @config.active_model_key,
+          "baseUrl" => @config.base_url,
           "thinking" => @config.thinking || "enabled",
+          "supportsThinking" => @config.supports_thinking?,
+          "vision" => @config.vision?,
+          "filesApi" => @config.files_api?,
           "reasoningEffort" => @config.effective_effort,
           "bootCount" => Rgr::Host.boot_count,
           "configured" => @config.configured?,
@@ -707,6 +714,8 @@ module Rgr
           handle_compact_command(sid, session, cmd_args, cancel)
         elsif cmd_name == "/status"
           handle_status_command(sid, session)
+        elsif cmd_name == "/model" || cmd_name == "/models"
+          handle_model_command(sid, session, cmd_args)
         elsif cmd_name == "/effort" || cmd_name == "/thinking"
           handle_effort_command(sid, session, cmd_args)
         elsif cmd_name == "/logs"
@@ -758,11 +767,12 @@ module Rgr
 
       def handle_llm_turn(sid, session, text, cancel, attachments: [])
         unless @config.configured?
+          key_name = @config.api_key_env.to_s.empty? ? "API key" : @config.api_key_env
           emit_text(
             sid,
             session,
-            "DEEPSEEK_API_KEY is not configured.\n" \
-            "Run `rgr secrets --global set DEEPSEEK_API_KEY sk-...` (or `rgr secrets unlock`, edit `.rgr/.secrets.unlocked`, then `rgr secrets lock`) and restart (or run `/eval 1 + 1` or `/status`)."
+            "#{key_name} is not configured for `#{@config.active_model_key}` (`#{@config.base_url}`).\n" \
+            "Open **Models** in the Web UI (or run `/model` to switch providers, or `rgr secrets --global set #{key_name} sk-...`)."
           )
           return "end_turn"
         end
@@ -1262,7 +1272,7 @@ module Rgr
         mem = @memory.status(session.messages, last_usage: session.last_usage)
         lines = [
           "- agent: `#{self.class.name}` (< `Rgr::Agent::Base`) | memory: `#{mem[:memory_class]}`",
-          "- provider: `#{@config.provider}` | model: `#{@config.model}` | thinking: `#{@config.thinking || 'default'}` | effort: `#{@config.reasoning_effort || 'default'}`",
+          "- provider: `#{@config.provider}` | model: `#{@config.model}` | base_url: `#{@config.base_url}` | effort: `#{@config.effective_effort}` | vision: #{@config.vision?} | files_api: #{@config.files_api?}",
           "- configured: #{@config.configured?} | boot_count: #{Rgr::Host.boot_count}",
           "- messages: #{session.messages.length} | tokens: ~#{mem[:estimated_tokens]}/#{mem[:compact_threshold]} tokens (#{mem[:usage_percent]}% of #{mem[:context_window]} ctx, reserve #{mem[:reserve_tokens]}, keep #{mem[:keep_recent_tokens]})",
           "- patches: #{Rgr::Agent.loaded_patches.length} loaded, #{Rgr::Agent.patch_errors.length} failed | timers: #{Rgr::Loop.timers.length} | watchers: #{Rgr::Loop.watchers.length} | subs: #{Rgr::Bus.subscriptions.length}",
@@ -1328,6 +1338,38 @@ module Rgr
           errors.each { |e| lines << "- [error] `#{e[:file]}`: #{e[:error]}" }
         end
         emit_text(sid, session, lines.join("\n"))
+      end
+
+      def handle_model_command(sid, session, arg)
+        raw = arg.to_s.strip
+        if raw.empty? || raw == "list"
+          lines = ["### Models (Active: `#{@config.active_model_key}` · `#{@config.base_url}`)"]
+          @config.available_models.each do |m|
+            mark = m["active"] ? " **(active)**" : ""
+            alias_tag = m["alias"].to_s.empty? ? "" : " (alias: `#{m['alias']}`)"
+            auth = m["configured"] ? "ready" : "missing #{m['api_key_env']}"
+            caps = []
+            caps << "vision" if m["vision"]
+            caps << "thinking" if m["thinking"]
+            caps << "files" if m["files_api"]
+            caps_str = caps.empty? ? "text" : caps.join(", ")
+            lines << "- `#{m['key']}`#{alias_tag}#{mark} — ctx `#{m['context_window']}` · max `#{m['max_tokens']}` · #{caps_str} · #{auth}"
+          end
+          lines << "\nUsage: `/model <provider/model_id>` (or click the model pill in Web UI to configure providers)"
+          emit_text(sid, session, lines.join("\n"))
+          return
+        end
+
+        selected = @config.select_model!(raw, persist_scope: :auto)
+        @agent.notify("rgr/status/update", build_status_hash(session))
+        refresh_workspace_slot(session, notify: true)
+        emit_text(
+          sid,
+          session,
+          "Switched active model to `#{selected}` (`#{@config.base_url}`, ctx `#{@config.context_window}`, max_tokens `#{@config.max_tokens}`)."
+        )
+      rescue ArgumentError => e
+        emit_text(sid, session, "#{e.message}\nUsage: `/model` to list, `/model <provider/model_id>` to switch")
       end
 
       def handle_effort_command(sid, session, arg)
@@ -1458,7 +1500,7 @@ module Rgr
         custom = self.class.registered_commands.values.map do |c|
           c[:desc] ? "`#{c[:name]}` (#{c[:desc]})" : "`#{c[:name]}`"
         end
-        base = "Built-in commands: `/status`, `/effort [low|high|max|off|default]`, `/logs [n] [tag]`, `/oauth [revoke|delete <name>]`, `/rename <title>`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
+        base = "Built-in commands: `/status`, `/model [list|<provider/id>]`, `/effort [low|high|max|off|default]`, `/logs [n] [tag]`, `/oauth [revoke|delete <name>]`, `/rename <title>`, `/env`, `/memory`, `/compact [instruction]`, `/search <q>`, `/timers`, `/bus`, `/patches`, `/source [name|Class#method]`, `/docs [name|search:<q>]`, `/eval <ruby>`, `/reset-eval`, `/reset`, `/delete-session [id]`, `/reboot`"
         msg = custom.empty? ? base : "#{base}\nCustom commands: #{custom.join(', ')}"
         emit_text(sid, session, msg)
       end

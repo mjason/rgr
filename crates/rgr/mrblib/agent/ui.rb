@@ -9,6 +9,7 @@ module Rgr
     module DefaultUI
       def inspector_tabs(active)
         row(gap: :xs, class: "rgr-seg-tabs") do
+          btn("Models", action: "model:inspect", variant: active == :models ? :primary : :ghost, size: :xs)
           btn("Memory", action: "memory:inspect", variant: active == :memory ? :primary : :ghost, size: :xs)
           btn("Shell Env", action: "env:inspect", variant: active == :env ? :primary : :ghost, size: :xs)
           btn("RSI Libs", action: "libs:inspect", variant: active == :libs ? :primary : :ghost, size: :xs)
@@ -36,6 +37,14 @@ module Rgr
         @ui.on_action("app:open") { |params, sid| open_app(params["id"].to_s, session_id: sid) }
         @ui.on_action("app:refresh") { |params, sid| refresh_app(params["id"].to_s, session_id: sid, open: true) }
         @ui.on_action("app:launcher") { |_params, sid| @open_app_id = nil; render_apps_launcher(sid) }
+        @ui.on_action("model:inspect") { |_params, sid| @open_app_id = nil; render_models_inspector(sid) }
+        @ui.on_action("model:new_provider") { |_params, sid| @model_form_draft = nil; render_models_inspector(sid) }
+        @ui.on_action("model:select") { |params, sid| handle_ui_model_select(params, sid) }
+        @ui.on_action("model:probe") { |params, sid| handle_ui_model_probe(params, sid) }
+        @ui.on_action("model:pick_probed") { |params, sid| handle_ui_model_pick_probed(params, sid) }
+        @ui.on_action("model:edit_provider") { |params, sid| handle_ui_model_edit_provider(params, sid) }
+        @ui.on_action("model:save_provider") { |params, sid| handle_ui_model_save_provider(params, sid) }
+        @ui.on_action("model:delete_provider") { |params, sid| handle_ui_model_delete_provider(params, sid) }
         @ui.on_action("model:cycle_effort") do |_params, sid|
           eff = @config.cycle_effort!
           @agent.notify("rgr/status/update", build_status_hash(current_session(sid)))
@@ -74,10 +83,11 @@ module Rgr
 
         @ui.render_slot(:sidebar, id: "workspace_nav", title: "Workspace", order: 10, notify: notify) do
           section(title: "Workspace") do
+            nav_item("Models", action: "model:inspect", icon: :sparkles, badge: @config.provider)
             nav_item("Memory", action: "memory:inspect", icon: :layers, badge: daily_count > 0 ? "#{daily_count}d" : nil)
             nav_item("Shell Env", action: "env:inspect", icon: :terminal, badge: branch)
             nav_item("RSI Extensions", action: "libs:inspect", icon: :package, badge: rsi_total > 0 ? rsi_total.to_s : nil)
-            nav_item("Compact Context", action: "memory:compact", icon: :sparkles)
+            nav_item("Compact Context", action: "memory:compact", icon: :refresh)
           end
         end
 
@@ -93,7 +103,7 @@ module Rgr
                 tone: pct >= 80 ? :warn : :info
               )
               kv_list(
-                "Model" => st["model"],
+                "Model" => st["modelDisplay"] || st["model"],
                 "Cache" => cache_hit > 0 ? "#{cache_hit} tok" : "0",
                 "Boot" => "##{st['bootCount']}"
               )
@@ -254,7 +264,7 @@ module Rgr
                 progress(
                   value: mem[:last_prompt_tokens] || mem[:estimated_tokens],
                   max: mem[:context_window],
-                  label: "1M Window Usage",
+                  label: "Context Window Usage",
                   tone: mem[:usage_percent] >= 80 ? :warn : :info
                 )
                 auto_label = mem[:auto_compact] ? "#{mem[:compact_threshold]} tok (reserve #{mem[:reserve_tokens]})" : "manual only"
@@ -544,6 +554,454 @@ module Rgr
           end
         end
         "ok"
+      end
+
+      def render_models_inspector(sid = nil)
+        models = @config.available_models
+        draft = @model_form_draft || default_model_form_draft
+        probed = draft["probed"].is_a?(Array) ? draft["probed"] : []
+        global_path = @config.target_config_path(:global)
+        project_path = @config.target_config_path(:project)
+        auth_label =
+          if @config.api_key_env.to_s.empty?
+            "none (keyless)"
+          elsif @config.configured?
+            "configured (#{@config.api_key_env})"
+          else
+            "missing #{@config.api_key_env}"
+          end
+
+        @ui.open_inspector(title: "Models & Providers", subtitle: "OpenAI Responses API") do
+          stack(gap: :md) do
+            inspector_tabs(:models)
+
+            card(
+              title: "Active Model",
+              badge: @config.configured? ? "Ready" : "Auth Needed",
+              badge_tone: @config.configured? ? :ok : :warn,
+              compact: true
+            ) do
+              kv_list(
+                "Active" => @config.model_alias ? "#{@config.model_alias} (#{@config.active_model_key})" : @config.active_model_key,
+                "Endpoint" => "#{@config.base_url}/responses",
+                "Context / Max" => "#{@config.context_window} / #{@config.max_tokens} tok",
+                "Capabilities" => [
+                  @config.vision? ? "vision" : nil,
+                  @config.supports_thinking? ? "thinking (#{@config.effective_effort})" : nil,
+                  @config.files_api? ? "files_api" : nil
+                ].compact.join(", "),
+                "Auth" => auth_label
+              )
+            end
+
+            card(title: "Configured Models", badge: models.length.to_s, compact: true) do
+              stack(gap: :sm) do
+                @config.providers.keys.sort.each do |pid|
+                  prov = @config.providers[pid]
+                  p_models = models.select { |m| m["provider"] == pid }
+                  next if p_models.empty?
+
+                  row(justify: :between) do
+                    row(gap: :xs) do
+                      text(pid, mono: true)
+                      badge(prov["source"].to_s, tone: :neutral)
+                    end
+                    row(gap: :xs) do
+                      btn("Edit", action: "model:edit_provider", params: { id: pid }, variant: :ghost, size: :xs)
+                      if prov["source"] != "builtin"
+                        btn(
+                          "Delete",
+                          action: "model:delete_provider",
+                          params: { id: pid, scope: prov["source"] },
+                          variant: :ghost,
+                          size: :xs
+                        )
+                      end
+                    end
+                  end
+                  text(prov["base_url"].to_s, muted: true, mono: true)
+
+                  p_models.each do |m|
+                    row(justify: :between) do
+                      stack(gap: :xs) do
+                        label = m["alias"].to_s.empty? ? m["id"].to_s : "#{m['alias']} (#{m['id']})"
+                        text(label, mono: true)
+                        caps = []
+                        caps << "ctx #{m['context_window']}"
+                        caps << "max #{m['max_tokens']}"
+                        caps << "vision" if m["vision"]
+                        caps << "thinking" if m["thinking"]
+                        text(caps.join(" · "), muted: true)
+                      end
+                      if m["active"]
+                        badge("Active", tone: :ok)
+                      else
+                        btn(
+                          "Use",
+                          action: "model:select",
+                          params: { key: m["key"] },
+                          variant: :primary,
+                          size: :xs
+                        )
+                      end
+                    end
+                  end
+                  divider
+                end
+              end
+            end
+
+            card(title: "Add / Edit Provider", subtitle: "Saved to config.toml (API keys encrypted in Secrets)") do
+              form(action: "model:save_provider") do
+                stack(gap: :sm) do
+                  text_field(
+                    "provider_id",
+                    value: draft["provider_id"].to_s,
+                    label: "Provider ID",
+                    placeholder: "sglang"
+                  )
+                  text_field(
+                    "base_url",
+                    value: draft["base_url"].to_s,
+                    label: "Base URL (OpenAI Responses API)",
+                    placeholder: "http://127.0.0.1:30000/v1"
+                  )
+                  text_field(
+                    "api_key_env",
+                    value: draft["api_key_env"].to_s,
+                    label: "API Key Env / Secret Name (blank = no auth)",
+                    placeholder: "Leave blank for keyless SGLang / vLLM"
+                  )
+                  text_field(
+                    "api_key_value",
+                    value: "",
+                    type: "password",
+                    label: "Set New API Key (optional, encrypted in Secrets)",
+                    placeholder: "Leave blank to keep existing or keyless"
+                  )
+
+                  row(gap: :xs) do
+                    tag(
+                      :button,
+                      "Fetch /v1/models",
+                      type: "submit",
+                      class: "rgr-btn rgr-btn-xs",
+                      "data-rgr-action" => "model:probe"
+                    )
+                    btn("Reset Form", action: "model:new_provider", variant: :ghost, size: :xs)
+                  end
+
+                  unless probed.empty?
+                    stack(gap: :xs) do
+                      text("Discovered models (click to select):", muted: true)
+                      row(gap: :xs) do
+                        probed.each do |pm|
+                          btn(
+                            "#{pm['id']} (#{pm['context_window']})",
+                            action: "model:pick_probed",
+                            params: { id: pm["id"], context_window: pm["context_window"] },
+                            variant: :ghost,
+                            size: :xs
+                          )
+                        end
+                      end
+                    end
+                  end
+
+                  text_field(
+                    "model_ids",
+                    value: draft["model_ids"].to_s,
+                    label: "Model ID(s) (comma-separated)",
+                    placeholder: "my-model-32b"
+                  )
+                  text_field(
+                    "model_alias",
+                    value: draft["model_alias"].to_s,
+                    label: "Display Alias (optional, short label for composer & /model)",
+                    placeholder: "e.g. local, qwen, coder"
+                  )
+                  row(gap: :sm) do
+                    text_field(
+                      "context_window",
+                      value: draft["context_window"].to_s,
+                      label: "Context Window",
+                      placeholder: "131072"
+                    )
+                    text_field(
+                      "max_tokens",
+                      value: draft["max_tokens"].to_s,
+                      label: "Max Output Tokens",
+                      placeholder: "16384"
+                    )
+                  end
+                  row(gap: :sm) do
+                    select_field(
+                      "vision",
+                      options: [["false", "No"], ["true", "Yes"]],
+                      selected: draft["vision"].to_s,
+                      label: "Vision"
+                    )
+                    select_field(
+                      "thinking",
+                      options: [["true", "Yes"], ["false", "No"]],
+                      selected: draft["thinking"].to_s,
+                      label: "Thinking"
+                    )
+                    select_field(
+                      "files_api",
+                      options: [["false", "No"], ["true", "Yes"]],
+                      selected: draft["files_api"].to_s,
+                      label: "Files API"
+                    )
+                  end
+                  row(gap: :sm) do
+                    select_field(
+                      "scope",
+                      options: [
+                        ["global", "Global (#{global_path})"],
+                        ["project", "Project (#{project_path})"]
+                      ],
+                      selected: draft["scope"].to_s,
+                      label: "Save Target"
+                    )
+                    select_field(
+                      "activate",
+                      options: [["true", "Yes"], ["false", "No"]],
+                      selected: draft["activate"].to_s,
+                      label: "Activate Now"
+                    )
+                  end
+                  row(justify: :end, gap: :xs) do
+                    tag(:button, "Save to config.toml", type: "submit", class: "rgr-btn rgr-btn-primary")
+                  end
+                end
+              end
+            end
+          end
+        end
+        "ok"
+      end
+
+      def default_model_form_draft
+        {
+          "provider_id" => "",
+          "base_url" => "",
+          "api_key_env" => "",
+          "model_ids" => "",
+          "model_alias" => "",
+          "context_window" => "131072",
+          "max_tokens" => "16384",
+          "vision" => "false",
+          "thinking" => "true",
+          "files_api" => "false",
+          "scope" => "global",
+          "activate" => "true",
+          "probed" => []
+        }
+      end
+
+      def handle_ui_model_select(params, sid)
+        key = params["key"].to_s.strip
+        selected = @config.select_model!(key, persist_scope: :auto)
+        sess = current_session(sid)
+        @agent.notify("rgr/status/update", build_status_hash(sess))
+        refresh_workspace_slot(sess, notify: true)
+        render_models_inspector(sid)
+        @ui.toast("Switched model to #{selected}", level: :ok)
+        { active: selected }
+      rescue StandardError => e
+        @ui.toast("Switch model failed: #{e.message}", level: :err)
+        { error: e.message }
+      end
+
+      def handle_ui_model_probe(params, sid)
+        base_url = Config.normalize_base_url(params["base_url"])
+        env_name = params["api_key_env"].to_s.strip
+        raw_key = params["api_key_value"].to_s.strip
+        effective_key = raw_key
+        if effective_key.empty? && !env_name.empty?
+          effective_key = @config.resolve_api_key(env_name)
+        end
+
+        found = ResponsesClient.fetch_models(base_url: base_url, api_key: effective_key, async: true)
+        pid = params["provider_id"].to_s.strip
+        if pid.empty?
+          first_owner = found.first && found.first["owned_by"].to_s.downcase.gsub(/[^a-z0-9_-]/, "")
+          pid = (first_owner && !first_owner.empty?) ? first_owner : "custom"
+        end
+        first_model = found.first
+        ctx = first_model ? first_model["context_window"].to_i : (params["context_window"].to_i > 0 ? params["context_window"].to_i : 131_072)
+        max_tok = params["max_tokens"].to_i > 0 ? params["max_tokens"].to_i : [ctx / 8, 16_384].min
+        max_tok = 4096 if max_tok < 4096
+
+        @model_form_draft = default_model_form_draft.merge(
+          "provider_id" => pid,
+          "base_url" => base_url,
+          "api_key_env" => env_name,
+          "model_ids" => found.map { |m| m["id"] }.join(", "),
+          "model_alias" => params["model_alias"].to_s.strip,
+          "context_window" => ctx.to_s,
+          "max_tokens" => max_tok.to_s,
+          "vision" => params["vision"].to_s == "true" ? "true" : "false",
+          "thinking" => params["thinking"].to_s == "false" ? "false" : "true",
+          "files_api" => params["files_api"].to_s == "true" ? "true" : "false",
+          "scope" => params["scope"].to_s == "project" ? "project" : "global",
+          "activate" => params["activate"].to_s == "false" ? "false" : "true",
+          "probed" => found
+        )
+        render_models_inspector(sid)
+        @ui.toast("Discovered #{found.length} model(s) from #{base_url}", level: :ok)
+        { count: found.length, models: found }
+      rescue StandardError => e
+        @ui.toast("Probe failed: #{e.message}", level: :err)
+        { error: e.message }
+      end
+
+      def handle_ui_model_pick_probed(params, sid)
+        draft = (@model_form_draft || default_model_form_draft).dup
+        draft["model_ids"] = params["id"].to_s unless params["id"].to_s.empty?
+        ctx = params["context_window"].to_i
+        draft["context_window"] = ctx.to_s if ctx > 0
+        @model_form_draft = draft
+        render_models_inspector(sid)
+        "ok"
+      end
+
+      def handle_ui_model_edit_provider(params, sid)
+        pid = params["id"].to_s
+        prov = @config.providers[pid]
+        unless prov
+          @ui.toast("Unknown provider: #{pid}", level: :warn)
+          return "missing"
+        end
+        m0 = (prov["models"] || []).first || {}
+        @model_form_draft = default_model_form_draft.merge(
+          "provider_id" => pid,
+          "base_url" => prov["base_url"].to_s,
+          "api_key_env" => prov["api_key_env"].to_s,
+          "model_ids" => (prov["models"] || []).map { |m| m["id"] }.join(", "),
+          "model_alias" => m0["alias"].to_s,
+          "context_window" => (m0["context_window"] || 131_072).to_s,
+          "max_tokens" => (m0["max_tokens"] || 16_384).to_s,
+          "vision" => m0["vision"] ? "true" : "false",
+          "thinking" => m0.key?("thinking") ? (m0["thinking"] ? "true" : "false") : "true",
+          "files_api" => prov["files_api"] ? "true" : "false",
+          "scope" => prov["source"] == "project" ? "project" : "global",
+          "activate" => "true",
+          "probed" => []
+        )
+        render_models_inspector(sid)
+        "ok"
+      end
+
+      def handle_ui_model_save_provider(params, sid)
+        pid = params["provider_id"].to_s.strip
+        base_url = params["base_url"].to_s.strip
+        env_name = params["api_key_env"].to_s.strip
+        key_val = params["api_key_value"].to_s.strip
+        scope = params["scope"].to_s == "project" ? :project : :global
+        ctx = params["context_window"].to_i
+        ctx = 131_072 if ctx <= 0
+        max_tok = params["max_tokens"].to_i
+        max_tok = 16_384 if max_tok <= 0
+        vision = params["vision"].to_s == "true"
+        thinking = params["thinking"].to_s != "false"
+        files_api = params["files_api"].to_s == "true"
+        activate = params["activate"].to_s != "false"
+
+        raw_ids = params["model_ids"].to_s.split(/[,\n]/).map(&:strip).reject(&:empty?).uniq
+        raw_alias = params["model_alias"].to_s.strip
+        probed_by_id = {}
+        if @model_form_draft && @model_form_draft["probed"].is_a?(Array)
+          @model_form_draft["probed"].each do |pm|
+            probed_by_id[pm["id"].to_s] = pm if pm.is_a?(Hash) && !pm["id"].to_s.empty?
+          end
+        end
+        existing_by_id = {}
+        if (existing_prov = @config.providers[pid]) && existing_prov["models"].is_a?(Array)
+          existing_prov["models"].each do |em|
+            existing_by_id[em["id"].to_s] = em if em.is_a?(Hash) && !em["id"].to_s.empty?
+          end
+        end
+
+        multi_model = raw_ids.length > 1
+        models = raw_ids.map.with_index do |mid, idx|
+          pm = probed_by_id[mid]
+          em = existing_by_id[mid]
+          m_ctx =
+            if multi_model && pm && pm["context_window"].to_i > 0
+              pm["context_window"].to_i
+            elsif multi_model && idx > 0 && em && em["context_window"].to_i > 0
+              em["context_window"].to_i
+            else
+              ctx
+            end
+          m_max =
+            if multi_model && idx > 0 && em && em["max_tokens"].to_i > 0
+              em["max_tokens"].to_i
+            else
+              max_tok
+            end
+          m_vis = (multi_model && idx > 0 && em && em.key?("vision")) ? !!em["vision"] : vision
+          m_thk = (multi_model && idx > 0 && em && em.key?("thinking")) ? !!em["thinking"] : thinking
+          m_alias =
+            if idx == 0 && !raw_alias.empty?
+              raw_alias
+            elsif multi_model && idx > 0 && em && !em["alias"].to_s.empty?
+              em["alias"].to_s
+            else
+              ""
+            end
+          entry = {
+            "id" => mid,
+            "context_window" => m_ctx,
+            "max_tokens" => m_max,
+            "vision" => m_vis,
+            "thinking" => m_thk
+          }
+          entry["alias"] = m_alias unless m_alias.empty?
+          entry
+        end
+
+        @config.upsert_provider!(
+          id: pid,
+          base_url: base_url,
+          api_key_env: env_name,
+          api_key_value: key_val.empty? ? nil : key_val,
+          files_api: files_api,
+          models: models,
+          scope: scope,
+          activate_model: activate ? raw_ids.first : nil
+        )
+        @model_form_draft = nil
+        sess = current_session(sid)
+        @agent.notify("rgr/status/update", build_status_hash(sess))
+        refresh_workspace_slot(sess, notify: true)
+        render_models_inspector(sid)
+        @ui.toast("Saved provider `#{pid}` to #{scope} config.toml", level: :ok)
+        { saved: pid, active: @config.active_model_key }
+      rescue StandardError => e
+        @ui.toast("Save failed: #{e.message}", level: :err)
+        { error: e.message }
+      end
+
+      def handle_ui_model_delete_provider(params, sid)
+        pid = params["id"].to_s.strip
+        scope = params["scope"].to_s == "project" ? :project : :global
+        deleted = @config.delete_provider!(pid, scope: scope)
+        sess = current_session(sid)
+        @agent.notify("rgr/status/update", build_status_hash(sess))
+        refresh_workspace_slot(sess, notify: true)
+        render_models_inspector(sid)
+        if deleted
+          @ui.toast("Removed provider `#{pid}` from #{scope} config.toml", level: :info)
+        else
+          @ui.toast("Provider `#{pid}` not found in #{scope} config.toml", level: :warn)
+        end
+        { deleted: deleted }
+      rescue StandardError => e
+        @ui.toast("Delete failed: #{e.message}", level: :err)
+        { error: e.message }
       end
     end
   end

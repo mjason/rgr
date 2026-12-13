@@ -777,7 +777,17 @@ export class RgrComposer extends RgrElement {
     );
 
     const modelNameEl = h("span", null, "deepseek-flash");
-    const modelPill = h("span", { class: "rgr-model-pill" }, SPARK_SVG(), modelNameEl);
+    const modelPill = h(
+      "button",
+      {
+        type: "button",
+        class: "rgr-model-pill",
+        title: "Switch model or configure OpenAI Responses API providers (SGLang, DeepSeek, vLLM, ...)",
+        "data-rgr-action": "model:inspect",
+      },
+      SPARK_SVG(),
+      modelNameEl,
+    );
 
     const effortLabelEl = h("span", null, "effort: high");
     const effortBtn = h(
@@ -1116,7 +1126,12 @@ export class RgrComposer extends RgrElement {
       const conn = store.connState.value;
       void streaming;
       void conn;
-      modelNameEl.textContent = st.model || "deepseek-flash";
+      modelNameEl.textContent = st.modelDisplay || st.model || "deepseek-flash";
+      modelPill.title = st.activeModelKey
+        ? `Active: ${st.activeModelKey} — click to switch or configure providers`
+        : "Switch model or configure providers";
+      const supportsThinking = st.supportsThinking !== false;
+      effortBtn.hidden = !supportsThinking;
       const eff = st.reasoningEffort || "high";
       effortLabelEl.textContent = eff === "off" ? "thinking: off" : `effort: ${eff}`;
       effortBtn.dataset.effort = eff;

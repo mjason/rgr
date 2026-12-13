@@ -14,6 +14,7 @@ module Rgr
     def self.global_env_file: () -> String?
     def self.global_config_file: () -> String?
     def self.load_toml: (String? path) -> Hash[String, untyped]
+    def self.save_toml_sections: (String path, Hash[String, untyped] patch) -> bool
     def self.memory_dir: () -> String
     def self.daily_dir: () -> String
     def self.long_term_memory_file: () -> String
@@ -40,25 +41,33 @@ module Rgr
       def self.to_markdown: (String cwd, ?refresh: bool) -> String
     end
 
-    # Layered DeepSeek V4 & runtime configuration (`ENV > .env > config.toml > global > defaults`;
-    # `api_key` resolves `ENV > Rgr::Secrets > .env`).
+    # Layered multi-provider OpenAI Responses API & runtime configuration
+    # (`ENV > .env > config.toml > global > defaults`; API keys resolve `ENV > Rgr::Secrets > .env`).
     class Config
+      DEFAULT_PROVIDER: String
       DEFAULT_BASE_URL: String
       DEFAULT_MODEL: String
       DEFAULT_CONTEXT_WINDOW: Integer
       DEFAULT_MAX_TOKENS: Integer
-      DEFAULT_RESERVE_TOKENS: Integer
+      DEFAULT_RESERVE_RATIO: Float
       DEFAULT_KEEP_RECENT_TOKENS: Integer
       DEFAULT_AUTO_COMPACT: bool
 
+      attr_reader provider: String
       attr_reader api_key: String
+      attr_reader api_key_env: String
       attr_reader base_url: String
       attr_reader model: String
+      attr_reader model_alias: String?
+      attr_reader active_model_key: String
       attr_reader max_tokens: Integer
       attr_reader temperature: Float?
       attr_reader thinking: String?
       attr_reader reasoning_effort: String?
       attr_reader files_api: bool
+      attr_reader vision: bool
+      attr_reader supports_thinking: bool
+      attr_reader providers: Hash[String, Hash[String, untyped]]
       attr_reader context_window: Integer
       attr_reader auto_compact: bool
       attr_reader reserve_tokens: Integer
@@ -74,17 +83,39 @@ module Rgr
       attr_reader log_stderr: bool
 
       def self.clamp_reserve_tokens: (Integer raw_reserve, Integer context_window) -> Integer
+      def self.normalize_base_url: (String raw) -> String
+      def self.valid_provider_id?: (String id) -> bool
+      def self.valid_env_name?: (String name) -> bool
       def initialize: (?env_path: String, ?config_path: String, ?global_env_path: String?, ?global_config_path: String?) -> void
-      def provider: () -> String
       def configured?: () -> bool
       def files_api?: () -> bool
+      def vision?: () -> bool
+      def supports_thinking?: () -> bool
+      def display_name: () -> String
       def effective_effort: () -> String
       def set_effort!: (String level) -> String
       def cycle_effort!: () -> String
+      def resolve_api_key: (String env_name) -> String
+      def available_models: () -> Array[Hash[String, untyped]]
+      def select_model!: (String selector, ?persist_scope: Symbol | String | nil) -> String
+      def upsert_provider!: (
+        id: String,
+        base_url: String,
+        ?api_key_env: String,
+        ?api_key_value: String?,
+        ?files_api: bool,
+        ?models: Array[untyped],
+        ?scope: Symbol | String,
+        ?activate_model: String?
+      ) -> Hash[String, untyped]
+      def delete_provider!: (String id, ?scope: Symbol | String) -> bool
+      def reload_models!: () -> void
     end
 
-    # DeepSeek V4 HTTP client (SSE streaming, Files API, & non-thinking JSON mode).
-    class DeepSeekClient
+    # Unified OpenAI Responses API HTTP client (SSE streaming, `/models` discovery, Files API, JSON mode).
+    class ResponsesClient
+      def self.structured_document?: (String path, ?String? mime) -> bool
+      def self.fetch_models: (base_url: String, ?api_key: String?, ?async: bool) -> Array[Hash[String, untyped]]
       def initialize: (Config config) -> void
       def supports_vision?: () -> bool
       def supports_files_api?: () -> bool
@@ -100,6 +131,8 @@ module Rgr
         ?tools: Array[Hash[Symbol, untyped]]?
       ) -> { text: String, reasoning: String, tool_calls: Array[Hash[String, untyped]], usage: Hash[String, untyped]?, finish_reason: String? }
     end
+
+    DeepSeekClient: singleton(ResponsesClient)
 
     # `pi`-style append-only KV-cache-friendly memory & compaction manager.
     # Subclass and register via `memory MyMemory, reserve_tokens: ..., keep_recent_tokens: ...`.

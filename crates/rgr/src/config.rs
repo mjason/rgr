@@ -246,6 +246,130 @@ pub(crate) fn load_toml_as_json(path: &Path) -> Result<Option<String>, String> {
         .map_err(|e| format!("failed to encode `{}` as JSON: {e}", path.display()))
 }
 
+/// Merge top-level sections from `patch_json` into a TOML file and write it atomically.
+///
+/// Existing unrelated top-level sections (such as `[web]`, `[memory]`, `[runtime]`, `[log]`)
+/// are preserved intact. Setting a top-level section to JSON `null` removes that section.
+///
+/// # Errors
+/// Returns an error string if the existing file cannot be parsed, `patch_json` is not a JSON
+/// object, TOML serialization fails, or writing the file fails.
+pub(crate) fn save_toml_sections_from_json(path: &Path, patch_json: &str) -> Result<(), String> {
+    let mut root: toml::Table = match read_optional_file(path)? {
+        Some(raw) if !raw.trim().is_empty() => toml::from_str(&raw)
+            .map_err(|e| format!("invalid TOML in `{}`: {e}", path.display()))?,
+        _ => toml::Table::new(),
+    };
+
+    let updates: serde_json::Value = serde_json::from_str(patch_json)
+        .map_err(|e| format!("invalid JSON patch for `{}`: {e}", path.display()))?;
+    let serde_json::Value::Object(entries) = updates else {
+        return Err("TOML patch must be a JSON object".to_owned());
+    };
+
+    for (key, val) in entries {
+        if let Some(toml_val) = json_to_toml_value(val)? {
+            root.insert(key, toml_val);
+        } else {
+            root.remove(&key);
+        }
+    }
+
+    let rendered = toml::to_string_pretty(&root)
+        .map_err(|e| format!("failed to serialize TOML for `{}`: {e}", path.display()))?;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory `{}`: {e}", parent.display()))?;
+    }
+
+    write_file_atomic(path, rendered.as_bytes())
+}
+
+fn json_to_toml_value(val: serde_json::Value) -> Result<Option<toml::Value>, String> {
+    match val {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Bool(b) => Ok(Some(toml::Value::Boolean(b))),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Ok(Some(toml::Value::Integer(i)))
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i) = i64::try_from(u) {
+                    Ok(Some(toml::Value::Integer(i)))
+                } else {
+                    n.as_f64()
+                        .map(|f| Some(toml::Value::Float(f)))
+                        .ok_or_else(|| format!("number `{n}` out of TOML range"))
+                }
+            } else if let Some(f) = n.as_f64() {
+                Ok(Some(toml::Value::Float(f)))
+            } else {
+                Err(format!("unsupported JSON number `{n}`"))
+            }
+        }
+        serde_json::Value::String(s) => Ok(Some(toml::Value::String(s))),
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(converted) = json_to_toml_value(item)? {
+                    out.push(converted);
+                }
+            }
+            Ok(Some(toml::Value::Array(out)))
+        }
+        serde_json::Value::Object(map) => {
+            let mut table = toml::Table::new();
+            for (k, v) in map {
+                if let Some(converted) = json_to_toml_value(v)? {
+                    table.insert(k, converted);
+                }
+            }
+            Ok(Some(toml::Value::Table(table)))
+        }
+    }
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.toml");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{fname}.tmp.{}.{nanos}.{seq}", std::process::id()));
+    fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("failed to write temp file `{}`: {e}", tmp_path.display()))?;
+    if let Err(rename_err) = fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            // On Windows, `rename` fails if the destination exists; fall back to
+            // direct overwrite while keeping `tmp_path` intact until write succeeds.
+            if fs::write(path, bytes).is_ok() {
+                let _ = fs::remove_file(&tmp_path);
+                return Ok(());
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to replace `{}`: {rename_err}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Resolve Web UI `(host, port)` across all configuration layers:
 ///
 /// `CLI flags > process ENV > .rgr/.env > .rgr/config.toml > ~/.config/rgr/.env > ~/.config/rgr/config.toml > defaults`
@@ -680,5 +804,54 @@ mod tests {
         assert!(err.contains("invalid TOML"), "err: {err}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_toml_sections_preserves_unrelated_tables_and_roundtrips() {
+        let dir = tmp_dir("rgr_save_toml");
+        let path = dir.join("nested").join("config.toml");
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, "[web]\nport = 23456\nlan = false\n").expect("seed config");
+
+        let updates = serde_json::json!({
+            "model": { "active": "sglang/demo-model-32b-fp8" },
+            "providers": {
+                "sglang": {
+                    "base_url": "https://llm.example.test/v1",
+                    "api_key_env": "",
+                    "files_api": false,
+                    "models": [
+                        {
+                            "id": "demo-model-32b-fp8",
+                            "alias": "demo32b",
+                            "context_window": 131_072,
+                            "max_tokens": 16_384,
+                            "vision": false,
+                            "thinking": true
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+
+        save_toml_sections_from_json(&path, &updates).expect("save toml sections");
+
+        let loaded = load_toml_as_json(&path)
+            .expect("reload toml")
+            .expect("file exists");
+        let parsed: serde_json::Value = serde_json::from_str(&loaded).expect("parse json");
+        assert_eq!(parsed["web"]["port"], 23456);
+        assert_eq!(parsed["model"]["active"], "sglang/demo-model-32b-fp8");
+        assert_eq!(
+            parsed["providers"]["sglang"]["models"][0]["alias"],
+            "demo32b"
+        );
+        assert_eq!(
+            parsed["providers"]["sglang"]["models"][0]["context_window"],
+            131_072
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -43,14 +43,13 @@ module Rgr
         "input is too long"
       ].freeze
 
-      attr_reader :config, :llm, :auto_compact, :reserve_tokens, :keep_recent_tokens, :retention_days
+      attr_reader :config, :llm, :auto_compact, :keep_recent_tokens, :retention_days
 
       def initialize(config:, llm:, auto_compact: nil, reserve_tokens: nil, keep_recent_tokens: nil, retention_days: nil)
         @config = config
         @llm = llm
         @auto_compact = auto_compact.nil? ? @config.auto_compact : !!auto_compact
-        raw_reserve = reserve_tokens.nil? ? @config.reserve_tokens : reserve_tokens.to_i
-        @reserve_tokens = Config.clamp_reserve_tokens(raw_reserve, @config.context_window)
+        @reserve_tokens_override = reserve_tokens.nil? ? nil : reserve_tokens.to_i
         raw_keep = keep_recent_tokens.nil? ? @config.keep_recent_tokens : keep_recent_tokens.to_i
         @keep_recent_tokens = [raw_keep, 512].max
         @retention_days = retention_days.nil? ? @config.memory_retention_days : [retention_days.to_i, 1].max
@@ -59,13 +58,18 @@ module Rgr
         prune_expired_daily!
       end
 
+      def reserve_tokens
+        raw = @reserve_tokens_override.nil? ? @config.reserve_tokens : @reserve_tokens_override
+        Config.clamp_reserve_tokens(raw, @config.context_window)
+      end
+
       # Override in a subclass of `Rgr::Agent::Memory` to customize the compaction prompt.
       def compaction_prompt
         COMPACTION_PROMPT
       end
 
       def compact_threshold
-        [@config.context_window - @reserve_tokens, 1024].max
+        [@config.context_window - reserve_tokens, 1024].max
       end
 
       def ensure_dirs
@@ -275,7 +279,7 @@ module Rgr
           cache_hit_tokens: last_usage.is_a?(Hash) ? last_usage["prompt_cache_hit_tokens"] : nil,
           context_window: @config.context_window,
           usage_percent: pct,
-          reserve_tokens: @reserve_tokens,
+          reserve_tokens: reserve_tokens,
           keep_recent_tokens: @keep_recent_tokens,
           compact_threshold: compact_threshold,
           messages_count: messages.length,
@@ -361,7 +365,7 @@ module Rgr
       def prompt_section
         ltm = read_long_term
         daily = list_daily_files
-        mode = @auto_compact ? "#{compact_threshold / 1000}K (reserve #{@reserve_tokens / 1000}K, keep #{@keep_recent_tokens / 1000}K)" : "manual only"
+        mode = @auto_compact ? "#{compact_threshold / 1000}K (reserve #{reserve_tokens / 1000}K, keep #{@keep_recent_tokens / 1000}K)" : "manual only"
         lines = [
           "## Memory",
           "- Long-term: `#{Rgr::Agent.long_term_memory_file}` (`remember!(fact)`) | Daily (#{@retention_days}d TTL): #{daily.empty? ? 'none' : daily.join(', ')} | Compaction: #{mode} (`compact_memory!`)."

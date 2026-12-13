@@ -1,10 +1,13 @@
 # frozen_string_literal: true
 #
-# DeepSeek V4 HTTP Client (Streaming SSE + JSON Mode) for `Rgr::Agent`.
+# Unified OpenAI Responses API HTTP Client (Streaming SSE + JSON Mode + Files API +
+# `/models` Discovery) for `Rgr::Agent`.
+#
+# Works identically with DeepSeek V4, SGLang, OpenAI, and modern vLLM endpoints.
 
 module Rgr
   module Agent
-    class DeepSeekClient
+    class ResponsesClient
       MAX_INLINE_IMAGE_TURNS = 2
       FILES_API_EXPIRES_SECONDS = 7 * 24 * 3600 # 7 days auto-expiry
       FILE_CACHE_TTL_MARGIN_SECONDS = 300
@@ -37,18 +40,57 @@ module Rgr
           m.include?("spreadsheet")
       end
 
+      # Probe `GET {base_url}/models` on any OpenAI-compatible server (SGLang, vLLM, OpenAI, DeepSeek).
+      # Returns an array of `{ "id" => String, "context_window" => Integer, "owned_by" => String }`.
+      def self.fetch_models(base_url:, api_key: nil, async: true)
+        norm = Config.normalize_base_url(base_url)
+        raise ArgumentError, "base_url must start with http:// or https://" unless norm =~ %r{\Ahttps?://}i
+
+        headers = { "User-Agent" => "rgr/#{Rgr::VERSION}" }
+        key = api_key.to_s.strip
+        headers["Authorization"] = "Bearer #{key}" unless key.empty?
+
+        client = HTTP.timeout(connect: 8, global: 15).headers(headers)
+        url = "#{norm}/models"
+        resp = async ? client.get_async(url) : client.get(url, sync: true)
+        unless resp.status.success?
+          raise "GET #{url} failed (HTTP #{resp.code}): #{resp.to_s[0, 300]}"
+        end
+
+        parsed = JSON.parse(resp.to_s)
+        rows = parsed.is_a?(Hash) && parsed["data"].is_a?(Array) ? parsed["data"] : []
+        rows.filter_map do |row|
+          next unless row.is_a?(Hash)
+          mid = row["id"].to_s.strip
+          next if mid.empty?
+          ctx = (
+            row["max_model_len"] ||
+            row["context_length"] ||
+            row["context_window"] ||
+            row["max_context_length"] ||
+            131_072
+          ).to_i
+          ctx = 131_072 if ctx <= 0
+          {
+            "id" => mid,
+            "context_window" => ctx,
+            "owned_by" => row["owned_by"].to_s
+          }
+        end
+      end
+
       def initialize(config)
         @config = config
-        @files_api_disabled = false
+        @files_api_disabled_urls = {}
         @file_id_cache = {}
       end
 
       def supports_vision?
-        true
+        @config.respond_to?(:vision?) ? @config.vision? : true
       end
 
       def supports_files_api?
-        return false if @files_api_disabled
+        return false if @files_api_disabled_urls[@config.base_url]
         @config.respond_to?(:files_api?) ? @config.files_api? : false
       end
 
@@ -74,7 +116,8 @@ module Rgr
         nil
       end
 
-      # Upload a local file to `POST /files` and return its `file_id` (cached by SHA-256 + purpose).
+      # Upload a local file to `POST {base_url}/files` and return its `file_id`
+      # (cached per provider base_url + SHA-256 + purpose).
       # Returns `nil` when Files API is unsupported/disabled, file exceeds limits, or upload fails.
       def upload_file(path, purpose: :auto, filename: nil, mime: nil, async: true, cancel: nil)
         started_at = Time.now
@@ -108,7 +151,7 @@ module Rgr
         return nil if raw.empty? || raw.bytesize > max_bytes
 
         now = Time.now.to_i
-        cache_key = "#{resolved_purpose}:#{Digest::SHA256.hexdigest(raw)}"
+        cache_key = "#{@config.base_url}:#{resolved_purpose}:#{Digest::SHA256.hexdigest(raw)}"
         if (cached = @file_id_cache[cache_key])
           return cached[:id] if cached[:expires_at] > now
           @file_id_cache.delete(cache_key)
@@ -134,10 +177,7 @@ module Rgr
         2.times do |attempt|
           client = HTTP
             .timeout(connect: 15, global: upload_timeout)
-            .headers(
-              "Authorization" => "Bearer #{@config.api_key}",
-              "User-Agent" => "rgr/#{Rgr::VERSION}"
-            )
+            .headers(auth_headers)
           begin
             resp =
               if async
@@ -156,7 +196,7 @@ module Rgr
         end
 
         if [404, 405, 501].include?(resp.code)
-          @files_api_disabled = true
+          @files_api_disabled_urls[@config.base_url] = true
           Rgr.log("Files API unsupported by #{@config.base_url} (HTTP #{resp.code}); auto-falling back to inline/local mode")
           return nil
         end
@@ -192,18 +232,17 @@ module Rgr
       def complete_json(system_prompt:, user_prompt:, async: true, cancel: nil)
         payload = {
           model: @config.model,
-          messages: [
-            { role: "system", content: system_prompt },
-            { role: "user", content: user_prompt }
-          ],
+          instructions: system_prompt,
+          input: user_prompt,
           stream: false,
-          thinking: { type: "disabled" },
-          response_format: { type: "json_object" },
-          max_tokens: [@config.max_tokens, 8192].min
+          store: false,
+          text: { format: { type: "json_object" } },
+          max_output_tokens: [@config.max_tokens, 8192].min
         }
+        payload[:reasoning] = { effort: "none" } if @config.supports_thinking?
 
-        url = "#{@config.base_url}/chat/completions"
-        client = HTTP.headers("Authorization" => "Bearer #{@config.api_key}")
+        url = "#{@config.base_url}/responses"
+        client = HTTP.headers(auth_headers)
         resp =
           if async
             client.post_async(url, json: payload, cancel: cancel)
@@ -212,121 +251,77 @@ module Rgr
           end
 
         unless resp.status.success?
-          raise "DeepSeek compaction HTTP #{resp.code}: #{resp.to_s[0, 400]}"
+          raise "Responses compaction HTTP #{resp.code}: #{resp.to_s[0, 400]}"
         end
 
         data = JSON.parse(resp.to_s)
-        choices = data["choices"]
-        return "" unless choices.is_a?(Array) && !choices.empty?
-        msg = choices[0]["message"]
-        msg.is_a?(Hash) ? msg["content"].to_s : ""
+        extract_response_text(data)
       end
 
+      # Stream one assistant turn via `POST {base_url}/responses`.
       # Returns `{ text:, reasoning:, tool_calls:, usage:, finish_reason: }`.
       def stream_turn(system_prompt:, messages:, cancel:, on_text:, on_thought:, tools: nil)
-        api_messages = [{ role: "system", content: system_prompt }]
-        img_indices = []
-        messages.each_with_index do |m, idx|
-          c = m["content"]
-          has_img = c.is_a?(Array) && c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
-          if !has_img && m["_attachments"].is_a?(Array)
-            has_img = m["_attachments"].any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
-          end
-          img_indices << idx if has_img
-        end
-        keep_from = img_indices.length > MAX_INLINE_IMAGE_TURNS ? img_indices[-MAX_INLINE_IMAGE_TURNS] : 0
-
-        # pi-ai style batching: OpenAI/DeepSeek Chat Completions require all `role: "tool"`
-        # replies immediately after `assistant(tool_calls)`. Any multimodal blocks attached
-        # by tools (`inspect_image` / `inspect_file`) are collected and flushed together in
-        # one synthetic `role: "user"` message immediately after the consecutive tool batch
-        # (or merged into a following `role: "user"` message to avoid consecutive user turns).
-        pending_tool_parts = []
-        flush_tool_attachments = lambda do |merge_into_user = nil|
-          parts = pending_tool_parts
-          pending_tool_parts = []
-          has_media = parts.any? { |p| p[:type] == "image_url" || p[:type] == "file" }
-          return merge_into_user unless has_media
-
-          prefix = [{ type: "text", text: "Attached item(s) from tool result:" }] + parts
-          if merge_into_user
-            existing = merge_into_user[:content]
-            merged =
-              if existing.is_a?(Array)
-                prefix + existing
-              else
-                txt = existing.to_s
-                txt.empty? ? prefix : (prefix + [{ type: "text", text: txt }])
-              end
-            return { role: "user", content: merged }
-          end
-          api_messages << { role: "user", content: prefix }
-          nil
-        end
-
-        messages.each_with_index do |m, idx|
-          if m["role"] == "tool"
-            api_messages << to_deepseek_message(m, include_images: idx >= keep_from)
-            if m["_attachments"].is_a?(Array) && !m["_attachments"].empty?
-              pending_tool_parts.concat(serialize_content_parts(m["_attachments"], include_images: idx >= keep_from))
-            end
-          elsif m["role"] == "user" && !pending_tool_parts.empty?
-            user_msg = to_deepseek_message(m, include_images: idx >= keep_from)
-            api_messages << flush_tool_attachments.call(user_msg)
-          else
-            flush_tool_attachments.call
-            api_messages << to_deepseek_message(m, include_images: idx >= keep_from)
-          end
-        end
-        flush_tool_attachments.call
-
+        input_items = build_input_items(messages)
         tool_defs = (tools || [CODE_EVAL_TOOL]).map do |t|
           {
             type: "function",
-            function: {
-              name: t[:name],
-              description: t[:description],
-              parameters: t[:parameters]
-            }
+            name: t[:name],
+            description: t[:description],
+            parameters: t[:parameters]
           }
         end
 
         payload = {
           model: @config.model,
-          messages: api_messages,
+          instructions: system_prompt,
+          input: input_items,
           tools: tool_defs,
           stream: true,
-          stream_options: { include_usage: true },
-          max_tokens: @config.max_tokens
+          store: false,
+          max_output_tokens: @config.max_tokens
         }
 
-        payload[:thinking] = { type: @config.thinking } if @config.thinking
-        payload[:reasoning_effort] = @config.reasoning_effort if @config.reasoning_effort
-        if @config.thinking == "disabled" && !@config.temperature.nil?
+        if @config.supports_thinking?
+          eff = @config.effective_effort
+          if eff == "off"
+            payload[:reasoning] = { effort: "none" }
+          elsif !@config.reasoning_effort.nil? || !@config.thinking.nil?
+            payload[:reasoning] = { effort: eff }
+          end
+        end
+
+        if (!@config.supports_thinking? || @config.effective_effort == "off") && !@config.temperature.nil?
           payload[:temperature] = @config.temperature
         end
 
-        url = "#{@config.base_url}/chat/completions"
+        url = "#{@config.base_url}/responses"
         resp = HTTP
-          .headers(
-            "Authorization" => "Bearer #{@config.api_key}",
-            "Accept" => "text/event-stream"
-          )
+          .headers(auth_headers("Accept" => "text/event-stream"))
           .post_async(url, json: payload, cancel: cancel)
 
         unless resp.status.success?
-          raise "DeepSeek HTTP #{resp.code}: #{resp.to_s[0, 500]}"
+          raise "LLM HTTP #{resp.code} (#{@config.provider}/#{@config.model}): #{resp.to_s[0, 500]}"
         end
 
         text_buf = +""
         reasoning_buf = +""
         tool_acc = {}
+        item_to_index = {}
         usage = nil
         finish_reason = nil
+        current_event = nil
 
         resp.body.each_line do |raw_line|
           break if cancel.cancelled?
           line = raw_line.strip
+          if line.empty?
+            current_event = nil
+            next
+          end
+          if line.start_with?("event:")
+            current_event = line[6..-1].to_s.strip
+            next
+          end
           next unless line.start_with?("data:")
           data = line[5..-1].to_s.strip
           break if data == "[DONE]"
@@ -335,37 +330,90 @@ module Rgr
           evt = parse_json_safe(data)
           next unless evt.is_a?(Hash)
 
-          usage = evt["usage"] if evt["usage"].is_a?(Hash)
-
-          choices = evt["choices"]
-          next unless choices.is_a?(Array) && !choices.empty?
-          choice = choices[0]
-          finish_reason = choice["finish_reason"] if choice["finish_reason"]
-          delta = choice["delta"]
-          next unless delta.is_a?(Hash)
-
-          if delta["reasoning_content"].is_a?(String) && !delta["reasoning_content"].empty?
-            reasoning_buf << delta["reasoning_content"]
-            on_thought.call(delta["reasoning_content"])
-          end
-
-          if delta["content"].is_a?(String) && !delta["content"].empty?
-            text_buf << delta["content"]
-            on_text.call(delta["content"])
-          end
-
-          if delta["tool_calls"].is_a?(Array)
-            delta["tool_calls"].each do |tc|
-              next unless tc.is_a?(Hash)
-              idx = (tc["index"] || 0).to_i
+          ev_type = (evt["type"] || current_event).to_s
+          case ev_type
+          when "response.reasoning_text.delta", "response.reasoning_summary_text.delta"
+            delta = evt["delta"]
+            if delta.is_a?(String) && !delta.empty?
+              reasoning_buf << delta
+              on_thought.call(delta)
+            end
+          when "response.output_text.delta"
+            delta = evt["delta"]
+            if delta.is_a?(String) && !delta.empty?
+              text_buf << delta
+              on_text.call(delta)
+            end
+          when "response.output_item.added"
+            item = evt["item"]
+            if item.is_a?(Hash) && item["type"].to_s == "function_call"
+              idx = (evt["output_index"] || tool_acc.length).to_i
+              item_id = item["id"].to_s
+              item_to_index[item_id] = idx unless item_id.empty?
               slot = (tool_acc[idx] ||= { id: "", name: "", args_json: +"" })
-              slot[:id] = tc["id"].to_s if tc["id"] && !tc["id"].to_s.empty?
-              fn = tc["function"]
-              if fn.is_a?(Hash)
-                slot[:name] = fn["name"].to_s if fn["name"] && !fn["name"].to_s.empty?
-                slot[:args_json] << fn["arguments"].to_s if fn["arguments"]
+              cid = (item["call_id"] || item["id"]).to_s
+              slot[:id] = cid unless cid.empty?
+              slot[:name] = item["name"].to_s unless item["name"].to_s.empty?
+              if item["arguments"].is_a?(String) && !item["arguments"].empty?
+                slot[:args_json] = +item["arguments"]
               end
             end
+          when "response.function_call_arguments.delta"
+            idx = resolve_tool_index(evt, item_to_index)
+            slot = (tool_acc[idx] ||= { id: "", name: "", args_json: +"" })
+            delta = evt["delta"]
+            slot[:args_json] << delta if delta.is_a?(String)
+          when "response.function_call_arguments.done"
+            idx = resolve_tool_index(evt, item_to_index)
+            slot = (tool_acc[idx] ||= { id: "", name: "", args_json: +"" })
+            slot[:name] = evt["name"].to_s unless evt["name"].to_s.empty?
+            slot[:args_json] = +evt["arguments"] if evt["arguments"].is_a?(String)
+          when "response.output_item.done"
+            item = evt["item"]
+            next unless item.is_a?(Hash)
+            case item["type"].to_s
+            when "function_call"
+              idx = resolve_tool_index(evt, item_to_index, item_id: item["id"].to_s)
+              slot = (tool_acc[idx] ||= { id: "", name: "", args_json: +"" })
+              cid = (item["call_id"] || item["id"]).to_s
+              slot[:id] = cid unless cid.empty?
+              slot[:name] = item["name"].to_s unless item["name"].to_s.empty?
+              slot[:args_json] = +item["arguments"] if item["arguments"].is_a?(String)
+            when "message"
+              # Fallback if a server only sends `output_item.done` without delta events.
+              if text_buf.empty? && item["content"].is_a?(Array)
+                item["content"].each do |part|
+                  next unless part.is_a?(Hash)
+                  if (part["type"] == "output_text" || part["type"] == "text") && part["text"].is_a?(String) && !part["text"].empty?
+                    text_buf << part["text"]
+                    on_text.call(part["text"])
+                  end
+                end
+              end
+            end
+          when "response.completed", "response.incomplete"
+            response_obj = evt["response"]
+            if response_obj.is_a?(Hash)
+              usage = normalize_usage(response_obj["usage"]) if response_obj["usage"].is_a?(Hash)
+              finish_reason =
+                if ev_type == "response.incomplete"
+                  inc = response_obj["incomplete_details"]
+                  inc.is_a?(Hash) && inc["reason"] ? inc["reason"].to_s : "length"
+                else
+                  tool_acc.empty? ? "stop" : "tool_calls"
+                end
+              if text_buf.empty? && tool_acc.empty?
+                fallback = extract_response_text(response_obj)
+                unless fallback.empty?
+                  text_buf << fallback
+                  on_text.call(fallback)
+                end
+              end
+            end
+          when "response.failed", "error"
+            err_obj = evt["error"] || (evt["response"].is_a?(Hash) ? evt["response"]["error"] : nil)
+            msg = err_obj.is_a?(Hash) ? (err_obj["message"] || err_obj.to_s) : evt.to_s
+            raise "LLM stream error (#{@config.provider}/#{@config.model}): #{msg[0, 500]}"
           end
         end
 
@@ -389,73 +437,192 @@ module Rgr
 
       private
 
-      def serialize_content_parts(content, include_images: true)
+      def auth_headers(extra = {})
+        h = { "User-Agent" => "rgr/#{Rgr::VERSION}" }.merge(extra)
+        key = @config.api_key.to_s.strip
+        h["Authorization"] = "Bearer #{key}" unless key.empty?
+        h
+      end
+
+      def resolve_tool_index(evt, item_to_index, item_id: nil)
+        return evt["output_index"].to_i unless evt["output_index"].nil?
+        iid = (item_id || evt["item_id"]).to_s
+        return item_to_index[iid] if !iid.empty? && item_to_index.key?(iid)
+        0
+      end
+
+      def normalize_usage(u)
+        return nil unless u.is_a?(Hash)
+        in_tok = (u["input_tokens"] || u["prompt_tokens"] || 0).to_i
+        out_tok = (u["output_tokens"] || u["completion_tokens"] || 0).to_i
+        total_tok = (u["total_tokens"] || (in_tok + out_tok)).to_i
+        in_details = u["input_tokens_details"].is_a?(Hash) ? u["input_tokens_details"] : {}
+        out_details = u["output_tokens_details"].is_a?(Hash) ? u["output_tokens_details"] : {}
+        cached = (in_details["cached_tokens"] || u["prompt_cache_hit_tokens"] || 0).to_i
+        reasoning_tok = (out_details["reasoning_tokens"] || 0).to_i
+        {
+          "prompt_tokens" => in_tok,
+          "completion_tokens" => out_tok,
+          "total_tokens" => total_tok,
+          "prompt_cache_hit_tokens" => cached,
+          "reasoning_tokens" => reasoning_tok
+        }
+      end
+
+      def extract_response_text(data)
+        return "" unless data.is_a?(Hash)
+        return data["output_text"].to_s if data["output_text"].is_a?(String) && !data["output_text"].empty?
+        out = data["output"]
+        return "" unless out.is_a?(Array)
+        chunks = []
+        out.each do |item|
+          next unless item.is_a?(Hash) && item["type"].to_s == "message"
+          content = item["content"]
+          if content.is_a?(String)
+            chunks << content
+          elsif content.is_a?(Array)
+            content.each do |part|
+              next unless part.is_a?(Hash)
+              if (part["type"] == "output_text" || part["type"] == "text") && part["text"].is_a?(String)
+                chunks << part["text"]
+              end
+            end
+          end
+        end
+        chunks.join
+      end
+
+      def build_input_items(messages)
+        img_indices = []
+        messages.each_with_index do |m, idx|
+          c = m["content"]
+          has_img = c.is_a?(Array) && c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+          if !has_img && m["_attachments"].is_a?(Array)
+            has_img = m["_attachments"].any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
+          end
+          img_indices << idx if has_img
+        end
+        keep_from = img_indices.length > MAX_INLINE_IMAGE_TURNS ? img_indices[-MAX_INLINE_IMAGE_TURNS] : 0
+
+        items = []
+        pending_tool_parts = []
+        flush_tool_attachments = lambda do |merge_into_user = nil|
+          parts = pending_tool_parts
+          pending_tool_parts = []
+          has_media = parts.any? { |p| p[:type] == "input_image" || p[:type] == "input_file" }
+          return merge_into_user unless has_media
+
+          prefix = [{ type: "input_text", text: "Attached item(s) from tool result:" }] + parts
+          if merge_into_user
+            existing = merge_into_user[:content]
+            merged =
+              if existing.is_a?(Array)
+                prefix + existing
+              else
+                txt = existing.to_s
+                txt.empty? ? prefix : (prefix + [{ type: "input_text", text: txt }])
+              end
+            return { type: "message", role: "user", content: merged }
+          end
+          items << { type: "message", role: "user", content: prefix }
+          nil
+        end
+
+        messages.each_with_index do |m, idx|
+          case m["role"]
+          when "tool"
+            items << {
+              type: "function_call_output",
+              call_id: m["tool_call_id"].to_s,
+              output: m["content"].to_s
+            }
+            if m["_attachments"].is_a?(Array) && !m["_attachments"].empty?
+              pending_tool_parts.concat(serialize_responses_parts(m["_attachments"], include_images: idx >= keep_from))
+            end
+          when "user"
+            user_item = build_user_item(m, include_images: idx >= keep_from)
+            items << flush_tool_attachments.call(user_item)
+          when "assistant"
+            flush_tool_attachments.call
+            text = m["content"].to_s
+            unless text.empty?
+              items << {
+                type: "message",
+                role: "assistant",
+                content: [{ type: "output_text", text: text }]
+              }
+            end
+            if m["tool_calls"].is_a?(Array) && !m["tool_calls"].empty?
+              m["tool_calls"].each do |tc|
+                items << {
+                  type: "function_call",
+                  call_id: tc["id"].to_s,
+                  name: tc["name"].to_s,
+                  arguments: JSON.generate(tc["arguments"] || {})
+                }
+              end
+            end
+          else
+            flush_tool_attachments.call
+            items << {
+              type: "message",
+              role: m["role"].to_s,
+              content: m["content"].to_s
+            }
+          end
+        end
+        flush_tool_attachments.call
+        items
+      end
+
+      def build_user_item(msg, include_images: true)
+        content = msg["content"]
+        if content.is_a?(Array)
+          parts = serialize_responses_parts(content, include_images: include_images)
+          has_media = parts.any? { |p| p[:type] == "input_image" || p[:type] == "input_file" }
+          if has_media
+            { type: "message", role: "user", content: parts }
+          else
+            text_only = parts.map { |p| p[:text].to_s }.reject(&:empty?).join("\n")
+            { type: "message", role: "user", content: text_only }
+          end
+        else
+          { type: "message", role: "user", content: content.to_s }
+        end
+      end
+
+      def serialize_responses_parts(content, include_images: true)
+        allow_vision = supports_vision?
+        allow_files = supports_files_api?
         parts = []
         content.each do |part|
           next unless part.is_a?(Hash)
           case part["type"].to_s
-          when "text"
-            parts << { type: "text", text: part["text"].to_s }
-          when "file"
+          when "text", "input_text"
+            parts << { type: "input_text", text: part["text"].to_s }
+          when "file", "input_file"
             fid = (part["file_id"] || part[:file_id]).to_s
-            parts << { type: "file", file_id: fid } unless fid.empty?
-          when "image_url"
-            if include_images
+            if allow_files && !fid.empty?
+              parts << { type: "input_file", file_id: fid }
+            elsif !fid.empty?
+              parts << { type: "input_text", text: "[file reference omitted: active provider does not support Files API]" }
+            end
+          when "image_url", "input_image"
+            meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
+            label = meta["name"] || "image"
+            path_hint = meta["path"] ? " (#{meta['path']})" : ""
+            if allow_vision && include_images
               iu = part["image_url"]
               url = iu.is_a?(Hash) ? (iu["url"] || iu[:url]).to_s : iu.to_s
-              parts << { type: "image_url", image_url: { url: url } } unless url.empty?
+              parts << { type: "input_image", image_url: url } unless url.empty?
+            elsif !allow_vision
+              parts << { type: "input_text", text: "[image omitted: active model does not support vision: #{label}#{path_hint}]" }
             else
-              meta = part["_meta"].is_a?(Hash) ? part["_meta"] : {}
-              label = meta["name"] || "image"
-              path_hint = meta["path"] ? " (#{meta['path']})" : ""
-              parts << { type: "text", text: "[earlier image omitted: #{label}#{path_hint}]" }
+              parts << { type: "input_text", text: "[earlier image omitted: #{label}#{path_hint}]" }
             end
           end
         end
         parts
-      end
-
-      def to_deepseek_message(msg, include_images: true)
-        case msg["role"]
-        when "assistant"
-          out = { role: "assistant", content: msg["content"] }
-          if msg["reasoning_content"].is_a?(String) && !msg["reasoning_content"].empty?
-            out[:reasoning_content] = msg["reasoning_content"]
-          end
-          if msg["tool_calls"].is_a?(Array) && !msg["tool_calls"].empty?
-            out[:tool_calls] = msg["tool_calls"].map do |tc|
-              {
-                id: tc["id"],
-                type: "function",
-                function: {
-                  name: tc["name"],
-                  arguments: JSON.generate(tc["arguments"] || {})
-                }
-              }
-            end
-          end
-          out
-        when "tool"
-          {
-            role: "tool",
-            tool_call_id: msg["tool_call_id"],
-            content: msg["content"].to_s
-          }
-        else
-          content = msg["content"]
-          if content.is_a?(Array)
-            parts = serialize_content_parts(content, include_images: include_images)
-            has_media = parts.any? { |p| p[:type] == "image_url" || p[:type] == "file" }
-            if has_media
-              { role: msg["role"], content: parts }
-            else
-              text_only = parts.map { |p| p[:text].to_s }.reject(&:empty?).join("\n")
-              { role: msg["role"], content: text_only }
-            end
-          else
-            { role: msg["role"], content: content.to_s }
-          end
-        end
       end
 
       def parse_json_safe(str)
@@ -472,5 +639,8 @@ module Rgr
         { "code" => raw }
       end
     end
+
+    # Backward-compatible alias for existing RSI user extensions.
+    DeepSeekClient = ResponsesClient
   end
 end

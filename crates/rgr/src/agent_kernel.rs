@@ -131,6 +131,28 @@ unsafe extern "C" fn native_load_toml_json(
     }
 }
 
+unsafe extern "C" fn native_save_toml_sections(
+    mrb: *mut sys::mrb_state,
+    _self_val: sys::mrb_value,
+) -> sys::mrb_value {
+    // SAFETY: `mrb` is the active interpreter invoking this C callback.
+    let ctx = unsafe { Context::from_raw(mrb) };
+    let res = {
+        let call_args = ctx.args();
+        let Some(path) = call_args.first().and_then(|v| v.to_string_lossy()) else {
+            ctx.raise_runtime_error(c"path must be a string");
+        };
+        let Some(patch_json) = call_args.get(1).and_then(|v| v.to_string_lossy()) else {
+            ctx.raise_runtime_error(c"patch_json must be a string");
+        };
+        config::save_toml_sections_from_json(Path::new(&path), &patch_json)
+    };
+    match res {
+        Ok(()) => Value::bool(true).into_raw(),
+        Err(err) => ctx.raise_runtime_owned(err),
+    }
+}
+
 impl HostModule for AgentKernelModule {
     fn mount(&self, ctx: Context) -> Result<(), RuntimeError> {
         let rgr = ctx.define_module(c"Rgr");
@@ -142,6 +164,11 @@ impl HostModule for AgentKernelModule {
         );
         agent.define_module_function(c"_load_dotenv_json", native_load_dotenv_json, args::req(1));
         agent.define_module_function(c"_load_toml_json", native_load_toml_json, args::req(1));
+        agent.define_module_function(
+            c"_save_toml_sections",
+            native_save_toml_sections,
+            args::req(2),
+        );
 
         for module in AGENT_MODULES {
             ctx.eval_named(module.source.as_bytes(), module.eval_name)?;
