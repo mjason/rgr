@@ -70,6 +70,8 @@ else
     case cross_target
     when "x86_64-apple-darwin"
       conf.toolchain :clang
+      conf.host_target = cross_target
+      conf.ports :posix
       [conf.cc, conf.cxx, conf.objc, conf.asm, conf.linker].each do |cmd|
         cmd.flags << %w(-arch x86_64)
       end
