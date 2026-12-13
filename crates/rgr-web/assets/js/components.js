@@ -46,8 +46,7 @@ const COPY_SVG = () =>
     "M5 15H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1",
   ]);
 const CHECK_SVG = () => svgIcon("M20 6L9 17l-5-5");
-const PAPERCLIP_SVG = () =>
-  svgIcon("M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48");
+const PLUS_SVG = () => svgIcon(["M12 5v14", "M5 12h14"]);
 const FILE_SVG = () =>
   svgIcon(["M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z", "M14 2v6h6"]);
 const CLOSE_XS_SVG = () => svgIcon(["M18 6L6 18", "M6 6l12 12"]);
@@ -774,7 +773,7 @@ export class RgrComposer extends RgrElement {
     const textarea = h("textarea", {
       class: "rgr-composer-input",
       rows: "1",
-      placeholder: "Ask RgR anything, paste images, drop files, or run /status, /effort ...",
+      placeholder: "Ask RgR anything…",
       "aria-label": "Message input",
     });
 
@@ -786,7 +785,7 @@ export class RgrComposer extends RgrElement {
         title: "Attach images or files (or paste / drag & drop)",
         "aria-label": "Attach images or files",
       },
-      PAPERCLIP_SVG(),
+      PLUS_SVG(),
     );
 
     const EFFORT_OPTIONS = [
@@ -807,7 +806,6 @@ export class RgrComposer extends RgrElement {
         "aria-expanded": "false",
         title: "Switch model",
       },
-      SPARK_SVG(),
       modelNameEl,
       CHEVRON_DOWN_SVG(),
     );
@@ -822,9 +820,8 @@ export class RgrComposer extends RgrElement {
         class: "rgr-effort-pill",
         "aria-haspopup": "menu",
         "aria-expanded": "false",
-        title: "Select thinking level",
+        title: "Thinking level",
       },
-      h("span", { class: "rgr-pill-prefix" }, "Thinking:"),
       effortLabelEl,
       CHEVRON_DOWN_SVG(),
     );
@@ -1312,12 +1309,14 @@ export class RgrComposer extends RgrElement {
       renderModelMenu(st);
       renderEffortMenu(eff);
       const used = st.promptTokens || st.estimatedTokens || 0;
+      const ctxWin = st.contextWindow || 1_000_000;
       const pct = Math.min(100, Math.max(0, Number(st.usagePercent) || 0));
       const visualPct = used > 0 ? Math.max(pct, 3) : 0;
       fgCircle.setAttribute("stroke-dashoffset", (circ * (1 - visualPct / 100)).toFixed(2));
       ctxMeterBtn.dataset.warn = String(pct >= 80);
       const cache = st.cacheHitTokens ? ` · ${fmtCompact(st.cacheHitTokens)} cached` : "";
-      ctxTextEl.textContent = `${fmtCompact(used)} / ${fmtCompact(st.contextWindow || 1_000_000)} (${pct}%)${cache}`;
+      ctxTextEl.textContent = `${Math.round(pct)}%`;
+      ctxMeterBtn.title = `Context: ${fmtCompact(used)} / ${fmtCompact(ctxWin)} (${pct}%)${cache} — click to inspect Memory`;
       syncSendState();
     });
 
@@ -1330,13 +1329,8 @@ export class RgrComposer extends RgrElement {
       h(
         "div",
         { class: "rgr-composer-bar" },
-        h("div", { class: "rgr-composer-meta" }, attachBtn, modelPicker, effortPicker, ctxMeterBtn),
-        h(
-          "div",
-          { class: "rgr-composer-right" },
-          h("span", { class: "rgr-composer-hint" }, "⏎ Send · ⇧⏎ Newline"),
-          sendBtn,
-        ),
+        h("div", { class: "rgr-composer-meta" }, attachBtn, ctxMeterBtn),
+        h("div", { class: "rgr-composer-right" }, modelPicker, effortPicker, sendBtn),
       ),
     );
 

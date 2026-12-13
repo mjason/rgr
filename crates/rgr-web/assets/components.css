@@ -1284,10 +1284,10 @@ rgr-composer {
 .rgr-composer-card {
   display: flex;
   flex-direction: column;
-  border-radius: var(--radius-panel);
+  border-radius: 24px;
   background: var(--bg-layer-1);
   box-shadow: var(--shadow-composer);
-  padding: 12px 12px 10px 16px;
+  padding: 14px 14px 10px 18px;
   transition: box-shadow 150ms ease;
 }
 
@@ -1297,7 +1297,7 @@ rgr-composer {
 
 .rgr-composer-input {
   width: 100%;
-  min-height: 44px;
+  min-height: 40px;
   max-height: 34dvh;
   resize: none;
   border: none;
@@ -1307,7 +1307,7 @@ rgr-composer {
   font-family: var(--font-sans);
   font-size: var(--font-size-body);
   line-height: 22px;
-  padding: 2px 0 8px;
+  padding: 2px 4px 8px 0;
 }
 
 .rgr-composer-input::placeholder {
@@ -1319,22 +1319,34 @@ rgr-composer {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 4px;
+  padding-top: 2px;
+  flex-wrap: nowrap;
 }
 
 .rgr-composer-meta,
 .rgr-composer-right {
   display: flex;
   align-items: center;
-  gap: 8px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+
+.rgr-composer-meta {
+  gap: 4px;
+  flex: 0 1 auto;
+}
+
+.rgr-composer-right {
+  gap: 2px;
+  flex: 0 1 auto;
+  margin-left: auto;
 }
 
 .rgr-picker-wrap {
   position: relative;
   display: inline-flex;
   align-items: center;
+  min-width: 0;
 }
 
 .rgr-picker-wrap[hidden],
@@ -1345,79 +1357,68 @@ rgr-composer {
 .rgr-model-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-l1);
-  background: var(--bg-card-subtle);
-  color: var(--text-secondary);
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
-  line-height: 18px;
+  line-height: 20px;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 
 .rgr-model-pill:hover,
 .rgr-model-pill[data-open="true"] {
   background: var(--interactive-hover);
-  color: var(--text-primary);
-  border-color: var(--border-l2);
 }
 
 .rgr-model-pill .rgr-pill-label {
-  max-width: 160px;
+  max-width: 180px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.rgr-model-pill svg {
-  width: 12px;
-  height: 12px;
-  flex: none;
-  fill: none;
-  stroke: var(--tone-info);
-  stroke-width: 2;
-}
-
 .rgr-effort-pill {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 9px;
+  gap: 3px;
+  height: 32px;
+  padding: 0 9px;
   border-radius: var(--radius-pill);
-  border: 1px solid var(--border-l1);
+  border: none;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
   font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  line-height: 18px;
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 20px;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 
 .rgr-effort-pill:hover,
 .rgr-effort-pill[data-open="true"] {
   background: var(--interactive-hover);
   color: var(--text-primary);
-  border-color: var(--border-l2);
-}
-
-.rgr-pill-prefix {
-  color: var(--text-tertiary);
-  font-weight: 400;
 }
 
 .rgr-pill-caret {
-  width: 12px !important;
-  height: 12px !important;
+  width: 13px;
+  height: 13px;
   flex: none;
   fill: none;
-  stroke: var(--text-tertiary) !important;
-  stroke-width: 2;
+  stroke: var(--text-tertiary);
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   transition: transform var(--dur-fast) var(--ease-out);
 }
 
@@ -1428,29 +1429,29 @@ rgr-composer {
 
 .rgr-effort-pill[data-effort="max"] {
   color: var(--tone-info);
-  border-color: var(--border-focus);
-  background: var(--tone-info-bg);
+  font-weight: 500;
 }
 
 .rgr-effort-pill[data-effort="off"] {
-  color: var(--text-tertiary);
+  color: var(--text-caption);
 }
 
-/* Gemini-style floating composer picker popovers */
+/* Gemini/ChatGPT-style floating composer picker popovers (right-aligned above triggers) */
 .rgr-popover-menu {
   position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
+  bottom: calc(100% + 10px);
+  right: 0;
+  left: auto;
   z-index: 60;
   min-width: 240px;
   max-width: min(340px, calc(100vw - 32px));
   max-height: min(360px, 55dvh);
   overflow-y: auto;
   padding: 6px;
-  border-radius: 14px;
+  border-radius: 16px;
   border: 1px solid var(--border-l1);
   background: var(--bg-layer-1);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06);
   animation: rgr-popover-in 120ms var(--ease-out);
 }
 
@@ -1596,26 +1597,26 @@ rgr-composer {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 26px;
+  width: 32px;
+  height: 32px;
   padding: 0;
-  border: 1px solid var(--border-l1);
-  border-radius: var(--radius-pill);
+  border: none;
+  border-radius: 50%;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: background 100ms ease, color 100ms ease, border-color 100ms ease;
+  flex: none;
+  transition: background 100ms ease, color 100ms ease;
 }
 
 .rgr-attach-btn:hover {
   background: var(--interactive-hover);
   color: var(--text-primary);
-  border-color: var(--border-l2);
 }
 
 .rgr-attach-btn svg {
-  width: 14px;
-  height: 14px;
+  width: 18px;
+  height: 18px;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.9;
@@ -1888,8 +1889,9 @@ rgr-composer {
 .rgr-ctx-meter {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 9px 3px 6px;
+  gap: 5px;
+  height: 32px;
+  padding: 0 8px 0 6px;
   border: none;
   border-radius: var(--radius-pill);
   background: transparent;
@@ -1899,6 +1901,7 @@ rgr-composer {
   font-variant-numeric: tabular-nums;
   font-size: 11.5px;
   line-height: 18px;
+  white-space: nowrap;
   cursor: pointer;
   transition: background 100ms ease, color 100ms ease;
 }
@@ -1933,21 +1936,10 @@ rgr-composer {
   stroke: var(--tone-warn);
 }
 
-.rgr-composer-hint {
-  font-size: 11px;
-  color: var(--text-caption);
-  white-space: nowrap;
-}
-
-@media (max-width: 639px) {
-  .rgr-composer-hint {
-    display: none;
-  }
-}
-
 .rgr-send-btn {
   width: 32px;
   height: 32px;
+  margin-left: 6px;
   border-radius: 999px;
   border: none;
   background: var(--btn-primary-bg);

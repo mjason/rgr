@@ -117,8 +117,8 @@
   --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.045);
   --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
   --shadow-active-pill: 0 1px 2px rgba(15, 23, 42, 0.06), 0 0 0 1px rgba(15, 23, 42, 0.055);
-  --shadow-composer: 0 2px 10px rgba(15, 23, 42, 0.045), 0 0 0 1px var(--border-l2);
-  --shadow-composer-focus: 0 6px 22px rgba(15, 23, 42, 0.075), 0 0 0 1px rgba(65, 118, 230, 0.42), 0 0 0 3.5px rgba(65, 118, 230, 0.09);
+  --shadow-composer: 0 2px 12px rgba(15, 23, 42, 0.05), 0 0 0 1px var(--border-l2);
+  --shadow-composer-focus: 0 6px 24px rgba(15, 23, 42, 0.08), 0 0 0 1px var(--border-l3);
   --shadow-popover: 0 10px 30px rgba(15, 23, 42, 0.11), 0 2px 6px rgba(15, 23, 42, 0.05);
   --shadow-drawer: 0 16px 40px rgba(15, 23, 42, 0.13);
   --shadow-float: 0 4px 16px rgba(15, 23, 42, 0.10);
@@ -219,7 +219,7 @@ html[data-theme="dark"] {
   --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.26);
   --shadow-active-pill: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04);
   --shadow-composer: 0 4px 18px rgba(0, 0, 0, 0.30), 0 0 0 1px var(--border-l2);
-  --shadow-composer-focus: 0 8px 28px rgba(0, 0, 0, 0.44), 0 0 0 1px rgba(122, 170, 255, 0.45), 0 0 0 3.5px rgba(122, 170, 255, 0.12);
+  --shadow-composer-focus: 0 8px 28px rgba(0, 0, 0, 0.44), 0 0 0 1px var(--border-l3);
   --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
   --shadow-drawer: 0 20px 48px rgba(0, 0, 0, 0.54);
   --shadow-float: 0 6px 20px rgba(0, 0, 0, 0.42);

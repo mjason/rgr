@@ -185,7 +185,6 @@ module Rgr
             end
           end
         end
-        bytes += msg["reasoning_content"].to_s.bytesize
         if msg["tool_calls"].is_a?(Array)
           msg["tool_calls"].each do |tc|
             bytes += tc["name"].to_s.bytesize
@@ -268,8 +267,8 @@ module Rgr
       def status(messages, last_usage: nil)
         est = estimate_tokens(messages)
         reported = last_usage.is_a?(Hash) ? last_usage["prompt_tokens"].to_i : 0
-        used = reported > est ? reported : est
-        pct = @config.context_window > 0 ? ((used.to_f / @config.context_window) * 100.0).round(2) : 0.0
+        used = reported > 0 ? reported : est
+        pct = @config.context_window > 0 ? ((used.to_f / @config.context_window) * 100.0).round(1) : 0.0
         ltm_path = Rgr::Agent.long_term_memory_file
         {
           memory_class: self.class.name,
