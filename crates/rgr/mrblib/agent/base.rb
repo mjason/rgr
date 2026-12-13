@@ -612,19 +612,21 @@ module Rgr
               @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: stop_reason })
               refresh_workspace_slot(sess)
               @agent.notify("rgr/status/update", build_status_hash(sess, busy: false))
-              @agent.notify("rgr/sessions/updated", {})
               trigger_deferred_reboot_if_pending
             end
+            @agent.notify("rgr/sessions/updated", {})
           rescue Rgr::Loop::CancelledError
             # Cancelled cleanly by user Stop button.
             sess.record_event("turn_end", stopReason: "cancelled", usage: sess.last_usage)
             @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: "cancelled" })
             @agent.notify("rgr/status/update", build_status_hash(sess, busy: false))
+            @agent.notify("rgr/sessions/updated", {})
           rescue StandardError, ScriptError => e
             Rgr.log("trigger_turn (#{source}) failed: #{e.class}: #{e.message}")
             sess.record_event("turn_end", stopReason: "error", usage: sess.last_usage)
             @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: "error" })
             @agent.notify("rgr/status/update", build_status_hash(sess, busy: false))
+            @agent.notify("rgr/sessions/updated", {})
             publish("turn:error", { session_id: sid, source: source, error: "#{e.class}: #{e.message}" }, source: "Rgr::Agent::Base")
           ensure
             list = @bg_cancels[sid]
@@ -658,29 +660,36 @@ module Rgr
         @sessions.values.max_by { |s| s.updated_at.to_s }
       end
 
+      def config_for(session = nil)
+        sess = session || current_session
+        @config.for_session(model_key: sess&.model_key, effort: sess&.effort)
+      end
+
       def build_status_hash(session = nil, busy: nil)
         sess = session || current_session
+        cfg = config_for(sess)
         msgs = sess ? sess.messages : []
         usage = sess ? sess.last_usage : nil
-        mem = @memory.status(msgs, last_usage: usage)
+        mem = @memory.status(msgs, last_usage: usage, config: cfg)
         env = ShellEnv.snapshot(sess ? sess.cwd : Dir.pwd)
         is_busy = busy.nil? ? (sess ? sess.busy? : false) : !!busy
         {
-          "model" => @config.model,
-          "modelAlias" => @config.model_alias,
-          "modelDisplay" => @config.display_name,
-          "provider" => @config.provider,
-          "activeModelKey" => @config.active_model_key,
-          "baseUrl" => @config.base_url,
-          "models" => @config.available_models,
-          "thinking" => @config.thinking || "enabled",
-          "supportsThinking" => @config.supports_thinking?,
-          "vision" => @config.vision?,
-          "filesApi" => @config.files_api?,
-          "reasoningEffort" => @config.effective_effort,
+          "sessionId" => sess ? sess.id : nil,
+          "model" => cfg.model,
+          "modelAlias" => cfg.model_alias,
+          "modelDisplay" => cfg.display_name,
+          "provider" => cfg.provider,
+          "activeModelKey" => cfg.active_model_key,
+          "baseUrl" => cfg.base_url,
+          "models" => @config.available_models(active_key: cfg.active_model_key),
+          "thinking" => cfg.thinking || "enabled",
+          "supportsThinking" => cfg.supports_thinking?,
+          "vision" => cfg.vision?,
+          "filesApi" => cfg.files_api?,
+          "reasoningEffort" => cfg.effective_effort,
           "bootCount" => Rgr::Host.boot_count,
           "version" => Rgr::VERSION,
-          "configured" => @config.configured?,
+          "configured" => cfg.configured?,
           "busy" => is_busy,
           "cwd" => sess ? sess.cwd : Dir.pwd,
           "promptTokens" => mem[:last_prompt_tokens] || 0,
@@ -777,12 +786,15 @@ module Rgr
       VISION_IMAGE_MIMES = %w[image/png image/jpeg image/webp image/gif].freeze
 
       def handle_llm_turn(sid, session, text, cancel, attachments: [])
-        unless @config.configured?
-          key_name = @config.api_key_env.to_s.empty? ? "API key" : @config.api_key_env
+        # Freeze this turn's resolved model & effort so concurrent sessions or mid-turn
+        # manual switches never cross-contaminate an in-flight tool-calling loop.
+        turn_cfg = config_for(session)
+        unless turn_cfg.configured?
+          key_name = turn_cfg.api_key_env.to_s.empty? ? "API key" : turn_cfg.api_key_env
           emit_text(
             sid,
             session,
-            "#{key_name} is not configured for `#{@config.active_model_key}` (`#{@config.base_url}`).\n" \
+            "#{key_name} is not configured for `#{turn_cfg.active_model_key}` (`#{turn_cfg.base_url}`).\n" \
             "Open **Models** in the Web UI (or run `/model` to switch providers, or `rgr secrets --global set #{key_name} sk-...`)."
           )
           return "end_turn"
@@ -791,12 +803,12 @@ module Rgr
         run_hooks(self.class.before_turn_hooks, sid, session, text)
         publish("turn:started", { session_id: sid, text: text[0, 200], attachments: attachments.length }, source: "Rgr::Agent::Base")
 
-        llm_content = build_user_llm_content(text, attachments, cancel: cancel)
+        llm_content = build_user_llm_content(text, attachments, cancel: cancel, config: turn_cfg)
         session.messages << { "role" => "user", "content" => llm_content }
         prune_old_inline_images!(session, keep: MAX_RETAINED_IMAGE_TURNS)
         system_prompt = build_system_prompt(session: session)
         begin
-          system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "auto context threshold")
+          system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "auto context threshold", config: turn_cfg)
         rescue Rgr::Loop::CancelledError
           return "cancelled"
         end
@@ -804,7 +816,7 @@ module Rgr
         round = 0
         total_tools = 0
         final_text = +""
-        max_rounds = @config.max_tool_rounds # 0 = unlimited
+        max_rounds = turn_cfg.max_tool_rounds # 0 = unlimited
 
         loop do
           break if cancel.cancelled?
@@ -813,7 +825,7 @@ module Rgr
 
           if round > 1
             begin
-              system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "mid-turn auto context threshold")
+              system_prompt = maybe_auto_compact(sid, session, system_prompt, cancel, reason: "mid-turn auto context threshold", config: turn_cfg)
             rescue Rgr::Loop::CancelledError
               return "cancelled"
             end
@@ -825,6 +837,7 @@ module Rgr
               system_prompt: system_prompt,
               messages: session.messages,
               cancel: cancel,
+              config: turn_cfg,
               on_text: ->(chunk) { emit_text(sid, session, chunk) },
               on_thought: ->(chunk) { emit_thought(sid, session, chunk) }
             )
@@ -834,7 +847,7 @@ module Rgr
             if !overflow_retried && @memory.context_overflow_error?(e)
               overflow_retried = true
               begin
-                recovered = recover_from_overflow(sid, session, cancel)
+                recovered = recover_from_overflow(sid, session, cancel, config: turn_cfg)
               rescue Rgr::Loop::CancelledError
                 return "cancelled"
               end
@@ -867,9 +880,9 @@ module Rgr
             if turn[:finish_reason] == "length"
               note =
                 if turn[:text].empty?
-                  "\n[Output stopped at max_tokens=#{@config.max_tokens} during reasoning before replying. Raise or remove DEEPSEEK_MAX_TOKENS/LLM_MAX_TOKENS in `.rgr/.env` (default 65536), or send \"继续\".]"
+                  "\n[Output stopped at max_tokens=#{turn_cfg.max_tokens} during reasoning before replying. Raise or remove DEEPSEEK_MAX_TOKENS/LLM_MAX_TOKENS in `.rgr/.env` (default 65536), or send \"继续\".]"
                 else
-                  "\n\n[Output truncated at max_tokens=#{@config.max_tokens}]"
+                  "\n\n[Output truncated at max_tokens=#{turn_cfg.max_tokens}]"
                 end
               emit_text(sid, session, note)
             elsif turn[:text].empty? && final_text.empty?
@@ -882,7 +895,7 @@ module Rgr
           turn[:tool_calls].each do |tc|
             break if cancel.cancelled?
             total_tools += 1
-            @pending_tool_state[sid] = { attachments: [], budget: round_budget }
+            @pending_tool_state[sid] = { attachments: [], budget: round_budget, config: turn_cfg }
             tool_atts = []
             begin
               output = execute_tool_call(sid, session, tc, cancel: cancel)
@@ -1147,14 +1160,16 @@ module Rgr
         end
       end
 
-      def maybe_auto_compact(sid, session, system_prompt, cancel, reason:)
+      def maybe_auto_compact(sid, session, system_prompt, cancel, reason:, config: nil)
+        cfg = config || config_for(session)
         return system_prompt unless @memory.should_compact?(
           session.messages,
           system_prompt: system_prompt,
-          last_prompt_tokens: session.last_prompt_tokens
+          last_prompt_tokens: session.last_prompt_tokens,
+          config: cfg
         )
 
-        res = @memory.compact!(session.messages, reason: reason, async: true, cancel: cancel)
+        res = @memory.compact!(session.messages, reason: reason, async: true, cancel: cancel, config: cfg)
         if res[:compacted]
           session.last_usage = nil
           summary = "Auto-compacted #{res[:before_messages]} -> #{res[:after_messages]} messages (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
@@ -1172,8 +1187,9 @@ module Rgr
         system_prompt
       end
 
-      def recover_from_overflow(sid, session, cancel)
-        res = @memory.compact!(session.messages, reason: "context overflow recovery", async: true, cancel: cancel)
+      def recover_from_overflow(sid, session, cancel, config: nil)
+        cfg = config || config_for(session)
+        res = @memory.compact!(session.messages, reason: "context overflow recovery", async: true, cancel: cancel, config: cfg)
         return nil unless res[:compacted]
         session.last_usage = nil
         summary = "Overflow recovery compacted #{res[:before_messages]} -> #{res[:after_messages]} messages (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
@@ -1233,7 +1249,7 @@ module Rgr
       end
 
       def handle_memory_command(sid, session)
-        st = @memory.status(session.messages, last_usage: session.last_usage)
+        st = @memory.status(session.messages, last_usage: session.last_usage, config: config_for(session))
         ltm = @memory.read_long_term
         reported = st[:last_prompt_tokens] ? " (last API prompt_tokens: #{st[:last_prompt_tokens]}, cache_hit: #{st[:cache_hit_tokens] || 0})" : ""
         auto_label = st[:auto_compact] ? "#{st[:compact_threshold]} tok (reserve #{st[:reserve_tokens]}, keep #{st[:keep_recent_tokens]})" : "disabled (manual /compact only)"
@@ -1258,7 +1274,8 @@ module Rgr
             reason: reason,
             instruction: instruction.empty? ? nil : instruction,
             async: true,
-            cancel: cancel
+            cancel: cancel,
+            config: config_for(session)
           )
           if res[:compacted]
             session.last_usage = nil
@@ -1280,11 +1297,12 @@ module Rgr
       end
 
       def handle_status_command(sid, session)
-        mem = @memory.status(session.messages, last_usage: session.last_usage)
+        cfg = config_for(session)
+        mem = @memory.status(session.messages, last_usage: session.last_usage, config: cfg)
         lines = [
           "- agent: `#{self.class.name}` (< `Rgr::Agent::Base`) | memory: `#{mem[:memory_class]}`",
-          "- provider: `#{@config.provider}` | model: `#{@config.model}` | base_url: `#{@config.base_url}` | effort: `#{@config.effective_effort}` | vision: #{@config.vision?} | files_api: #{@config.files_api?}",
-          "- configured: #{@config.configured?} | boot_count: #{Rgr::Host.boot_count}",
+          "- provider: `#{cfg.provider}` | model: `#{cfg.model}` | base_url: `#{cfg.base_url}` | effort: `#{cfg.effective_effort}` | vision: #{cfg.vision?} | files_api: #{cfg.files_api?}",
+          "- configured: #{cfg.configured?} | boot_count: #{Rgr::Host.boot_count}",
           "- messages: #{session.messages.length} | tokens: ~#{mem[:estimated_tokens]}/#{mem[:compact_threshold]} tokens (#{mem[:usage_percent]}% of #{mem[:context_window]} ctx, reserve #{mem[:reserve_tokens]}, keep #{mem[:keep_recent_tokens]})",
           "- patches: #{Rgr::Agent.loaded_patches.length} loaded, #{Rgr::Agent.patch_errors.length} failed | timers: #{Rgr::Loop.timers.length} | watchers: #{Rgr::Loop.watchers.length} | subs: #{Rgr::Bus.subscriptions.length}",
           "- entry: `#{Rgr::Agent.entry_file}`"
@@ -1353,9 +1371,10 @@ module Rgr
 
       def handle_model_command(sid, session, arg)
         raw = arg.to_s.strip
+        cfg = config_for(session)
         if raw.empty? || raw == "list"
-          lines = ["### Models (Active: `#{@config.active_model_key}` · `#{@config.base_url}`)"]
-          @config.available_models.each do |m|
+          lines = ["### Models (Active: `#{cfg.active_model_key}` · `#{cfg.base_url}`)"]
+          @config.available_models(active_key: cfg.active_model_key).each do |m|
             mark = m["active"] ? " **(active)**" : ""
             alias_tag = m["alias"].to_s.empty? ? "" : " (alias: `#{m['alias']}`)"
             auth = m["configured"] ? "ready" : "missing #{m['api_key_env']}"
@@ -1372,12 +1391,16 @@ module Rgr
         end
 
         selected = @config.select_model!(raw, persist_scope: :auto)
+        session.model_key = selected
+        session.save_meta!
+        new_cfg = config_for(session)
         @agent.notify("rgr/status/update", build_status_hash(session))
+        @agent.notify("rgr/sessions/updated", {})
         refresh_workspace_slot(session, notify: true)
         emit_text(
           sid,
           session,
-          "Switched active model to `#{selected}` (`#{@config.base_url}`, ctx `#{@config.context_window}`, max_tokens `#{@config.max_tokens}`)."
+          "Switched this session's model to `#{selected}` (`#{new_cfg.base_url}`, ctx `#{new_cfg.context_window}`, max_tokens `#{new_cfg.max_tokens}`)."
         )
       rescue ArgumentError => e
         emit_text(sid, session, "#{e.message}\nUsage: `/model` to list, `/model <provider/model_id>` to switch")
@@ -1385,18 +1408,22 @@ module Rgr
 
       def handle_effort_command(sid, session, arg)
         raw = arg.to_s.strip.downcase
+        cfg = config_for(session)
         if raw.empty?
           emit_text(
             sid,
             session,
-            "Current thinking effort: `#{@config.effective_effort}` (thinking: `#{@config.thinking || 'default'}`).\n" \
+            "Current thinking effort: `#{cfg.effective_effort}` (thinking: `#{cfg.thinking || 'default'}`).\n" \
             "Usage: `/effort low|high|max|off|default`"
           )
           return
         end
         eff = @config.set_effort!(raw)
+        session.effort = (raw == "default" || raw == "auto") ? nil : eff
+        session.save_meta!
         @agent.notify("rgr/status/update", build_status_hash(session))
-        emit_text(sid, session, "Thinking effort set to `#{eff}` for subsequent turns.")
+        @agent.notify("rgr/sessions/updated", {})
+        emit_text(sid, session, "Thinking effort set to `#{config_for(session).effective_effort}` for this session.")
       rescue ArgumentError => e
         emit_text(sid, session, "#{e.message}\nUsage: `/effort low|high|max|off|default`")
       end
@@ -1626,6 +1653,8 @@ module Rgr
             title: data["title"] || existing&.title,
             updated_at: data["updated_at"] || existing&.updated_at,
             events: existing&.events,
+            model_key: data["model_key"] || existing&.model_key,
+            effort: data["effort"] || existing&.effort,
             reboot_callback: method(:schedule_reboot),
             memory: @memory,
             ui: @ui,
@@ -1644,11 +1673,17 @@ module Rgr
         }
       end
 
-      def ensure_session(sid, cwd = nil)
-        @active_sid = sid
+      def ensure_session(sid, cwd = nil, activate: true)
+        if activate
+          @active_sid = sid
+        else
+          @active_sid ||= sid
+        end
         @sessions[sid] ||= Session.new(
           id: sid,
           cwd: cwd || Dir.pwd,
+          model_key: @config.active_model_key,
+          effort: (@config.thinking == "disabled" ? "off" : @config.reasoning_effort),
           reboot_callback: method(:schedule_reboot),
           memory: @memory,
           ui: @ui,
@@ -1778,8 +1813,9 @@ module Rgr
         nil
       end
 
-      def llm_supports_files_api?
-        @llm.respond_to?(:supports_files_api?) && @llm.supports_files_api?
+      def llm_supports_files_api?(config: nil)
+        return false unless @llm.respond_to?(:supports_files_api?)
+        config ? @llm.supports_files_api?(config: config) : @llm.supports_files_api?
       end
 
       def resolve_local_tool_path(session, raw_path)
@@ -1820,13 +1856,13 @@ module Rgr
         (len - idx) < expected ? raw.byteslice(0, idx) : raw
       end
 
-      def resolve_image_part(path:, name:, mime:, size:, data: nil, budget:, cancel: nil)
+      def resolve_image_part(path:, name:, mime:, size:, data: nil, budget:, cancel: nil, config: nil)
         detected = path ? sniff_image_mime(path) : nil
         effective_mime = detected || (VISION_IMAGE_MIMES.include?(mime.to_s.downcase) ? mime.to_s.downcase : nil)
         return { mode: :invalid, error: "not a supported raster image (PNG/JPEG/WebP/GIF)" } unless effective_mime
 
-        if path && llm_supports_files_api?
-          fid = @llm.upload_file(path, purpose: "user_data", filename: name, mime: effective_mime, cancel: cancel)
+        if path && llm_supports_files_api?(config: config)
+          fid = @llm.upload_file(path, purpose: "user_data", filename: name, mime: effective_mime, cancel: cancel, config: config)
           if fid && !fid.empty?
             disk_size = (File.size(path) rescue size).to_i
             return {
@@ -1882,7 +1918,7 @@ module Rgr
         }
       end
 
-      def resolve_file_part(path:, name:, mime:, size:, purpose: :auto, inline_small_text: true, allow_text_preview: false, budget:, cancel: nil)
+      def resolve_file_part(path:, name:, mime:, size:, purpose: :auto, inline_small_text: true, allow_text_preview: false, budget:, cancel: nil, config: nil)
         return { mode: :missing, size: size.to_i } unless path && File.file?(path)
 
         auto_purpose = purpose.nil? || purpose.to_sym == :auto
@@ -1893,7 +1929,8 @@ module Rgr
             mime: img_mime,
             size: size,
             budget: budget,
-            cancel: cancel
+            cancel: cancel,
+            config: config
           )
         end
 
@@ -1908,8 +1945,8 @@ module Rgr
           end
         end
 
-        if llm_supports_files_api?
-          fid = @llm.upload_file(path, purpose: purpose, filename: name, mime: mime, cancel: cancel)
+        if llm_supports_files_api?(config: config)
+          fid = @llm.upload_file(path, purpose: purpose, filename: name, mime: mime, cancel: cancel, config: config)
           if fid && !fid.empty?
             return {
               mode: :file_id,
@@ -1948,6 +1985,11 @@ module Rgr
         state ? state[:budget] : { image_bytes: 0 }
       end
 
+      def active_tool_config(sid, session)
+        state = @pending_tool_state[sid]
+        (state && state[:config]) || config_for(session)
+      end
+
       def queue_tool_attachment(sid, block)
         state = @pending_tool_state[sid]
         return false unless state && state[:attachments].is_a?(Array) && block.is_a?(Hash)
@@ -1965,7 +2007,8 @@ module Rgr
 
         name = (label && !label.to_s.strip.empty?) ? label.to_s.strip : File.basename(abs)
         budget = active_tool_budget(sid)
-        res = resolve_image_part(path: abs, name: name, mime: nil, size: 0, budget: budget, cancel: cancel)
+        cfg = active_tool_config(sid, session)
+        res = resolve_image_part(path: abs, name: name, mime: nil, size: 0, budget: budget, cancel: cancel, config: cfg)
         case res[:mode]
         when :file_id, :inline_base64
           attached = queue_tool_attachment(sid, res[:block])
@@ -2011,6 +2054,7 @@ module Rgr
 
         name = (label && !label.to_s.strip.empty?) ? label.to_s.strip : File.basename(abs)
         budget = active_tool_budget(sid)
+        cfg = active_tool_config(sid, session)
         res = resolve_file_part(
           path: abs,
           name: name,
@@ -2020,7 +2064,8 @@ module Rgr
           inline_small_text: true,
           allow_text_preview: true,
           budget: budget,
-          cancel: cancel
+          cancel: cancel,
+          config: cfg
         )
         case res[:mode]
         when :file_id, :inline_base64
@@ -2128,7 +2173,7 @@ module Rgr
         end
       end
 
-      def build_user_llm_content(text, attachments, cancel: nil)
+      def build_user_llm_content(text, attachments, cancel: nil, config: nil)
         return text if attachments.nil? || attachments.empty?
 
         notes = []
@@ -2149,7 +2194,8 @@ module Rgr
               size: size,
               data: att["data"],
               budget: budget,
-              cancel: cancel
+              cancel: cancel,
+              config: config
             )
             if res[:block]
               media_blocks << res[:block]
@@ -2170,7 +2216,8 @@ module Rgr
               inline_small_text: true,
               allow_text_preview: false,
               budget: budget,
-              cancel: cancel
+              cancel: cancel,
+              config: config
             )
             case res[:mode]
             when :inline_text
@@ -2300,49 +2347,54 @@ module Rgr
 
         @agent.on_prompt do |params, cancel|
           sid = params["sessionId"].to_s
-          session = ensure_session(sid)
+          session = ensure_session(sid, nil, activate: false)
           text, attachments = extract_prompt_parts(params["prompt"])
 
           stop_reason =
             begin
-              session.with_turn_lock(cancel) do
-                if session.title == "New Chat"
-                  title_src = text.strip
-                  title_src = "📎 #{attachments.first['name']}" if title_src.empty? && !attachments.empty?
-                  unless title_src.empty?
-                    clean = title_src.gsub(/\s+/, " ")
-                    session.title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
+              reason_out =
+                session.with_turn_lock(cancel) do
+                  if session.title == "New Chat"
+                    title_src = text.strip
+                    title_src = "📎 #{attachments.first['name']}" if title_src.empty? && !attachments.empty?
+                    unless title_src.empty?
+                      clean = title_src.gsub(/\s+/, " ")
+                      session.title = clean.length > 44 ? "#{clean[0, 44]}..." : clean
+                    end
                   end
+                  event_fields = { text: text }
+                  event_fields[:attachments] = ui_attachments_summary(attachments) unless attachments.empty?
+                  session.record_event("user_message", event_fields)
+                  @agent.notify("rgr/sessions/updated", {})
+
+                  reason =
+                    if attachments.empty? && text.start_with?("/")
+                      handle_slash_command(sid, session, text, cancel)
+                    else
+                      handle_llm_turn(sid, session, text, cancel, attachments: attachments)
+                    end
+
+                  session.record_event("turn_end", stopReason: reason, usage: session.last_usage)
+                  @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: reason })
+                  refresh_workspace_slot(session)
+                  @agent.notify("rgr/status/update", build_status_hash(session, busy: false))
+
+                  trigger_deferred_reboot_if_pending
+                  reason
                 end
-                event_fields = { text: text }
-                event_fields[:attachments] = ui_attachments_summary(attachments) unless attachments.empty?
-                session.record_event("user_message", event_fields)
-
-                reason =
-                  if attachments.empty? && text.start_with?("/")
-                    handle_slash_command(sid, session, text, cancel)
-                  else
-                    handle_llm_turn(sid, session, text, cancel, attachments: attachments)
-                  end
-
-                session.record_event("turn_end", stopReason: reason, usage: session.last_usage)
-                @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: reason })
-                refresh_workspace_slot(session)
-                @agent.notify("rgr/status/update", build_status_hash(session, busy: false))
-                @agent.notify("rgr/sessions/updated", {})
-
-                trigger_deferred_reboot_if_pending
-                reason
-              end
+              @agent.notify("rgr/sessions/updated", {})
+              reason_out
             rescue Rgr::Loop::CancelledError
               session.record_event("turn_end", stopReason: "cancelled", usage: session.last_usage)
               @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: "cancelled" })
               @agent.notify("rgr/status/update", build_status_hash(session, busy: false))
+              @agent.notify("rgr/sessions/updated", {})
               "cancelled"
             rescue StandardError, ScriptError => e
               session.record_event("turn_end", stopReason: "error", usage: session.last_usage)
               @agent.send_update(sid, { sessionUpdate: "turn_end", stopReason: "error" })
               @agent.notify("rgr/status/update", build_status_hash(session, busy: false))
+              @agent.notify("rgr/sessions/updated", {})
               raise e
             end
 

@@ -85,13 +85,15 @@ module Rgr
         @file_id_cache = {}
       end
 
-      def supports_vision?
-        @config.respond_to?(:vision?) ? @config.vision? : true
+      def supports_vision?(config: nil)
+        cfg = config || @config
+        cfg.respond_to?(:vision?) ? cfg.vision? : true
       end
 
-      def supports_files_api?
-        return false if @files_api_disabled_urls[@config.base_url]
-        @config.respond_to?(:files_api?) ? @config.files_api? : false
+      def supports_files_api?(config: nil)
+        cfg = config || @config
+        return false if @files_api_disabled_urls[cfg.base_url]
+        cfg.respond_to?(:files_api?) ? cfg.files_api? : false
       end
 
       def default_file_purpose(path, mime: nil)
@@ -119,10 +121,11 @@ module Rgr
       # Upload a local file to `POST {base_url}/files` and return its `file_id`
       # (cached per provider base_url + SHA-256 + purpose).
       # Returns `nil` when Files API is unsupported/disabled, file exceeds limits, or upload fails.
-      def upload_file(path, purpose: :auto, filename: nil, mime: nil, async: true, cancel: nil)
+      def upload_file(path, purpose: :auto, filename: nil, mime: nil, async: true, cancel: nil, config: nil)
+        cfg = config || @config
         started_at = Time.now
         raw = nil
-        return nil unless supports_files_api?
+        return nil unless supports_files_api?(config: cfg)
         return nil unless path && File.file?(path)
 
         resolved_purpose =
@@ -151,7 +154,7 @@ module Rgr
         return nil if raw.empty? || raw.bytesize > max_bytes
 
         now = Time.now.to_i
-        cache_key = "#{@config.base_url}:#{resolved_purpose}:#{Digest::SHA256.hexdigest(raw)}"
+        cache_key = "#{cfg.base_url}:#{resolved_purpose}:#{Digest::SHA256.hexdigest(raw)}"
         if (cached = @file_id_cache[cache_key])
           return cached[:id] if cached[:expires_at] > now
           @file_id_cache.delete(cache_key)
@@ -169,7 +172,7 @@ module Rgr
           "file" => part
         }
 
-        url = "#{@config.base_url}/files"
+        url = "#{cfg.base_url}/files"
         is_doc = resolved_purpose == "rich_layout_recognition" || resolved_purpose == "text_recognition"
         upload_timeout = is_doc ? 120 : 45
 
@@ -177,7 +180,7 @@ module Rgr
         2.times do |attempt|
           client = HTTP
             .timeout(connect: 15, global: upload_timeout)
-            .headers(auth_headers)
+            .headers(auth_headers({}, config: cfg))
           begin
             resp =
               if async
@@ -196,8 +199,8 @@ module Rgr
         end
 
         if [404, 405, 501].include?(resp.code)
-          @files_api_disabled_urls[@config.base_url] = true
-          Rgr.log("Files API unsupported by #{@config.base_url} (HTTP #{resp.code}); auto-falling back to inline/local mode")
+          @files_api_disabled_urls[cfg.base_url] = true
+          Rgr.log("Files API unsupported by #{cfg.base_url} (HTTP #{resp.code}); auto-falling back to inline/local mode")
           return nil
         end
         unless resp.status.success?
@@ -229,20 +232,21 @@ module Rgr
         nil
       end
 
-      def complete_json(system_prompt:, user_prompt:, async: true, cancel: nil)
+      def complete_json(system_prompt:, user_prompt:, async: true, cancel: nil, config: nil)
+        cfg = config || @config
         payload = {
-          model: @config.model,
+          model: cfg.model,
           instructions: system_prompt,
           input: user_prompt,
           stream: false,
           store: false,
           text: { format: { type: "json_object" } },
-          max_output_tokens: [@config.max_tokens, 8192].min
+          max_output_tokens: [cfg.max_tokens, 8192].min
         }
-        payload[:reasoning] = { effort: "none" } if @config.supports_thinking?
+        payload[:reasoning] = { effort: "none" } if cfg.supports_thinking?
 
-        url = "#{@config.base_url}/responses"
-        client = HTTP.headers(auth_headers)
+        url = "#{cfg.base_url}/responses"
+        client = HTTP.headers(auth_headers({}, config: cfg))
         resp =
           if async
             client.post_async(url, json: payload, cancel: cancel)
@@ -260,8 +264,9 @@ module Rgr
 
       # Stream one assistant turn via `POST {base_url}/responses`.
       # Returns `{ text:, reasoning:, tool_calls:, usage:, finish_reason: }`.
-      def stream_turn(system_prompt:, messages:, cancel:, on_text:, on_thought:, tools: nil)
-        input_items = build_input_items(messages)
+      def stream_turn(system_prompt:, messages:, cancel:, on_text:, on_thought:, tools: nil, config: nil)
+        cfg = config || @config
+        input_items = build_input_items(messages, config: cfg)
         tool_defs = (tools || [CODE_EVAL_TOOL]).map do |t|
           {
             type: "function",
@@ -272,35 +277,35 @@ module Rgr
         end
 
         payload = {
-          model: @config.model,
+          model: cfg.model,
           instructions: system_prompt,
           input: input_items,
           tools: tool_defs,
           stream: true,
           store: false,
-          max_output_tokens: @config.max_tokens
+          max_output_tokens: cfg.max_tokens
         }
 
-        if @config.supports_thinking?
-          eff = @config.effective_effort
+        if cfg.supports_thinking?
+          eff = cfg.effective_effort
           if eff == "off"
             payload[:reasoning] = { effort: "none" }
-          elsif !@config.reasoning_effort.nil? || !@config.thinking.nil?
+          elsif !cfg.reasoning_effort.nil? || !cfg.thinking.nil?
             payload[:reasoning] = { effort: eff }
           end
         end
 
-        if (!@config.supports_thinking? || @config.effective_effort == "off") && !@config.temperature.nil?
-          payload[:temperature] = @config.temperature
+        if (!cfg.supports_thinking? || cfg.effective_effort == "off") && !cfg.temperature.nil?
+          payload[:temperature] = cfg.temperature
         end
 
-        url = "#{@config.base_url}/responses"
+        url = "#{cfg.base_url}/responses"
         resp = HTTP
-          .headers(auth_headers("Accept" => "text/event-stream"))
+          .headers(auth_headers({ "Accept" => "text/event-stream" }, config: cfg))
           .post_async(url, json: payload, cancel: cancel)
 
         unless resp.status.success?
-          raise "LLM HTTP #{resp.code} (#{@config.provider}/#{@config.model}): #{resp.to_s[0, 500]}"
+          raise "LLM HTTP #{resp.code} (#{cfg.provider}/#{cfg.model}): #{resp.to_s[0, 500]}"
         end
 
         text_buf = +""
@@ -379,6 +384,18 @@ module Rgr
               slot[:id] = cid unless cid.empty?
               slot[:name] = item["name"].to_s unless item["name"].to_s.empty?
               slot[:args_json] = +item["arguments"] if item["arguments"].is_a?(String)
+            when "reasoning"
+              if reasoning_buf.empty?
+                parts = item["content"].is_a?(Array) ? item["content"] : (item["summary"].is_a?(Array) ? item["summary"] : [])
+                parts.each do |part|
+                  next unless part.is_a?(Hash)
+                  txt = part["text"].to_s
+                  unless txt.empty?
+                    reasoning_buf << txt
+                    on_thought.call(txt)
+                  end
+                end
+              end
             when "message"
               # Fallback if a server only sends `output_item.done` without delta events.
               if text_buf.empty? && item["content"].is_a?(Array)
@@ -437,9 +454,10 @@ module Rgr
 
       private
 
-      def auth_headers(extra = {})
+      def auth_headers(extra = {}, config: nil)
+        cfg = config || @config
         h = { "User-Agent" => "rgr/#{Rgr::VERSION}" }.merge(extra)
-        key = @config.api_key.to_s.strip
+        key = cfg.api_key.to_s.strip
         h["Authorization"] = "Bearer #{key}" unless key.empty?
         h
       end
@@ -492,9 +510,12 @@ module Rgr
         chunks.join
       end
 
-      def build_input_items(messages)
+      def build_input_items(messages, config: nil)
+        cfg = config || @config
         img_indices = []
+        last_user_idx = -1
         messages.each_with_index do |m, idx|
+          last_user_idx = idx if m.is_a?(Hash) && m["role"] == "user"
           c = m["content"]
           has_img = c.is_a?(Array) && c.any? { |p| p.is_a?(Hash) && p["type"].to_s == "image_url" }
           if !has_img && m["_attachments"].is_a?(Array)
@@ -537,13 +558,23 @@ module Rgr
               output: m["content"].to_s
             }
             if m["_attachments"].is_a?(Array) && !m["_attachments"].empty?
-              pending_tool_parts.concat(serialize_responses_parts(m["_attachments"], include_images: idx >= keep_from))
+              pending_tool_parts.concat(serialize_responses_parts(m["_attachments"], include_images: idx >= keep_from, config: cfg))
             end
           when "user"
-            user_item = build_user_item(m, include_images: idx >= keep_from)
+            user_item = build_user_item(m, include_images: idx >= keep_from, config: cfg)
             items << flush_tool_attachments.call(user_item)
           when "assistant"
             flush_tool_attachments.call
+            # DeepSeek Responses API requires passing back reasoning_text items for
+            # assistant steps inside the active tool-calling turn (after last user message).
+            reasoning = m["reasoning_content"].to_s
+            if idx > last_user_idx && !reasoning.empty?
+              items << {
+                type: "reasoning",
+                summary: [],
+                content: [{ type: "reasoning_text", text: reasoning }]
+              }
+            end
             text = m["content"].to_s
             unless text.empty?
               items << {
@@ -575,10 +606,10 @@ module Rgr
         items
       end
 
-      def build_user_item(msg, include_images: true)
+      def build_user_item(msg, include_images: true, config: nil)
         content = msg["content"]
         if content.is_a?(Array)
-          parts = serialize_responses_parts(content, include_images: include_images)
+          parts = serialize_responses_parts(content, include_images: include_images, config: config)
           has_media = parts.any? { |p| p[:type] == "input_image" || p[:type] == "input_file" }
           if has_media
             { type: "message", role: "user", content: parts }
@@ -591,9 +622,9 @@ module Rgr
         end
       end
 
-      def serialize_responses_parts(content, include_images: true)
-        allow_vision = supports_vision?
-        allow_files = supports_files_api?
+      def serialize_responses_parts(content, include_images: true, config: nil)
+        allow_vision = supports_vision?(config: config)
+        allow_files = supports_files_api?(config: config)
         parts = []
         content.each do |part|
           next unless part.is_a?(Hash)

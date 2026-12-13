@@ -463,6 +463,42 @@ rgr-app[data-sidebar="collapsed"] .rgr-sidebar {
   flex: none;
 }
 
+.rgr-session-busy-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--tone-success);
+  box-shadow: 0 0 0 2.5px var(--tone-success-bg);
+  animation: rgr-session-pulse 1.5s ease-in-out infinite;
+}
+
+.rgr-session-running-tag {
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--tone-success-bg);
+  color: var(--tone-success);
+  flex: none;
+}
+
+.rgr-session-row:hover .rgr-session-running-tag,
+.rgr-session-row:has(:focus-visible) .rgr-session-running-tag {
+  display: none;
+}
+
+@keyframes rgr-session-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
 .rgr-sidebar-slots {
   display: flex;
   flex-direction: column;

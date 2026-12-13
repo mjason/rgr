@@ -323,21 +323,81 @@ module Rgr
         @reasoning_effort || "high"
       end
 
-      def set_effort!(level)
+      # Immutable per-session / per-turn resolved model snapshot so concurrent sessions
+      # can run different providers, models, and thinking levels without interfering.
+      class ModelView
+        attr_reader :provider, :model, :model_alias, :active_model_key, :base_url,
+                    :api_key, :api_key_env, :context_window, :max_tokens, :temperature,
+                    :thinking, :reasoning_effort, :reserve_tokens, :max_tool_rounds
+
+        def initialize(
+          provider:, model:, model_alias:, active_model_key:, base_url:,
+          api_key:, api_key_env:, vision:, supports_thinking:, files_api:,
+          context_window:, max_tokens:, temperature:, thinking:,
+          reasoning_effort:, reserve_tokens:, max_tool_rounds:
+        )
+          @provider = provider
+          @model = model
+          @model_alias = model_alias
+          @active_model_key = active_model_key
+          @base_url = base_url
+          @api_key = api_key
+          @api_key_env = api_key_env
+          @vision = !!vision
+          @supports_thinking = !!supports_thinking
+          @files_api = !!files_api
+          @context_window = context_window
+          @max_tokens = max_tokens
+          @temperature = temperature
+          @thinking = thinking
+          @reasoning_effort = reasoning_effort
+          @reserve_tokens = reserve_tokens
+          @max_tool_rounds = max_tool_rounds
+        end
+
+        def configured?
+          @api_key_env.to_s.empty? || !@api_key.to_s.empty?
+        end
+
+        def vision?
+          @vision
+        end
+
+        def supports_thinking?
+          @supports_thinking
+        end
+
+        def files_api?
+          @files_api
+        end
+
+        def display_name
+          (@model_alias && !@model_alias.empty?) ? @model_alias : @model
+        end
+
+        def effective_effort
+          return "off" unless @supports_thinking
+          return "off" if @thinking == "disabled" || @reasoning_effort == "none"
+          @reasoning_effort || "high"
+        end
+      end
+
+      def self.normalize_effort(level)
         v = level.to_s.strip.downcase
         case v
         when "low", "high", "max"
-          @thinking = "enabled"
-          @reasoning_effort = v
+          ["enabled", v]
         when "off", "none", "disabled"
-          @thinking = "disabled"
-          @reasoning_effort = "none"
+          ["disabled", "none"]
         when "default", "auto"
-          @thinking = nil
-          @reasoning_effort = nil
+          [nil, nil]
         else
           raise ArgumentError, "invalid effort `#{level}` (expected: low, high, max, off, default)"
         end
+      end
+
+      def set_effort!(level)
+        @thinking, @reasoning_effort = self.class.normalize_effort(level)
         @runtime_thinking_override = @thinking
         @runtime_effort_override = @reasoning_effort
         effective_effort
@@ -351,8 +411,92 @@ module Rgr
         set_effort!(next_level)
       end
 
+      def resolve_model_key(selector)
+        sel = selector.to_s.strip
+        raise ArgumentError, "model selector cannot be empty" if sel.empty?
+        pid, mid = resolve_selector(sel)
+        "#{pid}/#{mid}"
+      end
+
+      # Build an immutable per-session / per-turn config view. Falls back to the
+      # global active model / effort when `model_key` or `effort` is nil or stale.
+      def for_session(model_key: nil, effort: nil)
+        target_sel = model_key.to_s.strip
+        use_global_model = target_sel.empty? || target_sel == @active_model_key
+
+        if use_global_model
+          pid = @provider
+          mid = @model
+          m_alias = @model_alias
+          active_key = @active_model_key
+          base = @base_url
+          key_env = @api_key_env
+          key_val = @api_key
+          vis = @vision
+          thk_cap = @supports_thinking
+          files = @files_api
+          ctx = @context_window
+          max_tok = @max_tokens
+          res_tok = @reserve_tokens
+        else
+          pid, mid = resolve_selector(target_sel, fallback: true)
+          prov = @providers[pid] || @providers[DEFAULT_PROVIDER]
+          model_spec = (prov["models"] || []).find { |m| m["id"] == mid } || {}
+          al = model_spec["alias"].to_s.strip
+          m_alias = al.empty? ? nil : al
+          active_key = "#{pid}/#{mid}"
+          base = prov["base_url"].to_s
+          if pid == DEFAULT_PROVIDER
+            legacy_url = resolve_raw(["DEEPSEEK_BASE_URL"], "model", "base_url")
+            base = self.class.normalize_base_url(legacy_url) if legacy_url && !legacy_url.to_s.strip.empty?
+          end
+          base = DEFAULT_BASE_URL if base.empty?
+          key_env = prov["api_key_env"].to_s
+          key_val = key_env.empty? ? "" : resolve_secret(key_env)
+          vis = model_spec.key?("vision") ? !!model_spec["vision"] : (pid == DEFAULT_PROVIDER)
+          thk_cap = model_spec.key?("thinking") ? !!model_spec["thinking"] : true
+          files = !!prov["files_api"]
+          ctx = model_spec["context_window"].to_i
+          ctx = (base.downcase.include?("api.deepseek.com") ? DEFAULT_CONTEXT_WINDOW : 131_072) if ctx <= 0
+          max_tok = model_spec["max_tokens"].to_i
+          max_tok = (base.downcase.include?("api.deepseek.com") ? DEFAULT_MAX_TOKENS : 16_384) if max_tok <= 0
+          raw_res = @explicit_reserve_tokens.nil? ? (ctx * 15 / 100) : @explicit_reserve_tokens.to_i
+          res_tok = self.class.clamp_reserve_tokens(raw_res, ctx)
+        end
+
+        eff_str = effort.to_s.strip
+        if eff_str.empty?
+          thk_val = @thinking
+          eff_val = @reasoning_effort
+        else
+          thk_val, eff_val = self.class.normalize_effort(eff_str)
+        end
+
+        ModelView.new(
+          provider: pid,
+          model: mid,
+          model_alias: m_alias,
+          active_model_key: active_key,
+          base_url: base,
+          api_key: key_val,
+          api_key_env: key_env,
+          vision: vis,
+          supports_thinking: thk_cap,
+          files_api: files,
+          context_window: ctx,
+          max_tokens: max_tok,
+          temperature: @temperature,
+          thinking: thk_val,
+          reasoning_effort: eff_val,
+          reserve_tokens: res_tok,
+          max_tool_rounds: @max_tool_rounds
+        )
+      end
+
       # Return flat list of all configured models across all providers for Web UI & `/model`.
-      def available_models
+      def available_models(active_key: nil)
+        active_sel = active_key.to_s.strip
+        active_sel = @active_model_key if active_sel.empty?
         items = []
         @providers.keys.sort.each do |pid|
           prov = @providers[pid]
@@ -379,7 +523,7 @@ module Rgr
               "thinking" => !!m["thinking"],
               "source" => prov["source"].to_s,
               "configured" => prov_configured,
-              "active" => (pid == @provider && mid == @model)
+              "active" => (key == active_sel)
             }
           end
         end

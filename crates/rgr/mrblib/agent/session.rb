@@ -6,10 +6,10 @@
 module Rgr
   module Agent
     class Session
-      attr_reader :id, :cwd, :messages, :events, :eval_binding
+      attr_reader :id, :cwd, :messages, :events, :eval_binding, :model_key, :effort
       attr_accessor :last_usage, :title, :updated_at
 
-      def initialize(id:, cwd:, messages: nil, last_usage: nil, title: nil, updated_at: nil, events: nil, reboot_callback:, memory:, ui:, agent_runtime: nil)
+      def initialize(id:, cwd:, messages: nil, last_usage: nil, title: nil, updated_at: nil, events: nil, model_key: nil, effort: nil, reboot_callback:, memory:, ui:, agent_runtime: nil)
         @id = id
         @cwd = cwd
         @messages = messages.is_a?(Array) ? messages : []
@@ -17,6 +17,9 @@ module Rgr
         @title = title || "New Chat"
         @updated_at = updated_at || Time.now.utc.iso8601
         @events = events.is_a?(Array) ? events : []
+        @model_key = model_key && !model_key.to_s.strip.empty? ? model_key.to_s.strip : nil
+        @effort = effort && !effort.to_s.strip.empty? ? effort.to_s.strip : nil
+        @prefs_dirty = !(@model_key.nil? && @effort.nil?)
         @seq = @events.empty? ? 0 : @events.last["seq"].to_i
         @pending_stream_type = nil
         @pending_stream_buf = +""
@@ -30,6 +33,18 @@ module Rgr
 
       def self.store_ready?
         defined?(Rgr::Store) && Rgr::Store.open?
+      end
+
+      def model_key=(val)
+        norm = val && !val.to_s.strip.empty? ? val.to_s.strip : nil
+        @prefs_dirty = true if norm != @model_key
+        @model_key = norm
+      end
+
+      def effort=(val)
+        norm = val && !val.to_s.strip.empty? ? val.to_s.strip : nil
+        @prefs_dirty = true if norm != @effort
+        @effort = norm
       end
 
       def busy?
@@ -81,6 +96,10 @@ module Rgr
           "cwd = excluded.cwd, title = excluded.title, updated_at = excluded.updated_at, last_usage_json = excluded.last_usage_json",
           [@id, @cwd, @title, now, usage_json, now]
         )
+        if @prefs_dirty
+          Rgr::Store.bucket("session_prefs").set(@id, { "model_key" => @model_key, "effort" => @effort })
+          @prefs_dirty = false
+        end
       rescue StandardError => e
         Rgr.log("failed to save session meta (#{@id}): #{e.message}")
       end
@@ -151,7 +170,10 @@ module Rgr
           "id" => @id,
           "title" => @title,
           "updatedAt" => @updated_at,
-          "messageCount" => @messages.length
+          "messageCount" => @messages.length,
+          "busy" => busy?,
+          "modelKey" => @model_key,
+          "effort" => @effort
         }
       end
 
@@ -162,7 +184,9 @@ module Rgr
           "title" => @title,
           "updated_at" => @updated_at,
           "messages" => @messages,
-          "last_usage" => @last_usage
+          "last_usage" => @last_usage,
+          "model_key" => @model_key,
+          "effort" => @effort
         }
       end
 
@@ -174,6 +198,7 @@ module Rgr
             Rgr::Store.exec("DELETE FROM sessions WHERE id = ?", [sid_str])
             Rgr::Store.exec("DELETE FROM session_events_fts WHERE session_id = ?", [sid_str])
           end
+          Rgr::Store.bucket("session_prefs").delete(sid_str)
         end
         legacy = File.join(Rgr::Agent.sessions_dir, "#{sid_str}.jsonl")
         FileUtils.rm_f(legacy) if File.exist?(legacy)
@@ -262,6 +287,8 @@ module Rgr
               rebuilt[:last_usage]
             end
           title = row["title"].to_s.empty? ? rebuilt[:title] : row["title"].to_s
+          prefs = (Rgr::Store.bucket("session_prefs").get(sid) rescue nil)
+          prefs = {} unless prefs.is_a?(Hash)
 
           sessions << new(
             id: sid,
@@ -271,6 +298,8 @@ module Rgr
             title: title,
             updated_at: row["updated_at"] || rebuilt[:updated_at],
             events: events,
+            model_key: prefs["model_key"],
+            effort: prefs["effort"],
             reboot_callback: reboot_callback,
             memory: memory,
             ui: ui,
@@ -456,9 +485,13 @@ module Rgr
           ShellEnv.snapshot(sess.cwd, refresh: refresh)
         end
         scope.define_singleton_method(:remember!) { |fact| mem.remember!(fact) }
-        scope.define_singleton_method(:memory_status) { mem.status(sess.messages, last_usage: sess.last_usage) }
+        scope.define_singleton_method(:memory_status) do
+          cfg = rt ? rt.config_for(sess) : nil
+          mem.status(sess.messages, last_usage: sess.last_usage, config: cfg)
+        end
         scope.define_singleton_method(:compact_memory!) do |reason: nil, instruction: nil|
-          res = mem.compact!(sess.messages, reason: reason, instruction: instruction, async: true, cancel: Rgr::Loop.current_cancel)
+          cfg = rt ? rt.config_for(sess) : nil
+          res = mem.compact!(sess.messages, reason: reason, instruction: instruction, async: true, cancel: Rgr::Loop.current_cancel, config: cfg)
           sess.last_usage = nil if res[:compacted]
           res
         end

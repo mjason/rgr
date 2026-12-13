@@ -58,9 +58,10 @@ module Rgr
         prune_expired_daily!
       end
 
-      def reserve_tokens
-        raw = @reserve_tokens_override.nil? ? @config.reserve_tokens : @reserve_tokens_override
-        Config.clamp_reserve_tokens(raw, @config.context_window)
+      def reserve_tokens(config: nil)
+        cfg = config || @config
+        raw = @reserve_tokens_override.nil? ? cfg.reserve_tokens : @reserve_tokens_override
+        Config.clamp_reserve_tokens(raw, cfg.context_window)
       end
 
       # Override in a subclass of `Rgr::Agent::Memory` to customize the compaction prompt.
@@ -68,8 +69,9 @@ module Rgr
         COMPACTION_PROMPT
       end
 
-      def compact_threshold
-        [@config.context_window - reserve_tokens, 1024].max
+      def compact_threshold(config: nil)
+        cfg = config || @config
+        [cfg.context_window - reserve_tokens(config: cfg), 1024].max
       end
 
       def ensure_dirs
@@ -208,10 +210,10 @@ module Rgr
 
       # pi-style proactive compaction check: `context_tokens > context_window - reserve_tokens`.
       # Override in a `Memory` subclass to customize when auto-compaction fires.
-      def should_compact?(messages, system_prompt: nil, last_prompt_tokens: nil)
+      def should_compact?(messages, system_prompt: nil, last_prompt_tokens: nil, config: nil)
         return false unless @auto_compact
         return false if messages.length < 2
-        effective_tokens(messages, system_prompt: system_prompt, last_prompt_tokens: last_prompt_tokens) > compact_threshold
+        effective_tokens(messages, system_prompt: system_prompt, last_prompt_tokens: last_prompt_tokens) > compact_threshold(config: config)
       end
       alias needs_compaction? should_compact?
 
@@ -264,11 +266,12 @@ module Rgr
         idx
       end
 
-      def status(messages, last_usage: nil)
+      def status(messages, last_usage: nil, config: nil)
+        cfg = config || @config
         est = estimate_tokens(messages)
         reported = last_usage.is_a?(Hash) ? last_usage["prompt_tokens"].to_i : 0
         used = reported > 0 ? reported : est
-        pct = @config.context_window > 0 ? ((used.to_f / @config.context_window) * 100.0).round(1) : 0.0
+        pct = cfg.context_window > 0 ? ((used.to_f / cfg.context_window) * 100.0).round(1) : 0.0
         ltm_path = Rgr::Agent.long_term_memory_file
         {
           memory_class: self.class.name,
@@ -276,11 +279,11 @@ module Rgr
           estimated_tokens: est,
           last_prompt_tokens: reported > 0 ? reported : nil,
           cache_hit_tokens: last_usage.is_a?(Hash) ? last_usage["prompt_cache_hit_tokens"] : nil,
-          context_window: @config.context_window,
+          context_window: cfg.context_window,
           usage_percent: pct,
-          reserve_tokens: reserve_tokens,
+          reserve_tokens: reserve_tokens(config: cfg),
           keep_recent_tokens: @keep_recent_tokens,
-          compact_threshold: compact_threshold,
+          compact_threshold: compact_threshold(config: cfg),
           messages_count: messages.length,
           retention_days: @retention_days,
           long_term_file: ltm_path,
@@ -289,8 +292,9 @@ module Rgr
         }
       end
 
-      def compact!(messages, reason: nil, instruction: nil, async: true, cancel: nil)
-        return { compacted: false, reason: "DEEPSEEK_API_KEY is not configured" } unless @config.configured?
+      def compact!(messages, reason: nil, instruction: nil, async: true, cancel: nil, config: nil)
+        cfg = config || @config
+        return { compacted: false, reason: "API key is not configured" } unless cfg.configured?
         return { compacted: false, reason: "not enough messages to compact (#{messages.length})" } if messages.length < 2
 
         before_msgs = messages.length
@@ -326,7 +330,8 @@ module Rgr
           system_prompt: compaction_prompt,
           user_prompt: user_payload,
           async: async,
-          cancel: cancel
+          cancel: cancel,
+          config: cfg
         )
 
         parsed = parse_compaction_json(raw_reply)

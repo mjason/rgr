@@ -47,17 +47,42 @@ module Rgr
         @ui.on_action("model:delete_provider") { |params, sid| handle_ui_model_delete_provider(params, sid) }
         @ui.on_action("model:set_effort") do |params, sid|
           level = (params["effort"] || params["level"]).to_s
+          raw = level.strip.downcase
           eff = @config.set_effort!(level)
-          @agent.notify("rgr/status/update", build_status_hash(current_session(sid)))
-          @ui.toast("Thinking: #{eff}", level: :info)
-          { effort: eff }
+          sess = current_session(sid)
+          if sess
+            sess.effort = (raw == "default" || raw == "auto") ? nil : eff
+            sess.save_meta!
+          end
+          eff_now = config_for(sess).effective_effort
+          @agent.notify("rgr/status/update", build_status_hash(sess))
+          @agent.notify("rgr/sessions/updated", {})
+          suffix = sess && sess.busy? ? " (next turn)" : ""
+          @ui.toast("Thinking: #{eff_now}#{suffix}", level: :info)
+          { effort: eff_now }
         rescue ArgumentError => e
           @ui.toast(e.message, level: :err)
           { error: e.message }
         end
         @ui.on_action("model:cycle_effort") do |_params, sid|
-          eff = @config.cycle_effort!
-          @agent.notify("rgr/status/update", build_status_hash(current_session(sid)))
+          sess = current_session(sid)
+          cfg = config_for(sess)
+          eff =
+            if cfg.supports_thinking?
+              order = %w[high low max off]
+              idx = order.index(cfg.effective_effort) || 0
+              next_level = order[(idx + 1) % order.length]
+              @config.set_effort!(next_level)
+              if sess
+                sess.effort = next_level
+                sess.save_meta!
+              end
+              next_level
+            else
+              "off"
+            end
+          @agent.notify("rgr/status/update", build_status_hash(sess))
+          @agent.notify("rgr/sessions/updated", {})
           @ui.toast("Thinking effort: #{eff}", level: :info)
           { effort: eff }
         end
@@ -77,6 +102,9 @@ module Rgr
 
       def refresh_workspace_slot(session = nil, notify: true)
         sess = session || current_session
+        # Do not clobber the active session's sidebar footer when a background session finishes.
+        return if notify && sess && @active_sid && sess.id != @active_sid
+
         st = build_status_hash(sess)
         used = st["promptTokens"].to_i > 0 ? st["promptTokens"].to_i : st["estimatedTokens"].to_i
         pct = st["usagePercent"].to_f
@@ -93,7 +121,7 @@ module Rgr
 
         @ui.render_slot(:sidebar, id: "workspace_nav", title: "Workspace", order: 10, notify: notify) do
           section(title: "Workspace") do
-            nav_item("Models", action: "model:inspect", icon: :sparkles, badge: @config.provider)
+            nav_item("Models", action: "model:inspect", icon: :sparkles, badge: st["provider"])
             nav_item("Memory", action: "memory:inspect", icon: :layers, badge: daily_count > 0 ? "#{daily_count}d" : nil)
             nav_item("Shell Env", action: "env:inspect", icon: :terminal, badge: branch)
             nav_item("RSI Extensions", action: "libs:inspect", icon: :package, badge: rsi_total > 0 ? rsi_total.to_s : nil)
@@ -262,7 +290,7 @@ module Rgr
 
       def render_memory_inspector(sid)
         sess = current_session(sid)
-        mem = @memory.status(sess ? sess.messages : [], last_usage: sess&.last_usage)
+        mem = @memory.status(sess ? sess.messages : [], last_usage: sess&.last_usage, config: config_for(sess))
         ltm = @memory.read_long_term
         daily = @memory.list_daily_files
 
@@ -327,7 +355,7 @@ module Rgr
           @ui.toast("No active session to compact", level: :warn)
           return "no_session"
         end
-        res = @memory.compact!(sess.messages, reason: "UI compact button", async: true)
+        res = @memory.compact!(sess.messages, reason: "UI compact button", async: true, config: config_for(sess))
         if res[:compacted]
           sess.last_usage = nil
           summary = "Memory compacted: #{res[:before_messages]} -> #{res[:after_messages]} msgs (~#{res[:before_tokens]} -> ~#{res[:after_tokens]} tokens)"
@@ -567,18 +595,20 @@ module Rgr
       end
 
       def render_models_inspector(sid = nil)
-        models = @config.available_models
+        sess = current_session(sid)
+        cfg = config_for(sess)
+        models = @config.available_models(active_key: cfg.active_model_key)
         draft = @model_form_draft || default_model_form_draft
         probed = draft["probed"].is_a?(Array) ? draft["probed"] : []
         global_path = @config.target_config_path(:global)
         project_path = @config.target_config_path(:project)
         auth_label =
-          if @config.api_key_env.to_s.empty?
+          if cfg.api_key_env.to_s.empty?
             "none (keyless)"
-          elsif @config.configured?
-            "configured (#{@config.api_key_env})"
+          elsif cfg.configured?
+            "configured (#{cfg.api_key_env})"
           else
-            "missing #{@config.api_key_env}"
+            "missing #{cfg.api_key_env}"
           end
 
         @ui.open_inspector(title: "Models & Providers", subtitle: "OpenAI Responses API") do
@@ -587,19 +617,19 @@ module Rgr
 
             card(
               title: "Active Model",
-              badge: @config.configured? ? "Ready" : "Auth Needed",
-              badge_tone: @config.configured? ? :ok : :warn,
+              badge: cfg.configured? ? "Ready" : "Auth Needed",
+              badge_tone: cfg.configured? ? :ok : :warn,
               compact: true
             ) do
               caps_list = [
-                @config.vision? ? "vision" : nil,
-                @config.supports_thinking? ? "thinking (#{@config.effective_effort})" : nil,
-                @config.files_api? ? "files_api" : nil
+                cfg.vision? ? "vision" : nil,
+                cfg.supports_thinking? ? "thinking (#{cfg.effective_effort})" : nil,
+                cfg.files_api? ? "files_api" : nil
               ].compact
               kv_list(
-                "Active" => @config.model_alias ? "#{@config.model_alias} (#{@config.active_model_key})" : @config.active_model_key,
-                "Endpoint" => "#{@config.base_url}/responses",
-                "Context / Max" => "#{@config.context_window} / #{@config.max_tokens} tok",
+                "Active" => cfg.model_alias ? "#{cfg.model_alias} (#{cfg.active_model_key})" : cfg.active_model_key,
+                "Endpoint" => "#{cfg.base_url}/responses",
+                "Context / Max" => "#{cfg.context_window} / #{cfg.max_tokens} tok",
                 "Capabilities" => caps_list.empty? ? "text" : caps_list.join(", "),
                 "Auth" => auth_label
               )
@@ -815,11 +845,18 @@ module Rgr
         key = params["key"].to_s.strip
         selected = @config.select_model!(key, persist_scope: :auto)
         sess = current_session(sid)
+        if sess
+          sess.model_key = selected
+          sess.save_meta!
+        end
+        cfg = config_for(sess)
         @agent.notify("rgr/status/update", build_status_hash(sess))
+        @agent.notify("rgr/sessions/updated", {})
         refresh_workspace_slot(sess, notify: true)
         render_models_inspector(sid) unless params["silent"] == true || params["silent"].to_s == "true"
-        @ui.toast("Switched model to #{@config.display_name}", level: :ok)
-        { active: selected, display: @config.display_name }
+        suffix = sess && sess.busy? ? " (applies next turn)" : ""
+        @ui.toast("Switched model to #{cfg.display_name}#{suffix}", level: :ok)
+        { active: selected, display: cfg.display_name }
       rescue StandardError => e
         @ui.toast("Switch model failed: #{e.message}", level: :err)
         { error: e.message }
@@ -986,7 +1023,12 @@ module Rgr
         )
         @model_form_draft = nil
         sess = current_session(sid)
+        if activate && sess
+          sess.model_key = @config.active_model_key
+          sess.save_meta!
+        end
         @agent.notify("rgr/status/update", build_status_hash(sess))
+        @agent.notify("rgr/sessions/updated", {})
         refresh_workspace_slot(sess, notify: true)
         render_models_inspector(sid)
         @ui.toast("Saved provider `#{pid}` to #{scope} config.toml", level: :ok)

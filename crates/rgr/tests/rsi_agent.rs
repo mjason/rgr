@@ -134,8 +134,11 @@ fn build_mock_http_response(turn: usize, req: &str) -> String {
         assert!(
             req.starts_with("POST /v1/responses ")
                 && req.contains("call_eval_1")
-                && req.contains("function_call_output"),
-            "second request missing function_call_output:\n{req}"
+                && req.contains("function_call_output")
+                && req.contains("\"type\":\"reasoning\"")
+                && req.contains("\"type\":\"reasoning_text\"")
+                && req.contains("\"text\":\"thinking...\""),
+            "second request missing function_call_output or reasoning_text passback:\n{req}"
         );
         let t1 = json!({ "type": "response.output_text.delta", "delta": "RSI " });
         let t2 = json!({ "type": "response.output_text.delta", "delta": "complete!" });
@@ -3321,6 +3324,150 @@ fn verify_composer_popover_actions(
     assert_eq!(replay_resp["result"]["busy"], false);
 }
 
+fn verify_per_session_models_and_concurrency(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid1: &str,
+) {
+    // Pin sid1 to sglang/demo32b + low, create sid2 pinned to deepseek-flash + max.
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 15, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid1, "action": "model:select",
+                "params": { "key": "sglang/demo-sglang-32b-instruct-fp8", "silent": true }
+            }
+        }),
+    );
+    let _ = read_until_response(stdout, 15);
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 16, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid1, "action": "model:set_effort",
+                "params": { "effort": "low" }
+            }
+        }),
+    );
+    let _ = read_until_response(stdout, 16);
+
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": 17, "method": "session/new", "params": {} }),
+    );
+    let (s2_resp, _) = read_until_response(stdout, 17);
+    let sid2 = s2_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sid2")
+        .to_owned();
+
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 18, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid2, "action": "model:select",
+                "params": { "key": "deepseek/deepseek-flash", "silent": true }
+            }
+        }),
+    );
+    let _ = read_until_response(stdout, 18);
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 19, "method": "rgr/ui/action",
+            "params": {
+                "sessionId": sid2, "action": "model:set_effort",
+                "params": { "effort": "max" }
+            }
+        }),
+    );
+    let _ = read_until_response(stdout, 19);
+
+    // Verify sid1 and sid2 retain independent model, context window, and effort.
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": 20, "method": "rgr/status", "params": { "sessionId": sid1 } }),
+    );
+    let (st1, _) = read_until_response(stdout, 20);
+    assert_eq!(st1["result"]["sessionId"], sid1);
+    assert_eq!(
+        st1["result"]["activeModelKey"],
+        "sglang/demo-sglang-32b-instruct-fp8"
+    );
+    assert_eq!(st1["result"]["reasoningEffort"], "low");
+    assert_eq!(st1["result"]["contextWindow"], 131_072);
+
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": 21, "method": "rgr/status", "params": { "sessionId": sid2 } }),
+    );
+    let (st2, _) = read_until_response(stdout, 21);
+    assert_eq!(st2["result"]["sessionId"], sid2);
+    assert_eq!(st2["result"]["activeModelKey"], "deepseek/deepseek-flash");
+    assert_eq!(st2["result"]["reasoningEffort"], "max");
+    assert_eq!(st2["result"]["contextWindow"], 1_000_000);
+
+    verify_concurrent_sessions_and_busy_list(stdin, stdout, sid1, &sid2);
+}
+
+fn verify_concurrent_sessions_and_busy_list(
+    stdin: &mut impl Write,
+    stdout: &mut BufReader<impl Read>,
+    sid1: &str,
+    sid2: &str,
+) {
+    // Launch two prompts concurrently: sid1 (700ms) and sid2 (50ms).
+    // sid2 must complete BEFORE sid1, and sid1 must report `busy: true` while sid2 finishes.
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 22, "method": "session/prompt",
+            "params": { "sessionId": sid1, "prompt": [{ "type": "text", "text": "/eval Rgr::Loop.sleep(700); puts 's1_done'" }] }
+        }),
+    );
+    send_rpc(
+        stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 23, "method": "session/prompt",
+            "params": { "sessionId": sid2, "prompt": [{ "type": "text", "text": "/eval Rgr::Loop.sleep(50); puts 's2_done'" }] }
+        }),
+    );
+    let (_r23, _) = read_until_response(stdout, 23);
+
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": 24, "method": "rgr/session/list", "params": {} }),
+    );
+    let (list_while_busy, _) = read_until_response(stdout, 24);
+    let s1_row = list_while_busy["result"]["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|s| s["id"] == sid1)
+        .expect("sid1 in list");
+    assert_eq!(
+        s1_row["busy"], true,
+        "sid1 must report busy=true while running concurrently: {s1_row}"
+    );
+
+    let (_r22, _) = read_until_response(stdout, 22);
+    send_rpc(
+        stdin,
+        &json!({ "jsonrpc": "2.0", "id": 25, "method": "rgr/session/list", "params": {} }),
+    );
+    let (list_after, _) = read_until_response(stdout, 25);
+    let s1_after = list_after["result"]["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .find(|s| s["id"] == sid1)
+        .expect("sid1 after");
+    assert_eq!(s1_after["busy"], false);
+}
+
 #[test]
 fn sglang_multi_provider_toml_probe_keyless_responses_and_ui_save() {
     let (addr, server_handle) = spawn_mock_sglang_responses_server();
@@ -3399,6 +3546,7 @@ fn sglang_multi_provider_toml_probe_keyless_responses_and_ui_save() {
         &global_dir,
     );
     verify_composer_popover_actions(&mut stdin, &mut stdout, &sid);
+    verify_per_session_models_and_concurrency(&mut stdin, &mut stdout, &sid);
 
     drop(stdin);
     assert!(child.wait().expect("wait child").success());

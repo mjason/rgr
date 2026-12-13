@@ -711,11 +711,13 @@ class RgrApp extends RgrElement {
             );
           }
 
+          const isBusy = Boolean(sess.busy);
           return h(
             "div",
             {
               class: "rgr-session-row",
               "data-active": String(sess.id === activeId),
+              "data-busy": String(isBusy),
               "data-confirming": String(isConfirming),
             },
             h(
@@ -724,6 +726,7 @@ class RgrApp extends RgrElement {
                 type: "button",
                 class: "rgr-session-item",
                 "data-active": String(sess.id === activeId),
+                title: isBusy ? `${sess.title || sess.id} (Running…)` : (sess.title || sess.id),
                 onClick: () => {
                   this._clearDeleteConfirm();
                   this.dataset.mobileSidebar = "closed";
@@ -735,11 +738,17 @@ class RgrApp extends RgrElement {
                   this._startRename(sess.id);
                 },
               },
-              h("span", { class: "rgr-session-icon" }, ICON_CHAT()),
+              h(
+                "span",
+                { class: "rgr-session-icon" },
+                isBusy ? h("span", { class: "rgr-session-busy-dot", "aria-label": "Running" }) : ICON_CHAT(),
+              ),
               h("span", { class: "rgr-session-title" }, sess.title || sess.id),
-              sess.messageCount && !isConfirming
-                ? h("span", { class: "rgr-session-meta" }, `${sess.messageCount}`)
-                : null,
+              isBusy && !isConfirming
+                ? h("span", { class: "rgr-session-running-tag" }, "Running")
+                : sess.messageCount && !isConfirming
+                  ? h("span", { class: "rgr-session-meta" }, `${sess.messageCount}`)
+                  : null,
             ),
             h(
               "div",
@@ -842,12 +851,24 @@ class RgrApp extends RgrElement {
     initUiBridge((text) => this.sendPrompt(text));
 
     acp.on("session/update", (params) => {
-      if (this._unsentPrompt && params.sessionId === this._unsentPrompt.sid) {
+      const evSid = params.sessionId;
+      const upd = params.update || {};
+      if (this._unsentPrompt && evSid === this._unsentPrompt.sid) {
         this._unsentPrompt = null;
       }
+      if (evSid && upd.sessionUpdate === "turn_end") {
+        this._setSessionBusy(evSid, false);
+      } else if (
+        evSid &&
+        (upd.sessionUpdate === "agent_thought_chunk" ||
+          upd.sessionUpdate === "agent_message_chunk" ||
+          upd.sessionUpdate === "tool_call")
+      ) {
+        this._setSessionBusy(evSid, true);
+      }
       if (this._loadingSession) return;
-      if (params.sessionId && params.sessionId !== store.activeSessionId.peek()) return;
-      this.applyUpdate(params.update || {});
+      if (evSid && evSid !== store.activeSessionId.peek()) return;
+      this.applyUpdate(upd);
     });
 
     acp.on("rgr/ws/lagged", () => {
@@ -861,6 +882,7 @@ class RgrApp extends RgrElement {
 
     acp.on("rgr/status/update", (st) => {
       if (st && typeof st === "object") {
+        if (st.sessionId && st.sessionId !== store.activeSessionId.peek()) return;
         store.status.value = { ...store.status.peek(), ...st };
       }
     });
@@ -917,6 +939,14 @@ class RgrApp extends RgrElement {
         store.status.value = { ...store.status.peek(), ...st };
       }
     } catch (_) {}
+  }
+
+  _setSessionBusy(sid, busy) {
+    if (!sid) return;
+    const cur = store.sessions.peek();
+    const target = cur.find((s) => s.id === sid);
+    if (!target || Boolean(target.busy) === Boolean(busy)) return;
+    store.sessions.value = cur.map((s) => (s.id === sid ? { ...s, busy: Boolean(busy) } : s));
   }
 
   async refreshSessions() {
@@ -1279,6 +1309,7 @@ class RgrApp extends RgrElement {
     const promptGen = ++this._promptGen;
     let disconnectedMidTurn = false;
     this._unsentPrompt = trimmed ? { sid, text: trimmed } : null;
+    this._setSessionBusy(sid, true);
     store.streaming.value = true;
     this.ensureAssistantMessage().setPending(
       atts.length > 0 ? "Preparing attachments & thinking…" : "Thinking…",
@@ -1309,6 +1340,9 @@ class RgrApp extends RgrElement {
         }
       }
     } finally {
+      if (!disconnectedMidTurn) {
+        this._setSessionBusy(sid, false);
+      }
       const isSameSession = store.activeSessionId.peek() === sid;
       if (!disconnectedMidTurn && promptGen === this._promptGen && isSameSession) {
         this.finalizeCurrentAssistant();
