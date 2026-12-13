@@ -6,7 +6,7 @@
 [![Release](https://github.com/mjason/rgr/actions/workflows/release.yml/badge.svg)](https://github.com/mjason/rgr/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**单文件原生二进制的自演化（RSI）CodeAct AI Agent 运行时 —— Rust 宿主 + 内嵌官方 C mruby 4.1.0 虚拟机 + 零构建 Web Components 工作台 + SQLite WAL/FTS5。**
+**单文件原生二进制的自演化（RSI）CodeAct AI Agent 运行时 —— Rust 宿主 + 内嵌官方 C mruby 4.1.1 虚拟机 + 零构建 Web Components 工作台 + SQLite WAL/FTS5。**
 
 `rgr` 采用「**Rust 负责高性能安全底座，Ruby 负责活体 Agent 演化**」的架构：底层 Tokio 异步调度、HTTP/SSE、子进程、OS 原生文件监听、SQLite 存储、WebSocket/ACP 服务以及字节码级安全取消全部由 Rust 承载；而 Agent 主循环、记忆策略、定时任务、Mini-App 看板和业务能力都以清晰的 Rails 风格 Ruby 代码沉淀在项目的 `.rgr/` 目录中。Agent 可以内省自身内核源码（`Rgr::Source`）、编写 Concern 与 Mini-App、安全热重启（出错自动回滚），并在浏览器零刷新的情况下完成局部更新与插件热重载。
 
@@ -22,7 +22,7 @@
 - **内嵌 SQLite 引擎（`rgr-store`）** — 单文件 `.rgr/rgr.db`（WAL 模式），内置 FTS5 全文检索（`/search`）、会话持久化与删除，以及面向 Agent 工具的零建表 KV Bucket（`Rgr::Store.bucket("name")`）。
 - **异步 Pub/Sub + Cron + 定时器（`rgr-rt`）** — 基于共享 Tokio 的非阻塞 Fiber 事件循环，支持 `set_timeout` / `set_interval`、5 字段 `cron`、通配符 `Rgr::Bus` 发布订阅及 `reqwest` + `rustls` 驱动的异步 `http.rb` 客户端。
 - **Rails 风格加密密钥库与多项目端口隔离** — `rgr init` 自动生成 `.rgr/.gitignore`、带专属 5 位数空闲端口（`10000–49151`）的 `.rgr/config.toml` 以及 `XChaCha20-Poly1305` 加密的 `.rgr/secrets.enc`（由 `~/.config/rgr/master.key` 加密，支持多机分发）。通过 `rgr secrets unlock`/`lock`/`set`/`list`（支持 `--global`）管理密钥；Ruby 侧通过 `Rgr::Secrets` 读取且绝不污染 OS 进程 `ENV`，mruby 禁止读取 `master.key` 与 `.secrets.unlocked`，`code_eval` 输出自动将密钥脱敏为 `[REDACTED:KEY]`。
-- **独立 Ruby CLI 与 `irb` REPL** — 同时可直接作为单文件 mruby 4.1.0 运行时使用（`rgr script.rb`、`rgr -e '...'`、`rgr irb`、`rgr --acp`）。
+- **独立 Ruby CLI 与 `irb` REPL** — 同时可直接作为单文件 mruby 4.1.1 运行时使用（`rgr script.rb`、`rgr -e '...'`、`rgr irb`、`rgr --acp`）。
 
 ---
 
@@ -63,7 +63,7 @@ irm https://raw.githubusercontent.com/mjason/rgr/main/scripts/install.ps1 | iex
 git clone https://github.com/mjason/rgr.git
 cd rgr
 
-# 1. 拉取并编译官方 C mruby 4.1.0（仅首次或修改 build_config.rb 后需要）
+# 1. 拉取并编译官方 C mruby 4.1.1（仅首次或修改 build_config.rb 后需要）
 make mruby
 
 # 2. 运行全仓测试并编译 release 二进制
@@ -111,7 +111,7 @@ rgr web -p 24817
 rgr secrets [list|set|unset|unlock|lock|key] [--global]  # Rails 风格加密密钥管理
 rgr web [--lan] [--host IP] [-p PORT] [--no-open]        # 启动 Web UI + Agent
 rgr --acp [agent.rb]                                     # 以 ACP JSON-RPC 2.0 (stdio) 模式运行
-rgr script.rb [args...]                                  # 使用内嵌 mruby 4.1.0 执行 Ruby 脚本
+rgr script.rb [args...]                                  # 使用内嵌 mruby 4.1.1 执行 Ruby 脚本
 rgr -e 'puts Rgr.version'                                # 执行单行 Ruby 代码
 rgr irb                                                  # 启动支持多行的交互式 Ruby REPL
 ```

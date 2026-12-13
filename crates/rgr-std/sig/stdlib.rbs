@@ -1,5 +1,5 @@
 # RBS signatures for standard Ruby libraries available in `rgr`
-# (mruby 4.1.0 curated core gems + `rgr-std` Ruby stdlib compatibility layer).
+# (mruby 4.1.1 curated core gems + `rgr-std` Ruby stdlib compatibility layer).
 #
 # Built-in `require` features (no-op, already loaded):
 #   "json", "http", "fileutils", "pathname", "base64", "digest",

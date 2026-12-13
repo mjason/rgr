@@ -9,9 +9,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
-  MRUBY_VERSION: "4.1.0"
+  MRUBY_VERSION: "4.1.1"
 
 jobs:
   check:
@@ -20,35 +24,67 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
+      - name: Download prebuilt mruby
+        id: mruby
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CFG_HASH="$(git rev-parse HEAD:build_config.rb | cut -c1-12)"
+          ASSET="mruby-${MRUBY_VERSION}-${{ matrix.target }}-${CFG_HASH}.tar.gz"
+          if err=$(gh release download "mruby-${MRUBY_VERSION}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern "${ASSET}" \
+              --output "${ASSET}" 2>&1); then
+            rm -rf vendor/mruby/build/host
+            mkdir -p vendor/mruby/build/host
+            tar -xzf "${ASSET}" -C vendor/mruby/build/host
+            rm -f "${ASSET}"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Restored prebuilt ${ASSET}"
+          else
+            rm -f "${ASSET}"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "Prebuilt ${ASSET} unavailable (${err}); falling back to source build"
+          fi
+
+      - name: Ensure Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bison build-essential clang cmake libclang-dev perl pkg-config ruby rake
+          NEED_APT=0
+          for tool in cmake gcc g++ make; do
+            command -v "$tool" >/dev/null || NEED_APT=1
+          done
+          if [ "${{ steps.mruby.outputs.hit }}" != "true" ]; then
+            for tool in bison ruby rake; do
+              command -v "$tool" >/dev/null || NEED_APT=1
+            done
+          fi
+          if [ "$NEED_APT" = "1" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              bison build-essential cmake ruby rake
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || '' }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache mruby 4.1.0 build
-        id: cache-mruby
-        uses: actions/cache@v4
-        with:
-          path: vendor/mruby
-          key: mruby-${{ env.MRUBY_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build_config.rb') }}
-
-      - name: Build official C mruby
-        if: steps.cache-mruby.outputs.cache-hit != 'true'
+      - name: Build official C mruby (fallback)
+        if: steps.mruby.outputs.hit != 'true'
         run: make mruby
 
       - name: Check formatting
@@ -56,6 +92,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (pedantic)
+        if: runner.os == 'Linux'
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       - name: Rustdoc check

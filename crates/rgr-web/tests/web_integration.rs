@@ -2,18 +2,75 @@
 //! auth, `Origin` enforcement, and multi-client WebSocket <-> ACP multiplexing.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::ops::Deref;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use futures_util::{SinkExt, StreamExt};
 use rgr_acp::{AcpEndpoint, AcpModule};
 use rgr_mruby::Vm;
 use rgr_rt::RtModule;
 use rgr_std::{HostBridge, StdModule};
-use rgr_web::{BrowserOpen, WebModule, WebServerConfig, start_web_server};
+use rgr_web::{
+    BrowserOpen, RunningWebServer, WebError, WebModule, WebServerConfig, start_web_server,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+/// On macOS (`FSEvents`), `watch`/`unwatch` on the process-wide `FsWatchHub`
+/// restarts `FSEventStream` from `kFSEventStreamEventIdSinceNow`, which can
+/// drop in-flight filesystem notifications for concurrent tests. Non-HMR tests
+/// hold a shared read lock (remaining parallel with each other) while the HMR
+/// test holds an exclusive write lock.
+fn watcher_test_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
+}
+
+/// Pairs a [`RunningWebServer`] with its `watcher_test_lock()` guard.
+/// Field declaration order ensures `server` drops before `guard` even on panic.
+struct GuardedWebServer<G> {
+    server: RunningWebServer,
+    guard: G,
+}
+
+impl<G> Deref for GuardedWebServer<G> {
+    type Target = RunningWebServer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.server
+    }
+}
+
+impl<G> GuardedWebServer<G> {
+    async fn shutdown(self) -> Result<(), WebError> {
+        let Self { server, guard } = self;
+        let res = server.shutdown().await;
+        drop(guard);
+        res
+    }
+}
+
+async fn start_shared_test_server(
+    config: WebServerConfig,
+    agent_client_endpoint: AcpEndpoint,
+) -> Result<GuardedWebServer<RwLockReadGuard<'static, ()>>, WebError> {
+    let guard = watcher_test_lock().read().await;
+    let server = start_web_server(config, agent_client_endpoint).await?;
+    Ok(GuardedWebServer { server, guard })
+}
+
+async fn start_exclusive_test_server(
+    config: WebServerConfig,
+    agent_client_endpoint: AcpEndpoint,
+) -> Result<GuardedWebServer<RwLockWriteGuard<'static, ()>>, WebError> {
+    let guard = watcher_test_lock().write().await;
+    let server = start_web_server(config, agent_client_endpoint).await?;
+    Ok(GuardedWebServer { server, guard })
+}
 
 #[test]
 fn ruby_ui_helper_builds_safe_semantic_web_components_and_dispatches_actions() {
@@ -162,7 +219,7 @@ fn ws_request(
 async fn web_server_enforces_token_cookie_and_origin() {
     let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
     let agent_task = spawn_fake_agent(agent_ep);
-    let server = start_web_server(
+    let server = start_shared_test_server(
         WebServerConfig {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
@@ -222,7 +279,7 @@ async fn web_server_enforces_token_cookie_and_origin() {
 async fn web_server_multiplexes_concurrent_ws_clients_and_broadcasts() {
     let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
     let agent_task = spawn_fake_agent(agent_ep);
-    let server = start_web_server(
+    let server = start_shared_test_server(
         WebServerConfig {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
@@ -312,7 +369,7 @@ async fn web_server_multiplexes_concurrent_ws_clients_and_broadcasts() {
 async fn web_server_lan_mode_allows_same_host_origin_and_blocks_cross_site() {
     let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
     let agent_task = spawn_fake_agent(agent_ep);
-    let server = start_web_server(
+    let server = start_shared_test_server(
         WebServerConfig {
             host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 0,
@@ -381,7 +438,7 @@ async fn recv_ws_json(
     >,
     label: &str,
 ) -> serde_json::Value {
-    let text = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+    let text = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
         .await
         .unwrap_or_else(|_| panic!("{label}: timeout waiting for WS frame"))
         .unwrap_or_else(|| panic!("{label}: WS stream ended"))
@@ -408,7 +465,7 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
 
     let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
     let agent_task = spawn_fake_agent(agent_ep);
-    let server = start_web_server(
+    let server = start_exclusive_test_server(
         WebServerConfig {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
@@ -436,6 +493,10 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
     .await
     .expect("send initialize over WS");
     let _init_ack = recv_ws_json(&mut ws, "initialize ack").await;
+
+    // Allow macOS FSEvents stream startup to settle before mutating the watched directory.
+    #[cfg(target_os = "macos")]
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // 1. Creating `<web_dir>/plugins/demo_chart.js` from scratch triggers OS-native HMR broadcast
     std::fs::create_dir_all(&plugins_dir).expect("create web/plugins dir on the fly");
@@ -499,7 +560,7 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
 async fn web_server_oauth_callback_validates_state_and_delivers_code() {
     let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
     let agent_task = spawn_fake_agent(agent_ep);
-    let server = start_web_server(
+    let server = start_shared_test_server(
         WebServerConfig {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
@@ -666,7 +727,7 @@ async fn web_server_upload_endpoint_enforces_auth_origin_sniffs_images_and_block
 
     let (client_ep, agent_ep) = AcpEndpoint::in_process_pair();
     let agent_task = spawn_fake_agent(agent_ep);
-    let server = start_web_server(
+    let server = start_shared_test_server(
         WebServerConfig {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,

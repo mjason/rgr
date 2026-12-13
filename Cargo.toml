@@ -21,7 +21,7 @@ edition = "2024"
 license = "MIT"
 publish = false
 repository = "https://github.com/mjason/rgr"
-description = "Self-evolving (RSI) CodeAct AI Agent powered by a Rust host, embedded C mruby 4.1.0 VM, SQLite WAL+FTS5 store, and zero-build Web Components UI"
+description = "Self-evolving (RSI) CodeAct AI Agent powered by a Rust host, embedded C mruby 4.1.1 VM, SQLite WAL+FTS5 store, and zero-build Web Components UI"
 
 [profile.release]
 lto = "thin"

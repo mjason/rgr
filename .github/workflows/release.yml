@@ -14,9 +14,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
-  MRUBY_VERSION: "4.1.0"
+  MRUBY_VERSION: "4.1.1"
 
 jobs:
   build:
@@ -28,22 +32,32 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            mruby_build: host
+            mruby_cross: ""
             ext: tar.gz
             bin: rgr
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            mruby_build: host
+            mruby_cross: ""
             ext: tar.gz
             bin: rgr
           - os: macos-15
             target: aarch64-apple-darwin
+            mruby_build: host
+            mruby_cross: ""
             ext: tar.gz
             bin: rgr
-          - os: macos-15-intel
+          - os: macos-15
             target: x86_64-apple-darwin
+            mruby_build: x86_64-apple-darwin
+            mruby_cross: x86_64-apple-darwin
             ext: tar.gz
             bin: rgr
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            mruby_build: host
+            mruby_cross: ""
             ext: zip
             bin: rgr.exe
 
@@ -64,24 +78,63 @@ jobs:
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Linux build dependencies
+      - name: Download prebuilt mruby
+        id: mruby
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CFG_HASH="$(git rev-parse HEAD:build_config.rb | cut -c1-12)"
+          ASSET="mruby-${MRUBY_VERSION}-${{ matrix.target }}-${CFG_HASH}.tar.gz"
+          if err=$(gh release download "mruby-${MRUBY_VERSION}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern "${ASSET}" \
+              --output "${ASSET}" 2>&1); then
+            rm -rf vendor/mruby/build/host
+            mkdir -p vendor/mruby/build/host
+            tar -xzf "${ASSET}" -C vendor/mruby/build/host
+            rm -f "${ASSET}"
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Restored prebuilt ${ASSET}"
+          else
+            rm -f "${ASSET}"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            echo "Prebuilt ${ASSET} unavailable (${err}); falling back to source build"
+          fi
+
+      - name: Ensure Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bison build-essential clang cmake libclang-dev perl pkg-config ruby rake
+          NEED_APT=0
+          for tool in cmake gcc g++ make; do
+            command -v "$tool" >/dev/null || NEED_APT=1
+          done
+          if [ "${{ steps.mruby.outputs.hit }}" != "true" ]; then
+            for tool in bison ruby rake; do
+              command -v "$tool" >/dev/null || NEED_APT=1
+            done
+          fi
+          if [ "$NEED_APT" = "1" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              bison build-essential cmake ruby rake
+          fi
 
-      - name: Setup Ruby on Windows
-        if: runner.os == 'Windows'
+      - name: Setup Ruby on Windows (fallback)
+        if: runner.os == 'Windows' && steps.mruby.outputs.hit != 'true'
         uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.3"
 
-      - name: Install NASM & Bison on Windows
+      - name: Install Windows native build tools
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          choco install nasm winflexbison3 -y --no-progress
+          $pkgs = @("nasm")
+          if ("${{ steps.mruby.outputs.hit }}" -ne "true") {
+            $pkgs += "winflexbison3"
+          }
+          choco install @pkgs -y --no-progress
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Setup Windows MSVC toolchain
@@ -104,20 +157,16 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+          save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
-      - name: Cache mruby 4.1.0 build
-        id: cache-mruby
-        uses: actions/cache@v4
-        with:
-          path: vendor/mruby
-          key: mruby-rel-${{ env.MRUBY_VERSION }}-${{ matrix.target }}-${{ hashFiles('build_config.rb') }}
-
-      - name: Build official C mruby (Unix)
-        if: runner.os != 'Windows' && steps.cache-mruby.outputs.cache-hit != 'true'
+      - name: Build official C mruby (Unix fallback)
+        if: runner.os != 'Windows' && steps.mruby.outputs.hit != 'true'
+        env:
+          MRUBY_CROSS_TARGET: ${{ matrix.mruby_cross }}
         run: make mruby
 
-      - name: Build official C mruby (Windows MSVC)
-        if: runner.os == 'Windows' && steps.cache-mruby.outputs.cache-hit != 'true'
+      - name: Build official C mruby (Windows MSVC fallback)
+        if: runner.os == 'Windows' && steps.mruby.outputs.hit != 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path vendor -Force | Out-Null
@@ -130,8 +179,22 @@ jobs:
             Pop-Location
           }
 
+      - name: Point rgr-mruby-sys at cross-compiled mruby (fallback)
+        if: matrix.mruby_cross != '' && steps.mruby.outputs.hit != 'true'
+        shell: bash
+        run: echo "MRUBY_LIB_DIR=${GITHUB_WORKSPACE}/vendor/mruby/build/${{ matrix.mruby_build }}/lib" >> "$GITHUB_ENV"
+
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }} -p rgr
+
+      - name: Verify macOS target architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          EXPECTED_ARCH=$([ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && echo "x86_64" || echo "arm64")
+          ACTUAL_ARCH=$(lipo -archs "target/${{ matrix.target }}/release/${{ matrix.bin }}")
+          echo "Built macOS binary arch: ${ACTUAL_ARCH} (expected: ${EXPECTED_ARCH})"
+          test "${ACTUAL_ARCH}" = "${EXPECTED_ARCH}"
 
       - name: Package Unix tarball
         if: runner.os != 'Windows'

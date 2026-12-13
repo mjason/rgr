@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build official C mruby 4.1.0 + release `rgr` binary and package a distributable tarball.
+# Build official C mruby 4.1.1 + release `rgr` binary and package a distributable tarball.
 #
 # Usage:
 #   ./scripts/build-release.sh [version] [target]

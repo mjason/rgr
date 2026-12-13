@@ -8,7 +8,7 @@ module Rgr
   module Agent
     CODE_EVAL_TOOL = {
       name: "code_eval",
-      description: "Execute Ruby in the persistent mruby 4.1.0 Sandbox VM. Batch related steps into one call.",
+      description: "Execute Ruby in the persistent mruby 4.1.1 Sandbox VM. Batch related steps into one call.",
       parameters: {
         type: "object",
         properties: {
@@ -27,7 +27,7 @@ module Rgr
 
     def self.build_system_prompt(cwd:, boot_count:, last_boot_error:, memory:)
       prompt = <<~MD
-        You are the RgR CodeAct Agent on embedded mruby 4.1.0 (rgr #{Rgr::VERSION}, boot ##{boot_count}).
+        You are the RgR CodeAct Agent on embedded mruby 4.1.1 (rgr #{Rgr::VERSION}, boot ##{boot_count}).
 
         ## Rules
         - **Act fast, batch calls**: ship a minimal working solution in 1–4 `code_eval` calls; combine reads/writes/wiring in one snippet. Never spawn nested `rgr` CLI processes via `Rgr::Exec.run` to smoke-test concerns (`self_reboot!` validates and auto-rolls back).

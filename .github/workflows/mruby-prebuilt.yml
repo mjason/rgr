@@ -1,0 +1,167 @@
+name: Prebuilt mruby
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    paths:
+      - "build_config.rb"
+      - ".github/workflows/mruby-prebuilt.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mruby-prebuilt-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MRUBY_VERSION: "4.1.1"
+
+jobs:
+  build:
+    name: Build mruby (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            mruby_build: host
+            mruby_cross: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            mruby_build: host
+            mruby_cross: ""
+          - os: macos-15
+            target: aarch64-apple-darwin
+            mruby_build: host
+            mruby_cross: ""
+          - os: macos-15
+            target: x86_64-apple-darwin
+            mruby_build: x86_64-apple-darwin
+            mruby_cross: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            mruby_build: host
+            mruby_cross: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute build_config.rb hash
+        id: cfg
+        shell: bash
+        run: |
+          CFG_HASH="$(git rev-parse HEAD:build_config.rb | cut -c1-12)"
+          echo "hash=${CFG_HASH}" >> "$GITHUB_OUTPUT"
+          echo "asset=mruby-${MRUBY_VERSION}-${{ matrix.target }}-${CFG_HASH}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          NEED_APT=0
+          for tool in gcc make bison ruby rake; do
+            command -v "$tool" >/dev/null || NEED_APT=1
+          done
+          if [ "$NEED_APT" = "1" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              bison build-essential ruby rake
+          fi
+
+      - name: Setup Ruby on Windows
+        if: runner.os == 'Windows'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Install Bison on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install winflexbison3 -y --no-progress
+
+      - name: Setup Windows MSVC toolchain
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure MSVC link.exe precedes MSYS2 in PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msvcBin = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64"
+          echo $msvcBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build official C mruby (Unix)
+        if: runner.os != 'Windows'
+        env:
+          MRUBY_CROSS_TARGET: ${{ matrix.mruby_cross }}
+        run: make mruby
+
+      - name: Build official C mruby (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path vendor -Force | Out-Null
+          git clone --depth 1 --branch "$env:MRUBY_VERSION" https://github.com/mruby/mruby.git vendor\mruby
+          $env:MRUBY_CONFIG = (Resolve-Path build_config.rb).Path
+          Push-Location vendor\mruby
+          try {
+            rake all build/host/lib/libmruby.flags.mak
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify macOS static archive architecture
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          EXPECTED_ARCH=$([ "${{ matrix.target }}" = "x86_64-apple-darwin" ] && echo "x86_64" || echo "arm64")
+          ACTUAL_ARCH=$(lipo -archs "vendor/mruby/build/${{ matrix.mruby_build }}/lib/libmruby.a")
+          echo "Built libmruby.a arch: ${ACTUAL_ARCH} (expected: ${EXPECTED_ARCH})"
+          test "${ACTUAL_ARCH}" = "${EXPECTED_ARCH}"
+
+      - name: Package mruby lib & headers
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -C "vendor/mruby/build/${{ matrix.mruby_build }}" \
+            -czf "dist/${{ steps.cfg.outputs.asset }}" lib include
+          ls -lh "dist/${{ steps.cfg.outputs.asset }}"
+
+      - name: Upload mruby prebuilt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mruby-${{ matrix.target }}
+          path: dist/mruby-*.tar.gz
+
+  publish:
+    name: Publish prebuilt mruby assets
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all mruby artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Upload to mruby-${{ env.MRUBY_VERSION }} prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="mruby-${MRUBY_VERSION}"
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/mruby-*.tar.gz \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber
+          else
+            gh release create "$TAG" dist/mruby-*.tar.gz \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Prebuilt mruby ${MRUBY_VERSION} (CI cache)" \
+              --notes "Prebuilt static C mruby ${MRUBY_VERSION} libraries & headers used by CI and Release workflows so mruby is not rebuilt on every run." \
+              --prerelease \
+              --latest=false
+          fi

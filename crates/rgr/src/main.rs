@@ -439,7 +439,7 @@ where
 
 fn print_usage() {
     println!(
-        "rgr {} (Rust host + embedded C mruby 4.1.0)",
+        "rgr {} (Rust host + embedded C mruby 4.1.1)",
         rgr_core::VERSION
     );
     println!();
@@ -806,7 +806,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Mode::Version => {
-            println!("rgr {} (mruby 4.1.0)", rgr_core::VERSION);
+            println!("rgr {} (mruby 4.1.1)", rgr_core::VERSION);
             Ok(())
         }
         Mode::Init { dir, force } => init::run_init(&dir, force),

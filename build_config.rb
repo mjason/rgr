@@ -13,9 +13,7 @@ if ENV["VCToolsInstallDir"] && !ENV["VCToolsInstallDir"].empty?
   ENV["PATH"] = "#{msvc_bin};#{ENV['PATH']}" if File.directory?(msvc_bin)
 end
 
-MRuby::Build.new do |conf|
-  conf.toolchain
-
+def configure_rgr_mruby(conf, include_mrbc: true)
   # Core standard library gemboxes (includes mruby-regexp, mruby-io, mruby-dir,
   # mruby-socket, mruby-env, mruby-process, mruby-time, mruby-set, mruby-pack,
   # mruby-fiber, mruby-eval, mruby-binding, mruby-bigint, etc.)
@@ -26,10 +24,10 @@ MRuby::Build.new do |conf|
   conf.gembox "metaprog"
 
   # Bytecode compiler & build flags exporter (`libmruby.flags.mak` for rgr-mruby-sys)
-  conf.gem core: "mruby-bin-mrbc"
+  conf.gem core: "mruby-bin-mrbc" if include_mrbc
   conf.gem core: "mruby-bin-config"
 
-  # Additional curated mruby 4.1.0 core gems for agent & scripting ergonomics.
+  # Additional curated mruby 4.1.1 core gems for agent & scripting ergonomics.
   # Deliberately excluded:
   # - mruby-exit  (exit! calls C exit() and would abruptly terminate the Rust host/TUI)
   # - mruby-sleep (blocking Kernel#sleep would stall the rgr-rt Fiber event loop)
@@ -48,4 +46,36 @@ MRuby::Build.new do |conf|
 
   # Enable debug info so Ruby stack traces report file names and line numbers
   conf.enable_debug
+end
+
+cross_target = ENV["MRUBY_CROSS_TARGET"].to_s.strip
+
+if cross_target.empty?
+  MRuby::Build.new do |conf|
+    conf.toolchain
+    configure_rgr_mruby(conf)
+  end
+else
+  # Host build only compiles `mrbc` for generating bytecode during cross-compilation.
+  # Note: mruby requires the host build to be named "host", so running a local cross-build
+  # overwrites `vendor/mruby/build/host`; re-run `make mruby` before switching back to native builds.
+  MRuby::Build.new do |conf|
+    conf.toolchain
+    conf.gem core: "mruby-bin-mrbc"
+    conf.cc.defines << "MRB_UTF8_STRING"
+    conf.enable_debug
+  end
+
+  MRuby::CrossBuild.new(cross_target) do |conf|
+    case cross_target
+    when "x86_64-apple-darwin"
+      conf.toolchain :clang
+      [conf.cc, conf.cxx, conf.objc, conf.asm, conf.linker].each do |cmd|
+        cmd.flags << %w(-arch x86_64)
+      end
+    else
+      raise "Unsupported MRUBY_CROSS_TARGET: #{cross_target}"
+    end
+    configure_rgr_mruby(conf, include_mrbc: false)
+  end
 end

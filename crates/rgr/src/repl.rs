@@ -86,7 +86,7 @@ fn run_interactive(vm: &mut Vm) -> Result<(), String> {
     }
 
     println!(
-        "rgr {} (embedded mruby 4.1.0) — type `exit`, `quit`, or Ctrl-D to exit; `Rgr::Docs.list` for API docs.",
+        "rgr {} (embedded mruby 4.1.1) — type `exit`, `quit`, or Ctrl-D to exit; `Rgr::Docs.list` for API docs.",
         rgr_core::VERSION
     );
 

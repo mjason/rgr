@@ -6,7 +6,7 @@
 [![Release](https://github.com/mjason/rgr/actions/workflows/release.yml/badge.svg)](https://github.com/mjason/rgr/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**A self-evolving (RSI) CodeAct AI Agent runtime in a single native binary — Rust host + embedded C mruby 4.1.0 VM + zero-build Web Components UI + SQLite WAL/FTS5.**
+**A self-evolving (RSI) CodeAct AI Agent runtime in a single native binary — Rust host + embedded C mruby 4.1.1 VM + zero-build Web Components UI + SQLite WAL/FTS5.**
 
 `rgr` flips the usual agent architecture: **Rust owns the fast, safe OS boundary** (async Tokio runtime, HTTP/SSE, subprocesses, OS-native file watching, SQLite, WebSocket/ACP server, bytecode cancel guards), while **all agent intelligence, UI dashboards, schedules, memory policies, and extensions live in clean, live-editable Ruby** under `.rgr/`. Your agent can inspect its own kernel source (`Rgr::Source`), write Rails-style Concerns and Mini-Apps, hot-reboot itself with automatic rollback on syntax/boot errors, and live-update your browser without a single page refresh.
 
@@ -22,7 +22,7 @@
 - **Embedded SQLite Store (`rgr-store`)** — Single `.rgr/rgr.db` in WAL mode with full-text search (FTS5 `/search`), session persistence & deletion, and zero-schema KV buckets (`Rgr::Store.bucket("name")`) for your agent's tools.
 - **Async Pub/Sub + Cron + Timers (`rgr-rt`)** — Non-blocking Fibers over shared Tokio with JS-style `set_timeout`/`set_interval`, 5-field `cron`, wildcard `Rgr::Bus` Pub/Sub, and `http.rb`-compatible async HTTP/SSE (`reqwest` + `rustls`).
 - **Rails-Style Encrypted Secrets & Multi-Project Config** — `rgr init` generates `.rgr/.gitignore`, `.rgr/config.toml` with a deterministic 5-digit Web UI port (`10000–49151`), and `XChaCha20-Poly1305` encrypted `.rgr/secrets.enc` backed by `~/.config/rgr/master.key`. Manage keys via `rgr secrets unlock`/`lock`/`set`/`list` (`--global` supported); Ruby accesses secrets via `Rgr::Secrets` without polluting OS `ENV`, mruby blocks reading `master.key` and `.secrets.unlocked`, and `code_eval` auto-redacts loaded secrets to `[REDACTED:KEY]`.
-- **Standalone Ruby CLI & `irb` REPL** — Also works as a single-binary mruby 4.1.0 runtime (`rgr script.rb`, `rgr -e '...'`, `rgr irb`, `rgr --acp`).
+- **Standalone Ruby CLI & `irb` REPL** — Also works as a single-binary mruby 4.1.1 runtime (`rgr script.rb`, `rgr -e '...'`, `rgr irb`, `rgr --acp`).
 
 ---
 
@@ -63,7 +63,7 @@ Prerequisites: **Rust (stable, Edition 2024)**, **Ruby + Rake**, **C compiler + 
 git clone https://github.com/mjason/rgr.git
 cd rgr
 
-# 1. Clone and build official C mruby 4.1.0 (only needed once, or after editing build_config.rb)
+# 1. Clone and build official C mruby 4.1.1 (only needed once, or after editing build_config.rb)
 make mruby
 
 # 2. Build & test the Rust workspace
@@ -111,7 +111,7 @@ rgr web -p 24817
 rgr secrets [list|set|unset|unlock|lock|key] [--global]  # Rails-style encrypted secrets
 rgr web [--lan] [--host IP] [-p PORT] [--no-open]        # Launch Web UI + Agent
 rgr --acp [agent.rb]                                     # Run as ACP JSON-RPC 2.0 server over stdio
-rgr script.rb [args...]                                  # Run a Ruby script on embedded mruby 4.1.0
+rgr script.rb [args...]                                  # Run a Ruby script on embedded mruby 4.1.1
 rgr -e 'puts Rgr.version'                                # Evaluate inline Ruby
 rgr irb                                                  # Interactive multiline Ruby REPL
 ```
@@ -206,7 +206,7 @@ Browser (Web Components + Turbo Streams + Plugin HMR)
 │  ├── rgr-http   reqwest-backed async/sync `http.rb` client  │
 │  ├── rgr-exec   Async/sync subprocesses + process-group kill│
 │  ├── rgr-std    JSON, require_relative, Rgr::Docs, stdlib   │
-│  └── rgr-mruby / rgr-mruby-sys  Safe FFI + C mruby 4.1.0    │
+│  └── rgr-mruby / rgr-mruby-sys  Safe FFI + C mruby 4.1.1    │
 └──────────────┬─────────────────────────────┬────────────────┘
                ▼                             ▼
    Main Agent mruby VM             Isolated Sandbox mruby VMs

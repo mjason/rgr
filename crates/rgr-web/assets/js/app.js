@@ -225,7 +225,7 @@ class RgrApp extends RgrElement {
 
     // 4. Hero Welcome + Transcript + Composer
     const heroModelSpan = h("span", null, "deepseek-flash");
-    const heroRuntimeSpan = h("span", null, "mruby 4.1.0");
+    const heroRuntimeSpan = h("span", null, "mruby 4.1.1");
     const heroBranchSpan = h("span", null, "boot #1");
     const heroSub = h(
       "p",
@@ -621,7 +621,7 @@ class RgrApp extends RgrElement {
     this.watch(() => {
       const st = store.status.value;
       heroModelSpan.textContent = st.model || "deepseek-flash";
-      heroRuntimeSpan.textContent = `mruby 4.1.0 · boot #${st.bootCount || 1}`;
+      heroRuntimeSpan.textContent = `mruby 4.1.1 · boot #${st.bootCount || 1}`;
       heroBranchSpan.textContent = st.gitBranch ? `git:${st.gitBranch}` : "local";
       if (st.gitBranch) {
         headerBranchEl.textContent = st.gitBranch;
