@@ -316,7 +316,14 @@ export class RgrToolCard extends RgrElement {
     const st = status || "completed";
     this._dotEl.dataset.status = st;
     this._statusEl.dataset.status = st;
-    this._statusEl.textContent = st === "in_progress" ? "Running" : st === "failed" ? "Failed" : "Done";
+    this._statusEl.textContent =
+      st === "in_progress"
+        ? "Running"
+        : st === "failed"
+          ? "Failed"
+          : st === "interrupted"
+            ? "Interrupted"
+            : "Done";
 
     const fullTitle = String(title || "code_eval");
     const colonIdx = fullTitle.indexOf(":");
@@ -324,7 +331,15 @@ export class RgrToolCard extends RgrElement {
     const preview = colonIdx > 0 ? fullTitle.slice(colonIdx + 1).trim() : "";
 
     this._titleEl.textContent = name;
-    this._summaryEl.textContent = preview || (st === "in_progress" ? "Evaluating Ruby..." : "Completed");
+    this._summaryEl.textContent =
+      preview ||
+      (st === "in_progress"
+        ? "Evaluating Ruby..."
+        : st === "interrupted"
+          ? "Interrupted"
+          : st === "failed"
+            ? "Failed"
+            : "Completed");
 
     const customRenderer = getCustomToolRenderer(name);
     if (customRenderer) {
@@ -567,12 +582,14 @@ export class RgrMessage extends RgrElement {
     if (!this._traceDetailsEl) return;
 
     let running = 0;
+    let interrupted = 0;
     for (const st of this._toolStatuses.values()) {
       if (st === "in_progress" || st === "pending") running += 1;
+      else if (st === "interrupted") interrupted += 1;
     }
 
     const active = !this._finalized && (Boolean(this._activeThought) || running > 0);
-    const status = active ? "in_progress" : "completed";
+    const status = active ? "in_progress" : interrupted > 0 ? "interrupted" : "completed";
 
     this._traceDotEl.dataset.status = status;
     this._traceDetailsEl.dataset.status = status;
@@ -601,8 +618,8 @@ export class RgrMessage extends RgrElement {
       this._traceTitleEl.dataset.streaming = "false";
       this._traceSummaryEl.textContent = this._lastStepPreview || "Show thinking & execution";
       this._traceSummaryEl.dataset.streaming = "false";
-      this._traceStatusEl.dataset.status = "completed";
-      this._traceStatusEl.textContent = "";
+      this._traceStatusEl.dataset.status = status;
+      this._traceStatusEl.textContent = status === "interrupted" ? "Interrupted" : "";
     }
   }
 
@@ -707,6 +724,35 @@ export class RgrMessage extends RgrElement {
     this._blocksEl.appendChild(row);
   }
 
+  appendInterruptedNotice(message, onRetry = null) {
+    this.initAssistant();
+    this._clearPending();
+    this._activeText = null;
+    const row = h(
+      "div",
+      { class: "rgr-interrupted-row", role: "status" },
+      h("span", { class: "rgr-interrupted-dot", "aria-hidden": "true" }),
+      h("span", { class: "rgr-interrupted-text" }, message || "Turn interrupted before completion"),
+    );
+    if (typeof onRetry === "function") {
+      const btn = h(
+        "button",
+        {
+          type: "button",
+          class: "rgr-interrupted-retry",
+          onClick: () => {
+            if (onRetry() !== false) {
+              btn.disabled = true;
+            }
+          },
+        },
+        "Retry",
+      );
+      row.appendChild(btn);
+    }
+    this._blocksEl.appendChild(row);
+  }
+
   finalize(isReplay = false) {
     const replay = isReplay || this._isReplay;
     this._finalized = true;
@@ -722,6 +768,13 @@ export class RgrMessage extends RgrElement {
     if (this._activeText) {
       this._activeText.renderNow();
       this._activeText = null;
+    }
+    for (const [id, st] of this._toolStatuses.entries()) {
+      if (st === "in_progress" || st === "pending") {
+        this._toolStatuses.set(id, "interrupted");
+        const card = this._toolMap.get(id);
+        if (card) card.updateTool({ status: "interrupted" });
+      }
     }
     if (this._traceStartedAt && !replay) {
       const elapsedMs = Date.now() - this._traceStartedAt;

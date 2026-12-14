@@ -1109,7 +1109,10 @@ class RgrApp extends RgrElement {
         this.replayEvent(ev);
       }
 
-      if (res?.busy) {
+      const isBusy = Boolean(res?.busy);
+      this._setSessionBusy(sessionId, isBusy);
+
+      if (isBusy) {
         if (this._unsentPrompt?.sid === sessionId) {
           this._unsentPrompt = null;
         }
@@ -1120,6 +1123,53 @@ class RgrApp extends RgrElement {
           this.ensureAssistantMessage().setPending("Resuming live turn…");
         }
       } else {
+        // Detect an unclosed tail turn (e.g. server restarted mid-thinking or mid-tool).
+        let lastTurnEndIdx = -1;
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          if (events[i]?.type === "turn_end") {
+            lastTurnEndIdx = i;
+            break;
+          }
+        }
+        const tailEvents = events.slice(lastTurnEndIdx + 1);
+        let lastUserIdx = -1;
+        for (let i = tailEvents.length - 1; i >= 0; i -= 1) {
+          if (tailEvents[i]?.type === "user_message") {
+            lastUserIdx = i;
+            break;
+          }
+        }
+        const tailUserEv = lastUserIdx >= 0 ? tailEvents[lastUserIdx] : null;
+        const currentTurnEvents = lastUserIdx >= 0 ? tailEvents.slice(lastUserIdx + 1) : tailEvents;
+        const tailHasAssistant = currentTurnEvents.some(
+          (e) =>
+            e?.type === "thought_chunk" ||
+            e?.type === "text_chunk" ||
+            e?.type === "tool_call" ||
+            e?.type === "tool_call_update",
+        );
+        const tailHasTools = currentTurnEvents.some((e) => e?.type === "tool_call");
+
+        if (tailUserEv || tailHasAssistant) {
+          const retryText =
+            !tailHasTools && tailUserEv && (!tailUserEv.attachments || tailUserEv.attachments.length === 0)
+              ? String(tailUserEv.text || "").trim()
+              : "";
+          const onRetry = retryText
+            ? () => {
+                if (store.activeSessionId.peek() !== sessionId || store.streaming.peek()) {
+                  return false;
+                }
+                void this.sendPrompt(retryText);
+                return true;
+              }
+            : null;
+          this.ensureAssistantMessage({ replay: true }).appendInterruptedNotice(
+            "Turn interrupted — agent restarted before finishing",
+            onRetry,
+          );
+        }
+
         this.finalizeCurrentAssistant(true);
         store.streaming.value = false;
         if (this._unsentPrompt?.sid === sessionId) {
@@ -1158,7 +1208,7 @@ class RgrApp extends RgrElement {
 
     switch (ev.type) {
       case "user_message": {
-        this.finalizeCurrentAssistant();
+        this.finalizeCurrentAssistant(true);
         const el = document.createElement("rgr-message");
         el.initUser(ev.text || "", ev.attachments || []);
         this._transcript.appendChild(el);
@@ -1281,6 +1331,9 @@ class RgrApp extends RgrElement {
     if (!sid) return;
 
     this.finalizeCurrentAssistant();
+    for (const staleRetry of this._transcript.querySelectorAll(".rgr-interrupted-retry")) {
+      staleRetry.remove();
+    }
     const userEl = document.createElement("rgr-message");
     userEl.initUser(trimmed, atts);
     this._transcript.appendChild(userEl);

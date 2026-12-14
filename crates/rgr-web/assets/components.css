@@ -827,6 +827,10 @@ rgr-message[data-role="assistant"] {
   background: var(--tone-danger);
 }
 
+.rgr-trace-dot[data-status="interrupted"] {
+  background: var(--tone-warn);
+}
+
 .rgr-trace-body {
   margin: 8px 12px 10px 19px;
   padding: 2px 0 2px 14px;
@@ -989,6 +993,7 @@ rgr-tool-card {
 .rgr-tool-status-tag[data-status="in_progress"] { color: var(--tone-info); }
 .rgr-tool-status-tag[data-status="completed"] { color: var(--tone-success); }
 .rgr-tool-status-tag[data-status="failed"] { color: var(--tone-danger); }
+.rgr-tool-status-tag[data-status="interrupted"] { color: var(--tone-warn); }
 
 .rgr-row-chevron {
   width: 14px;
@@ -1046,6 +1051,10 @@ rgr-tool-card {
 
 .rgr-tool-status-dot[data-status="failed"] {
   background: var(--tone-danger);
+}
+
+.rgr-tool-status-dot[data-status="interrupted"] {
+  background: var(--tone-warn);
 }
 
 @keyframes rgr-pulse {
@@ -1107,6 +1116,55 @@ rgr-compaction-row::after {
   flex: 1;
   height: 1px;
   background: var(--border-l1);
+}
+
+/* ---------- Interrupted Turn Notice ---------- */
+.rgr-interrupted-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: var(--tone-warn-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.3;
+  align-self: flex-start;
+}
+
+.rgr-interrupted-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--tone-warn);
+  flex: none;
+}
+
+.rgr-interrupted-text {
+  color: var(--text-secondary);
+}
+
+.rgr-interrupted-retry {
+  margin-left: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-l2);
+  background: var(--surface-l1);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.rgr-interrupted-retry:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-l3, var(--border-l2));
+}
+
+.rgr-interrupted-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 /* ---------- Markdown Prose ---------- */

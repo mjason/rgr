@@ -6,6 +6,9 @@
 module Rgr
   module Agent
     class Session
+      STREAM_FLUSH_INTERVAL_SEC = 2.0
+      STREAM_FLUSH_MAX_BYTES = 4096
+
       attr_reader :id, :cwd, :messages, :events, :eval_binding, :model_key, :effort
       attr_accessor :last_usage, :title, :updated_at
 
@@ -23,6 +26,7 @@ module Rgr
         @seq = @events.empty? ? 0 : @events.last["seq"].to_i
         @pending_stream_type = nil
         @pending_stream_buf = +""
+        @pending_stream_started_at = nil
         @memory = memory
         @ui = ui
         @agent_runtime = agent_runtime
@@ -105,21 +109,32 @@ module Rgr
       end
 
       # Append a structured UI/replay event and persist it to SQLite (`session_events` + FTS5).
-      # Consecutive `thought_chunk` / `text_chunk` tokens are coalesced in memory and
-      # flushed as a single record on block boundaries to keep storage compact & fast.
+      # Consecutive `thought_chunk` / `text_chunk` tokens are coalesced in memory and flushed
+      # on block boundaries or every `STREAM_FLUSH_INTERVAL_SEC` / `STREAM_FLUSH_MAX_BYTES`
+      # so long thinking/streaming turns survive unexpected restarts.
       def record_event(type, fields = {})
         type_str = type.to_s
         if type_str == "thought_chunk" || type_str == "text_chunk"
           chunk = fields[:text] || fields["text"]
+          now_f = Time.now.to_f
           if @pending_stream_type == type_str
             @pending_stream_buf << chunk.to_s
             @updated_at = Time.now.utc.iso8601
+            if @pending_stream_started_at && now_f < @pending_stream_started_at
+              @pending_stream_started_at = now_f
+            end
+            if @pending_stream_buf.bytesize >= STREAM_FLUSH_MAX_BYTES ||
+               (@pending_stream_started_at && (now_f - @pending_stream_started_at) >= STREAM_FLUSH_INTERVAL_SEC)
+              flush_stream_buffer!
+            end
             return nil
           end
           flush_stream_buffer!
           @pending_stream_type = type_str
           @pending_stream_buf = +chunk.to_s
+          @pending_stream_started_at = now_f
           @updated_at = Time.now.utc.iso8601
+          flush_stream_buffer! if @pending_stream_buf.bytesize >= STREAM_FLUSH_MAX_BYTES
           return nil
         end
 
@@ -133,6 +148,7 @@ module Rgr
         buf = @pending_stream_buf
         @pending_stream_type = nil
         @pending_stream_buf = +""
+        @pending_stream_started_at = nil
         append_persisted_event(t, { text: buf }) unless buf.empty?
       end
 
@@ -146,6 +162,7 @@ module Rgr
       def clear_history!
         @pending_stream_type = nil
         @pending_stream_buf = +""
+        @pending_stream_started_at = nil
         @messages.clear
         @events.clear
         @seq = 0
@@ -358,13 +375,13 @@ module Rgr
         cur_thought = +""
 
         flush_assistant = lambda do
-          unless cur_text.empty? && cur_thought.empty?
+          unless cur_text.empty?
             m = { "role" => "assistant", "content" => cur_text.dup }
             m["reasoning_content"] = cur_thought.dup unless cur_thought.empty?
             messages << m
-            cur_text = +""
-            cur_thought = +""
           end
+          cur_text = +""
+          cur_thought = +""
         end
 
         events.each do |ev|

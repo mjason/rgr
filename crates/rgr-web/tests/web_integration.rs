@@ -490,8 +490,20 @@ async fn recv_ws_json(
     serde_json::from_str(&text).expect("valid JSON")
 }
 
+async fn fetch_plugin_manifest(port: u16, token: &str) -> serde_json::Value {
+    let raw = raw_http_request(
+        port,
+        &format!(
+            "GET /api/plugins HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: rgr_session={token}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    let body = raw.split("\r\n\r\n").nth(1).expect("http body");
+    serde_json::from_str(body).expect("manifest json")
+}
+
 #[tokio::test]
-async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
+async fn web_server_serves_fresh_plugin_manifest_and_broadcasts_explicit_reload() {
     let base_tmp = std::env::temp_dir().join(format!(
         "rgr_web_hmr_test_{}_{}",
         std::process::id(),
@@ -501,7 +513,6 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&base_tmp).expect("create base temp dir");
-    // Deliberately point `web_dir` at a not-yet-created directory to verify ancestor fallback!
     let web_dir = base_tmp.join("web");
     let plugins_dir = web_dir.join("plugins");
 
@@ -519,7 +530,7 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
         client_ep,
     )
     .await
-    .expect("start HMR web server");
+    .expect("start web server");
     let port = server.addr().port();
     let token = server.token().as_str().to_owned();
     let origin = format!("http://127.0.0.1:{port}");
@@ -528,7 +539,6 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
         .await
         .expect("connect WS");
 
-    // Ensure the upgraded WS handler has registered with `AcpHub` before mutating files.
     ws.send(tokio_tungstenite::tungstenite::Message::Text(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.into(),
     ))
@@ -536,61 +546,58 @@ async fn web_server_auto_watches_plugins_and_custom_css_for_hmr() {
     .expect("send initialize over WS");
     let _init_ack = recv_ws_json(&mut ws, "initialize ack").await;
 
-    // Allow macOS FSEvents stream startup to settle before mutating the watched directory.
-    #[cfg(target_os = "macos")]
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-    // 1. Creating `<web_dir>/plugins/demo_chart.js` from scratch triggers OS-native HMR broadcast
+    // 1. Creating `<web_dir>/plugins/demo_chart.js` and `custom.css` + explicit `rgr/ui/reload_plugins`
     std::fs::create_dir_all(&plugins_dir).expect("create web/plugins dir on the fly");
     let plugin_file = plugins_dir.join("demo_chart.js");
+    let custom_css = web_dir.join("custom.css");
     std::fs::write(&plugin_file, "export function register() {}\n").expect("write plugin v1");
+    std::fs::write(&custom_css, ":root { --demo: 1; }\n").expect("write custom.css v1");
 
-    let msg = recv_ws_json(&mut ws, "watcher broadcast v1").await;
+    server.hub().broadcast_raw(
+        r#"{"jsonrpc":"2.0","method":"rgr/ui/reload_plugins","params":{"force":false}}"#.to_owned(),
+    );
+    let msg = recv_ws_json(&mut ws, "explicit reload broadcast v1").await;
     assert_eq!(msg["method"], "rgr/ui/reload_plugins");
-    assert_eq!(msg["params"]["source"], "watcher");
 
-    let manifest_raw = raw_http_request(
-        port,
-        &format!(
-            "GET /api/plugins HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: rgr_session={token}\r\nConnection: close\r\n\r\n"
-        ),
-    )
-    .await;
-    let manifest_body = manifest_raw.split("\r\n\r\n").nth(1).expect("http body");
-    let manifest_v1: serde_json::Value =
-        serde_json::from_str(manifest_body).expect("manifest json");
+    let manifest_v1 = fetch_plugin_manifest(port, &token).await;
     assert_eq!(manifest_v1["entries"][0]["file"], "demo_chart.js");
     let ver1 = manifest_v1["entries"][0]["version"]
         .as_str()
         .expect("version v1")
         .to_owned();
+    let css_ver1 = manifest_v1["customCssVersion"]
+        .as_str()
+        .expect("customCssVersion v1")
+        .to_owned();
 
-    // 2. Modifying the plugin file bumps the version stamp and triggers HMR again
+    // 2. Modifying both files bumps their version stamps on `/api/plugins`
     std::fs::write(
         &plugin_file,
         "export function register(ui) { ui.onCleanup(() => {}); }\n",
     )
     .expect("write plugin v2");
+    std::fs::write(&custom_css, ":root { --demo: 2; color: red; }\n").expect("write custom.css v2");
 
-    let msg2 = recv_ws_json(&mut ws, "watcher broadcast v2").await;
+    server.hub().broadcast_raw(
+        r#"{"jsonrpc":"2.0","method":"rgr/ui/reload_plugins","params":{"force":true}}"#.to_owned(),
+    );
+    let msg2 = recv_ws_json(&mut ws, "explicit reload broadcast v2").await;
     assert_eq!(msg2["method"], "rgr/ui/reload_plugins");
 
-    let manifest_raw2 = raw_http_request(
-        port,
-        &format!(
-            "GET /api/plugins HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: rgr_session={token}\r\nConnection: close\r\n\r\n"
-        ),
-    )
-    .await;
-    let manifest_body2 = manifest_raw2.split("\r\n\r\n").nth(1).expect("http body 2");
-    let manifest_v2: serde_json::Value =
-        serde_json::from_str(manifest_body2).expect("manifest json 2");
+    let manifest_v2 = fetch_plugin_manifest(port, &token).await;
     let ver2 = manifest_v2["entries"][0]["version"]
         .as_str()
         .expect("version v2");
+    let css_ver2 = manifest_v2["customCssVersion"]
+        .as_str()
+        .expect("customCssVersion v2");
     assert_ne!(
         ver1, ver2,
         "edited plugin must receive a fresh version stamp"
+    );
+    assert_ne!(
+        css_ver1, css_ver2,
+        "edited custom.css must receive a fresh version stamp"
     );
 
     server.shutdown().await.expect("clean shutdown");

@@ -3554,3 +3554,81 @@ fn sglang_multi_provider_toml_probe_keyless_responses_and_ui_save() {
     let _ = fs::remove_dir_all(&tmp);
     let _ = fs::remove_dir_all(&global_dir);
 }
+
+#[test]
+fn session_stream_periodic_flush_and_thought_only_reconstruction() {
+    let tmp = unique_tmp_dir("rgr_stream_flush_test");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+
+    let probe = r#"
+      db_path = File.join(Dir.pwd, ".rgr", "rgr.db")
+      FileUtils.mkdir_p(File.dirname(db_path))
+      Rgr::Store.open(db_path)
+
+      sess = Rgr::Agent::Session.new(
+        id: "sess-flush",
+        cwd: Dir.pwd,
+        reboot_callback: ->(**) {},
+        memory: nil,
+        ui: nil
+      )
+      sess.record_event("user_message", text: "Think deeply")
+      # Small chunk stays coalesced in memory
+      sess.record_event("thought_chunk", text: "short")
+      before_rows = Rgr::Store.query("SELECT event_type FROM session_events WHERE session_id = ? ORDER BY seq ASC", ["sess-flush"]).map { |r| r["event_type"] }
+
+      # Crossing STREAM_FLUSH_MAX_BYTES auto-flushes to SQLite without needing turn_end
+      sess.record_event("thought_chunk", text: "x" * Rgr::Agent::Session::STREAM_FLUSH_MAX_BYTES)
+      after_rows = Rgr::Store.query("SELECT event_type FROM session_events WHERE session_id = ? ORDER BY seq ASC", ["sess-flush"]).map { |r| r["event_type"] }
+
+      # Reconstructing an aborted thought-only turn must NOT emit an empty-content ghost assistant message
+      thought_only = Rgr::Agent::Session.reconstruct_from_events([
+        { "seq" => 1, "type" => "user_message", "text" => "Interrupted" },
+        { "seq" => 2, "type" => "thought_chunk", "text" => "partial reasoning..." }
+      ])
+      # Normal turn with thought + text keeps both content and reasoning_content
+      normal_turn = Rgr::Agent::Session.reconstruct_from_events([
+        { "seq" => 1, "type" => "user_message", "text" => "Normal" },
+        { "seq" => 2, "type" => "thought_chunk", "text" => "plan" },
+        { "seq" => 3, "type" => "text_chunk", "text" => "answer" },
+        { "seq" => 4, "type" => "turn_end", "stopReason" => "end_turn" }
+      ])
+
+      puts JSON.generate({
+        before_rows: before_rows,
+        after_rows: after_rows,
+        thought_only_roles: thought_only[:messages].map { |m| m["role"] },
+        normal_assistant: normal_turn[:messages][1]
+      })
+    "#;
+
+    let out = Command::new(rgr_bin())
+        .current_dir(&tmp)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["-e", probe])
+        .output()
+        .expect("run rgr -e stream flush probe");
+    assert!(
+        out.status.success(),
+        "probe failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse probe JSON");
+    assert_eq!(parsed["before_rows"], json!(["user_message"]));
+    assert_eq!(
+        parsed["after_rows"],
+        json!(["user_message", "thought_chunk"])
+    );
+    assert_eq!(
+        parsed["thought_only_roles"],
+        json!(["user"]),
+        "aborted thought-only turn must not emit a ghost assistant message: {parsed}"
+    );
+    assert_eq!(parsed["normal_assistant"]["role"], "assistant");
+    assert_eq!(parsed["normal_assistant"]["content"], "answer");
+    assert_eq!(parsed["normal_assistant"]["reasoning_content"], "plan");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
