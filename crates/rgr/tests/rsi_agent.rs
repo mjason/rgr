@@ -3632,3 +3632,228 @@ fn session_stream_periodic_flush_and_thought_only_reconstruction() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn assert_build_input_items_sanitizes_orphans(tmp: &std::path::Path) {
+    let probe = r#"
+      cfg = Rgr::Agent::Config.new
+      client = Rgr::Agent::ResponsesClient.new(cfg)
+      msgs = [
+        { "role" => "user", "content" => "Find large files" },
+        {
+          "role" => "assistant",
+          "content" => "",
+          "tool_calls" => [
+            { "id" => "call_00", "name" => "code_eval", "arguments" => { "code" => "1" } },
+            { "id" => "call_01", "name" => "code_eval", "arguments" => { "code" => "2" } }
+          ]
+        },
+        { "role" => "tool", "tool_call_id" => "call_00", "content" => "Cancelled by user" },
+        { "role" => "tool", "tool_call_id" => "call_00", "content" => "duplicate output" },
+        { "role" => "tool", "tool_call_id" => "call_orphan", "content" => "no call for me" },
+        { "role" => "user", "content" => "Follow-up prompt" }
+      ]
+      items = client.send(:build_input_items, msgs)
+      calls = items.select { |it| it[:type] == "function_call" }.map { |it| it[:call_id] }
+      outputs = items.select { |it| it[:type] == "function_call_output" }.map { |it| [it[:call_id], it[:output]] }
+      puts JSON.generate({ calls: calls, outputs: outputs })
+    "#;
+    let out = Command::new(rgr_bin())
+        .current_dir(tmp)
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["-e", probe])
+        .output()
+        .expect("run build_input_items sanitizer probe");
+    assert!(
+        out.status.success(),
+        "probe failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse sanitizer probe JSON");
+    assert_eq!(parsed["calls"], json!(["call_00", "call_01"]));
+    let outputs = parsed["outputs"].as_array().expect("outputs array");
+    assert_eq!(
+        outputs.len(),
+        2,
+        "must emit exactly one output per call (no orphans, no duplicates): {parsed}"
+    );
+    let out_ids: Vec<&str> = outputs
+        .iter()
+        .map(|o| o[0].as_str().expect("call_id"))
+        .collect();
+    assert!(out_ids.contains(&"call_00"));
+    assert!(out_ids.contains(&"call_01"));
+    assert!(!out_ids.contains(&"call_orphan"));
+}
+
+#[test]
+fn build_input_items_and_cancelled_multi_tool_batch_never_orphan_tool_calls() {
+    let tmp = unique_tmp_dir("rgr_orphan_tool_calls");
+    fs::create_dir_all(&tmp).expect("create tmp dir");
+
+    // 1. Direct unit check of ResponsesClient#build_input_items sanitizer
+    assert_build_input_items_sanitizes_orphans(&tmp);
+
+    // 2. End-to-end check: cancelling during tool #1 of a 2-tool batch still allows next turn cleanly
+    let init_out = Command::new(rgr_bin())
+        .env("RGR_CONFIG_DIR", isolated_global_dir())
+        .env("RGR_MASTER_KEY", TEST_MASTER_KEY)
+        .args(["init", tmp.to_str().expect("utf8 path")])
+        .output()
+        .expect("run rgr init");
+    assert!(init_out.status.success());
+
+    let (base_url, server_handle) = spawn_mock_cancelled_two_tool_deepseek();
+    fs::write(
+        tmp.join(".rgr/.env"),
+        format!("DEEPSEEK_API_KEY=test-key-123\nDEEPSEEK_BASE_URL={base_url}\n"),
+    )
+    .expect("write .rgr/.env");
+
+    let mut child = spawn_acp_child(&tmp);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    );
+    let _ = read_until_response(&mut stdout, 1);
+
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": { "cwd": tmp.to_str().unwrap() } }),
+    );
+    let (sess_resp, _) = read_until_response(&mut stdout, 2);
+    let sid = sess_resp["result"]["sessionId"]
+        .as_str()
+        .expect("sid")
+        .to_owned();
+
+    // Send first prompt that returns 2 tool calls; cancel as soon as tool #1 starts
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [{ "type": "text", "text": "Run two tools" }]
+            }
+        }),
+    );
+
+    let mut cancelled_sent = false;
+    loop {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).expect("read rpc line");
+        assert!(n > 0, "unexpected EOF while waiting for cancelled turn");
+        let msg: Value = serde_json::from_str(line.trim()).expect("valid rpc json");
+        if !cancelled_sent
+            && msg.get("method").and_then(Value::as_str) == Some("session/update")
+            && msg["params"]["update"]["sessionUpdate"].as_str() == Some("tool_call")
+        {
+            cancelled_sent = true;
+            send_rpc(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": sid }
+                }),
+            );
+        }
+        if msg.get("id").and_then(Value::as_u64) == Some(3) {
+            break;
+        }
+    }
+    assert!(cancelled_sent, "expected to cancel during tool #1");
+
+    // Second prompt MUST succeed without HTTP 400 "No tool output found for tool call ..."
+    let reply = prompt_text_output(&mut stdin, &mut stdout, 4, &sid, "Follow up after cancel");
+    assert!(
+        reply.contains("RECOVERED_AFTER_CANCEL"),
+        "expected clean recovery after multi-tool cancel, got: {reply}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait child").success());
+    server_handle.join().expect("mock server finished");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+fn spawn_mock_cancelled_two_tool_deepseek() -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = thread::spawn(move || {
+        // Request 1: emit two parallel code_eval calls (first sleeps briefly so cancel hits mid-tool)
+        {
+            let (mut stream, _) = listener.accept().expect("accept req 1");
+            let _ = read_http_request(&mut stream);
+            let sse = concat!(
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_batch_0\",\"name\":\"code_eval\",\"arguments\":\"\"}}\n\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"code\\\":\\\"Rgr::Loop.sleep(5000); :one\\\"}\"}\n\n",
+                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_batch_1\",\"name\":\"code_eval\",\"arguments\":\"\"}}\n\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"code\\\":\\\":two\\\"}\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20,\"total_tokens\":70}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream.write_all(resp.as_bytes()).expect("write sse 1");
+            stream.flush().expect("flush sse 1");
+        }
+
+        // Request 2: verify EVERY function_call in `input` has a matching function_call_output!
+        {
+            let (mut stream, _) = listener.accept().expect("accept req 2");
+            let req = read_http_request(&mut stream);
+            let body_str = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            let body: Value = serde_json::from_str(body_str).expect("parse req 2 body");
+            let input = body["input"].as_array().expect("input array");
+            let mut call_ids = Vec::new();
+            let mut output_ids = Vec::new();
+            for item in input {
+                match item["type"].as_str() {
+                    Some("function_call") => {
+                        call_ids.push(item["call_id"].as_str().expect("call_id").to_owned());
+                    }
+                    Some("function_call_output") => {
+                        output_ids.push(item["call_id"].as_str().expect("call_id").to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            for cid in &call_ids {
+                assert!(
+                    output_ids.contains(cid),
+                    "missing function_call_output for {cid} in follow-up request: {body}"
+                );
+            }
+            assert!(
+                call_ids.contains(&"call_batch_0".to_owned())
+                    && call_ids.contains(&"call_batch_1".to_owned()),
+                "expected both batch tool calls in history: calls={call_ids:?}"
+            );
+
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"RECOVERED_AFTER_CANCEL\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":80,\"output_tokens\":10,\"total_tokens\":90}}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                sse.len(),
+                sse
+            );
+            stream.write_all(resp.as_bytes()).expect("write sse 2");
+            stream.flush().expect("flush sse 2");
+        }
+    });
+    (format!("http://{addr}/v1"), handle)
+}

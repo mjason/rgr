@@ -527,6 +527,8 @@ module Rgr
 
         items = []
         pending_tool_parts = []
+        emitted_calls = {}
+        emitted_outputs = {}
         flush_tool_attachments = lambda do |merge_into_user = nil|
           parts = pending_tool_parts
           pending_tool_parts = []
@@ -552,9 +554,12 @@ module Rgr
         messages.each_with_index do |m, idx|
           case m["role"]
           when "tool"
+            call_id = m["tool_call_id"].to_s
+            next if call_id.empty? || !emitted_calls[call_id] || emitted_outputs[call_id]
+            emitted_outputs[call_id] = true
             items << {
               type: "function_call_output",
-              call_id: m["tool_call_id"].to_s,
+              call_id: call_id,
               output: m["content"].to_s
             }
             if m["_attachments"].is_a?(Array) && !m["_attachments"].empty?
@@ -584,12 +589,37 @@ module Rgr
               }
             end
             if m["tool_calls"].is_a?(Array) && !m["tool_calls"].empty?
+              # Collect tool_call_ids satisfied by immediately following `role: "tool"` messages
+              # so any orphaned/cancelled `function_call` gets a synthetic output instead of HTTP 400.
+              following_outputs = {}
+              j = idx + 1
+              while j < messages.length && messages[j].is_a?(Hash) && messages[j]["role"] == "tool"
+                cid = messages[j]["tool_call_id"].to_s
+                following_outputs[cid] = true unless cid.empty?
+                j += 1
+              end
+
+              missing_call_ids = []
               m["tool_calls"].each do |tc|
+                call_id = tc["id"].to_s
+                next if call_id.empty?
+                emitted_calls[call_id] = true
                 items << {
                   type: "function_call",
-                  call_id: tc["id"].to_s,
+                  call_id: call_id,
                   name: tc["name"].to_s,
                   arguments: JSON.generate(tc["arguments"] || {})
+                }
+                missing_call_ids << call_id unless following_outputs[call_id]
+              end
+
+              missing_call_ids.each do |call_id|
+                next if emitted_outputs[call_id]
+                emitted_outputs[call_id] = true
+                items << {
+                  type: "function_call_output",
+                  call_id: call_id,
+                  output: "[Tool execution interrupted before producing output]"
                 }
               end
             end

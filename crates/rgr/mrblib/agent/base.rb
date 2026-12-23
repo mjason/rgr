@@ -892,25 +892,49 @@ module Rgr
           end
 
           round_budget = { image_bytes: 0 }
-          turn[:tool_calls].each do |tc|
-            break if cancel.cancelled?
-            total_tools += 1
-            @pending_tool_state[sid] = { attachments: [], budget: round_budget, config: turn_cfg }
-            tool_atts = []
-            begin
-              output = execute_tool_call(sid, session, tc, cancel: cancel)
-            ensure
-              state = @pending_tool_state.delete(sid)
-              tool_atts = state ? state[:attachments] : []
+          recorded_tool_ids = {}
+          begin
+            turn[:tool_calls].each do |tc|
+              if cancel.cancelled?
+                session.messages << {
+                  "role" => "tool",
+                  "tool_call_id" => tc[:id],
+                  "content" => "Cancelled by user (skipped before execution)"
+                }
+                recorded_tool_ids[tc[:id]] = true
+                next
+              end
+              total_tools += 1
+              @pending_tool_state[sid] = { attachments: [], budget: round_budget, config: turn_cfg }
+              tool_atts = []
+              begin
+                output = execute_tool_call(sid, session, tc, cancel: cancel)
+              ensure
+                state = @pending_tool_state.delete(sid)
+                tool_atts = state ? state[:attachments] : []
+              end
+              tool_msg = {
+                "role" => "tool",
+                "tool_call_id" => tc[:id],
+                "content" => output
+              }
+              tool_msg["_attachments"] = tool_atts unless tool_atts.empty?
+              session.messages << tool_msg
+              recorded_tool_ids[tc[:id]] = true
+              prune_old_inline_images!(session, keep: MAX_RETAINED_IMAGE_TURNS) unless tool_atts.empty?
             end
-            tool_msg = {
-              "role" => "tool",
-              "tool_call_id" => tc[:id],
-              "content" => output
-            }
-            tool_msg["_attachments"] = tool_atts unless tool_atts.empty?
-            session.messages << tool_msg
-            prune_old_inline_images!(session, keep: MAX_RETAINED_IMAGE_TURNS) unless tool_atts.empty?
+          ensure
+            # Never leave an assistant `tool_calls` entry without matching `role: "tool"` outputs
+            # (otherwise Responses API permanently rejects every future turn with HTTP 400).
+            turn[:tool_calls].each do |tc|
+              next if recorded_tool_ids[tc[:id]]
+              session.messages << {
+                "role" => "tool",
+                "tool_call_id" => tc[:id],
+                "content" => "Cancelled or interrupted before producing output"
+              }
+              recorded_tool_ids[tc[:id]] = true
+            end
           end
         end
 
